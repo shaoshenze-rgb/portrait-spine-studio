@@ -1054,6 +1054,7 @@
         <div class="bw-review-info">
           <strong id="bwActiveTitle">角色</strong>
           <span id="bwActiveSummary" style="font-size:12px;color:#b4b1a7;"></span>
+          <ul id="bwMotionFloor" hidden></ul>
         </div>
         <div class="bw-review-controls">
           <button id="bwBtnLock" type="button" class="bw-btn bw-btn-lock">确认锁定 ✓</button>
@@ -1108,6 +1109,7 @@
       <section id="canvasReviewPanel" role="tabpanel" aria-labelledby="canvasReviewTab" hidden>
         <h3>预览体检</h3><ul id="canvasReviewChecks" class="cw-checks"></ul>
         <p id="canvasStressResult" class="cw-note"></p>
+        <ul id="canvasMotionFloor" class="cw-note"></ul>
         <ul id="canvasLayerWarnings" class="cw-warning-list"></ul>
         <a id="canvasSeamLink" target="_blank" rel="noopener" hidden><img id="canvasSeamImage" alt="原图、起始帧及最大变化帧的接缝对照" loading="lazy"><span>打开原尺寸接缝特写 ↗</span></a>
         <a id="canvasLayerSheet" target="_blank" rel="noopener" hidden>查看全部图层补全总览 ↗</a>
@@ -1514,11 +1516,24 @@
     }
   }
 
-  const canvasWorkbench = createCanvasWorkbench({request:apiJson, onJob:applyJobState, onStatus:renderCanvasStatus});
+  const canvasWorkbench = createCanvasWorkbench({request:apiJson,
+    captureSelection: jobId => batchWorkbench.captureSelection(jobId),
+    onJob:async job => {
+    if (!batchWorkbench.isActive() || batchWorkbench.isSelectedJob(job.job_id)) await applyJobState(job);
+    if (batchWorkbench.isActive()) batchWorkbench.acceptSavedPreview(job);
+  }, onStatus:status => {
+    renderCanvasStatus(status);
+    queueMicrotask(() => batchWorkbench.refreshPreviewState());
+  }});
   const batchWorkbench = createBatchWorkbench({
     request: apiJson,
     onSelectJob: async (job) => { await applyJobState(job); },
-    onClearJob: () => { canvasWorkbench.hide(); },
+    onClearJob: () => {
+      state.currentJob = null;
+      state.requestedJobId = null;
+      canvasWorkbench.hide();
+    },
+    loadedPreview: () => canvasWorkbench.loadedPreview(),
   });
   $('btnApplyCanvas').onclick = async () => {
     if (!state.currentJob) { $('canvasMessage').textContent='请先上传原图创建任务。'; return; }

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "note": "按原图 SHA-256 保存独立核证的部位清单。仅原图确实没有该类别时可在 categories 中登记 not_applicable 和具体理由；不能从当前分层缺件推断。未登记的类别仍必检。",
+  "sources": {
+    "d4631fcc7d1129b8371feda3ba6b03e682af144a600dad0fa1c22533ed18c8bf": {
+      "categories": {"weapon": {"status": "not_applicable", "reason": "原画双手空着，只有护腕、翅片与服饰；没有手持武器或独立道具。"}}
+    },
+    "a1377780c0b4ea3779b2dc2c5fadad2a7cb4522ee0769d44c94bf30200a3a0b3": {
+      "substitutions": [{"category": "limbs", "role": "fish_tail", "module_id": "fish_tail", "part": "鱼尾", "reason": "原画为人鱼，无双腿；鱼尾验下肢动作。"}]
+    },
+    "79fd87c59b81c4bf500d54038a57de224413f9459c9c4bc7928e6dc8bd91e20a": {
+      "substitutions": [{"category": "weapon", "role": "prop", "module_id": "bottles", "part": "药瓶", "reason": "以原画药瓶验武器类道具动作。"}]
+    },
+    "d697013e5557a62e37e41cddc20573ff26b616ed07ad5dbd1b19db1eb2871bb1": {
+      "substitutions": [{"category": "weapon", "role": "prop", "module_id": "bottles", "part": "药瓶", "reason": "以原画药瓶验武器类道具动作。"}]
+    }
+  }
+}

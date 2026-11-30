@@ -1,6 +1,8 @@
 /** Batch review, hard-lock approval, fix-note rejection, and 4K unified export workbench. */
 
-export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
+import { motionFloorLines } from './motion-floor.js';
+
+export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedPreview = () => null }) {
   const $ = (id) => document.getElementById(id);
   const shell = $('batchWorkbench');
   const mainSlot = $('batchMainSlot');
@@ -10,9 +12,12 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
 
   let batch = null;
   let activeItemId = null;
+  let selectionEpoch = 0;
   let filterKey = 'all';
   let exportPollTimer = null;
   let busyAction = false;
+  let noteIdentity = null;
+  let savedNote = '';
 
   const esc = (s) =>
     String(s ?? '')
@@ -50,6 +55,17 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
   function currentItem() {
     if (!batch || !activeItemId) return null;
     return (batch.items || []).find((it) => it.item_id === activeItemId) || null;
+  }
+
+  function captureSelection(jobId) {
+    const batchId = batch?.batch_id;
+    const itemId = activeItemId;
+    const epoch = selectionEpoch;
+    return {
+      batchId, itemId,
+      isCurrent: () => epoch === selectionEpoch && batch?.batch_id === batchId && activeItemId === itemId
+        && (!batchId || currentItem()?.job_id === jobId),
+    };
   }
 
   function readExportForm() {
@@ -129,13 +145,14 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
   function renderHeader() {
     if (!batch) return;
     const c = batch.counts || {};
+    const needsFix = (batch.items || []).filter(item => item.status === 'needs_fix').length;
     $('bwBatchTitle').textContent = batch.name || batch.batch_id;
     $('bwBatchIdBadge').textContent = batch.batch_id;
     $('bwSourceDir').textContent = batch.source_dir || '';
     $('bwStats').innerHTML = [
       `<span class="bw-stat-pill">共 ${c.total || 0} 张</span>`,
       `<span class="bw-stat-pill is-locked">已锁定 ${c.locked || 0}</span>`,
-      `<span class="bw-stat-pill is-fix">待修改 ${c.needs_fix || 0}</span>`,
+      `<span class="bw-stat-pill is-fix">待修改 ${needsFix}</span>`,
       c.exported ? `<span class="bw-stat-pill">已导出 ${c.exported}</span>` : '',
       c.failed ? `<span class="bw-stat-pill is-err">失败 ${c.failed}</span>` : '',
     ].join('');
@@ -188,6 +205,13 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
     }
   }
 
+  function updateLockAvailability() {
+    const item = currentItem();
+    $('bwBtnLock').disabled = !item || busyAction || !item.job_id || item.traffic_light === 'pending' ||
+      (item.canvas_revision && previewVersion(item) == null) ||
+      (item.motion_floor_required && item.motion_floor?.status !== 'pass');
+  }
+
   function renderReviewBar() {
     const bar = $('bwReviewBar');
     const item = currentItem();
@@ -207,17 +231,49 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
       : item.traffic_summary || '请在下方观看完整循环与微调，满意后点「确认锁定」。';
 
     $('bwBtnLock').hidden = !!item.locked;
-    $('bwBtnLock').disabled = busyAction || !item.job_id || item.traffic_light === 'pending';
+    updateLockAvailability();
+    const motion = $('bwMotionFloor');
+    motion.hidden = !item.motion_floor_required && !item.motion_floor;
+    motion.replaceChildren(...motionFloorLines(item.motion_floor).map(line => {
+      const entry = document.createElement('li');
+      entry.textContent = line;
+      return entry;
+    }));
     $('bwBtnUnlock').hidden = !item.locked;
     $('bwBtnUnlock').disabled = busyAction;
-    $('bwFixNoteInput').hidden = !!item.locked;
-    $('bwFixNoteInput').value = item.fix_note || '';
+    const note = $('bwFixNoteInput');
+    const identity = batch.batch_id + ':' + item.item_id;
+    note.hidden = !!item.locked;
+    if (noteIdentity !== identity || note.value === savedNote || item.locked) note.value = item.fix_note || '';
+    noteIdentity = identity;
+    savedNote = item.fix_note || '';
     $('bwBtnReject').hidden = !!item.locked;
     $('bwBtnReject').disabled = busyAction;
   }
 
+  function previewVersion(item) {
+    const shown = loadedPreview();
+    return shown?.jobId === item.job_id && shown.version === item.rig_build_count ? shown.version : null;
+  }
+
+  function acceptSavedPreview(job) {
+    const item = (batch?.items || []).find(row => row.job_id === job.job_id);
+    if (!item || Number(item.rig_build_count || 0) > Number(job.rig_build_count || 0)) return;
+    Object.assign(item, {
+      rig_build_count: job.rig_build_count, canvas_revision: job.canvas_revision,
+      motion_floor_required: job.motion_floor_required,
+      motion_floor: job.canvas_diagnostics?.motion_floor,
+      ...(job.batch_preview_status || {}),
+    });
+    renderHeader();
+    renderSidebar();
+    if (item.item_id === activeItemId) renderReviewBar();
+  }
+
   async function selectItem(itemId) {
+    ++selectionEpoch;
     activeItemId = itemId;
+    onClearJob();
     renderSidebar();
     renderReviewBar();
     const item = currentItem();
@@ -235,11 +291,14 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
       emptyEl.textContent = item.error
         ? `该角色处理失败：${item.error}`
         : '该角色尚未完成语义分层预览，请稍候或从对话继续推进本批次。';
-      onClearJob();
       return;
     }
+    const selection = captureSelection(item.job_id);
+    emptyEl.hidden = false;
+    emptyEl.textContent = '正在载入角色预览…';
     try {
       const job = await request(`/api/jobs/${encodeURIComponent(item.job_id)}`);
+      if (!selection.isCurrent() || job.job_id !== item.job_id) return;
       if (job.canvas_mode && job.canvas_preview_html) {
         emptyEl.hidden = true;
         await onSelectJob(job);
@@ -249,9 +308,12 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
         onClearJob();
       }
     } catch (err) {
+      if (!selection.isCurrent()) return;
       emptyEl.hidden = false;
       emptyEl.textContent = `加载角色预览失败：${err.message}`;
       onClearJob();
+    } finally {
+      if (selection.isCurrent()) renderReviewBar();
     }
   }
 
@@ -270,13 +332,16 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
 
   async function refreshBatch(preserveSelection = true) {
     if (!batch) return;
-    const prevId = activeItemId;
-    batch = await request(`/api/batches/${encodeURIComponent(batch.batch_id)}`);
+    const batchId = batch.batch_id;
+    const next = await request(`/api/batches/${encodeURIComponent(batchId)}`);
+    if (batch?.batch_id !== batchId) return;
+    const prevJobId = currentItem()?.job_id;
+    batch = next;
     renderHeader();
     hydrateExportForm();
     renderSidebar();
-    if (preserveSelection && prevId && (batch.items || []).some((it) => it.item_id === prevId)) {
-      activeItemId = prevId;
+    if (preserveSelection && activeItemId) {
+      if (prevJobId !== currentItem()?.job_id) await selectItem(activeItemId);
       renderReviewBar();
     }
     if (batch.export_progress && batch.export_progress.running && !exportPollTimer) {
@@ -295,7 +360,12 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
 
   async function openBatch(batchId, initialJobId = null) {
     stopPoll();
-    batch = await request(`/api/batches/${encodeURIComponent(batchId)}`);
+    const epoch = ++selectionEpoch;
+    activeItemId = null;
+    onClearJob();
+    const next = await request(`/api/batches/${encodeURIComponent(batchId)}`);
+    if (epoch !== selectionEpoch) return;
+    batch = next;
     document.body.classList.add('batch-mode');
     shell.hidden = false;
     if (canvasWorkbenchEl && canvasWorkbenchEl.parentNode !== mainSlot) {
@@ -318,13 +388,15 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
     } else {
       renderReviewBar();
     }
-    if (batch.export_progress && batch.export_progress.running) {
+    if (batch?.batch_id === batchId && batch.export_progress?.running) {
       await refreshBatch(true);
     }
   }
 
   function closeBatch() {
     stopPoll();
+    ++selectionEpoch;
+    onClearJob();
     batch = null;
     activeItemId = null;
     document.body.classList.remove('batch-mode');
@@ -400,52 +472,61 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
   $('bwBtnLock').onclick = async () => {
     const item = currentItem();
     if (!batch || !item) return;
+    const version = item.canvas_revision ? previewVersion(item) : item.rig_build_count;
+    if (version == null) {
+      $('bwActiveSummary').textContent = '请重新打开当前预览并审核，再确认锁定。';
+      return;
+    }
+    const selection = captureSelection(item.job_id);
+    let failure = null;
     try {
       busyAction = true;
       renderReviewBar();
-      batch = await request(
+      const next = await request(
         `/api/batches/${encodeURIComponent(batch.batch_id)}/items/${encodeURIComponent(item.item_id)}/lock`,
-        { method: 'POST', body: JSON.stringify({ reviewer: '批量验收使用者' }) }
+        { method: 'POST', body: JSON.stringify({ reviewer: '批量验收使用者', expected_job_id: item.job_id, expected_rig_version: version }) }
       );
+      if (batch?.batch_id !== selection.batchId) return;
+      batch = next;
       renderHeader();
       renderSidebar();
       renderReviewBar();
-      if (item.job_id) {
-        const job = await request(`/api/jobs/${encodeURIComponent(item.job_id)}`);
-        await onSelectJob(job);
-      }
+      if (selection.isCurrent()) await selectItem(item.item_id);
     } catch (err) {
-      $('bwActiveSummary').textContent = `锁定失败：${err.message}`;
+      failure = err;
     } finally {
       busyAction = false;
       renderReviewBar();
       renderExportStatus();
+      if (failure && selection.isCurrent()) $('bwActiveSummary').textContent = `锁定失败：${failure.message}`;
     }
   };
 
   $('bwBtnUnlock').onclick = async () => {
     const item = currentItem();
     if (!batch || !item) return;
+    const selection = captureSelection(item.job_id);
+    let failure = null;
     try {
       busyAction = true;
       renderReviewBar();
-      batch = await request(
+      const next = await request(
         `/api/batches/${encodeURIComponent(batch.batch_id)}/items/${encodeURIComponent(item.item_id)}/unlock`,
         { method: 'POST', body: '{}' }
       );
+      if (batch?.batch_id !== selection.batchId) return;
+      batch = next;
       renderHeader();
       renderSidebar();
       renderReviewBar();
-      if (item.job_id) {
-        const job = await request(`/api/jobs/${encodeURIComponent(item.job_id)}`);
-        await onSelectJob(job);
-      }
+      if (selection.isCurrent()) await selectItem(item.item_id);
     } catch (err) {
-      $('bwActiveSummary').textContent = `解锁失败：${err.message}`;
+      failure = err;
     } finally {
       busyAction = false;
       renderReviewBar();
       renderExportStatus();
+      if (failure && selection.isCurrent()) $('bwActiveSummary').textContent = `解锁失败：${failure.message}`;
     }
   };
 
@@ -484,6 +565,10 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob }) {
     openBatch,
     closeBatch,
     isActive: () => !!batch,
+    isSelectedJob: jobId => currentItem()?.job_id === jobId,
+    captureSelection,
+    acceptSavedPreview,
     refreshBatch,
+    refreshPreviewState: updateLockAvailability,
   };
 }

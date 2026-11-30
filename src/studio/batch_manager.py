@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
 import re
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -158,8 +160,24 @@ class BatchManager:
         self.batches_root = self.work_dir / "batches"
         self.batches_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._transaction_depth = 0
         self._batches: Dict[str, Dict[str, Any]] = {}
         self._load_existing()
+
+    @contextmanager
+    def transaction(self):
+        """Serialize batch mutations across the Studio and CLI processes."""
+        with self._lock:
+            if self._transaction_depth:
+                yield
+                return
+            with (self.batches_root / '.write.lock').open('a+b') as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                self._transaction_depth = 1
+                try:
+                    yield
+                finally:
+                    self._transaction_depth = 0
 
     def _batch_dir(self, batch_id: str) -> Path:
         return self.batches_root / batch_id
@@ -194,32 +212,19 @@ class BatchManager:
         os.replace(tmp, target)
 
     def _require_batch(self, batch_id: str) -> Dict[str, Any]:
-        batch = self._batches.get(batch_id)
-        if batch is None:
-            # Reload from disk in case created by CLI process while server is running
-            meta = self._batch_file(batch_id)
-            if meta.is_file():
-                data = json.loads(meta.read_text(encoding="utf-8"))
-                data["export_profile"] = normalize_export_profile(data.get("export_profile"))
-                if not data["export_profile"].get("output_dir"):
-                    data["export_profile"]["output_dir"] = str(self._batch_dir(batch_id) / "exports")
-                self._batches[batch_id] = data
-                batch = data
-        if batch is None:
+        meta = self._batch_file(batch_id)
+        if not meta.is_file():
             raise BatchNotFoundError(batch_id)
-        return batch
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        data["export_profile"] = normalize_export_profile(data.get("export_profile"))
+        if not data["export_profile"].get("output_dir"):
+            data["export_profile"]["output_dir"] = str(self._batch_dir(batch_id) / "exports")
+        self._batches[batch_id] = data
+        return data
 
     def reload_batch(self, batch_id: str) -> Dict[str, Any]:
         with self._lock:
-            meta = self._batch_file(batch_id)
-            if not meta.is_file():
-                raise BatchNotFoundError(batch_id)
-            data = json.loads(meta.read_text(encoding="utf-8"))
-            data["export_profile"] = normalize_export_profile(data.get("export_profile"))
-            if not data["export_profile"].get("output_dir"):
-                data["export_profile"]["output_dir"] = str(self._batch_dir(batch_id) / "exports")
-            self._batches[batch_id] = data
-            return copy.deepcopy(data)
+            return copy.deepcopy(self._require_batch(batch_id))
 
     def reload_all(self) -> None:
         with self._lock:
@@ -279,7 +284,7 @@ class BatchManager:
             raise ValueError(f"文件夹中未找到支持的立绘图片（png/jpg/jpeg/webp）：{folder}")
 
         now = _now_iso()
-        with self._lock:
+        with self.transaction():
             if batch_id:
                 batch = self._require_batch(batch_id)
                 if export_profile is not None:
@@ -384,16 +389,21 @@ class BatchManager:
                     return copy.deepcopy(item)
             raise BatchItemNotFoundError(batch_id, item_id)
 
-    def find_item_by_job_id(self, job_id: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    def find_item_by_job_id(self, job_id: str, *, batch_id: Optional[str] = None) -> Optional[Tuple[str, Dict[str, Any]]]:
         with self._lock:
-            for bid, batch in self._batches.items():
-                for item in batch.get("items") or []:
+            batches = [self._batch_file(batch_id)] if batch_id else sorted(self.batches_root.glob('*/batch.json'))
+            for meta in batches:
+                try:
+                    batch = json.loads(meta.read_text(encoding='utf-8'))
+                except FileNotFoundError:
+                    continue
+                for item in batch['items']:
                     if item.get("job_id") == job_id:
-                        return bid, copy.deepcopy(item)
+                        return meta.parent.name, item
             return None
 
     def update_profile(self, batch_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        with self._lock:
+        with self.transaction():
             batch = self._require_batch(batch_id)
             merged = {**batch["export_profile"], **(payload or {})}
             prof = normalize_export_profile(merged)
@@ -412,7 +422,7 @@ class BatchManager:
         *,
         allow_locked: bool = False,
     ) -> Dict[str, Any]:
-        with self._lock:
+        with self.transaction():
             batch = self._require_batch(batch_id)
             target = None
             for item in batch["items"]:
@@ -457,7 +467,7 @@ class BatchManager:
         )
 
     def unlock_item(self, batch_id: str, item_id: str) -> Dict[str, Any]:
-        with self._lock:
+        with self.transaction():
             item = self.get_item(batch_id, item_id)
             next_status = "preview_ready" if item.get("job_id") else "pending"
             return self.update_item(
@@ -475,7 +485,7 @@ class BatchManager:
         note = str(fix_note or "").strip()
         if not note:
             raise ValueError("打回待修请填写一句修改说明（例如：右脚有灰边 / 后摆露底）。")
-        with self._lock:
+        with self.transaction():
             item = self.get_item(batch_id, item_id)
             if item.get("locked"):
                 raise BatchItemLockedError(
@@ -504,7 +514,7 @@ class BatchManager:
             ]
 
     def record_batch_export(self, batch_id: str, summary: Dict[str, Any]) -> Dict[str, Any]:
-        with self._lock:
+        with self.transaction():
             batch = self._require_batch(batch_id)
             batch["last_batch_export"] = copy.deepcopy(summary)
             batch["updated_at"] = _now_iso()
@@ -512,7 +522,7 @@ class BatchManager:
             return copy.deepcopy(batch)
 
     def build_matte_overview(self, batch_id: str) -> Optional[Path]:
-        with self._lock:
+        with self.transaction():
             batch = self._require_batch(batch_id)
             out = self._batch_dir(batch_id) / "matte-overview.jpg"
             rendered = render_matte_overview(batch["items"], out)

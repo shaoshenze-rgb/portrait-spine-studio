@@ -346,8 +346,11 @@ class StudioJobManager:
         } for module in contract.get("modules", [])]
         return {
             "canvas_mode": job.get("canvas_mode", False),
+            "canvas_revision": job.get("canvas_revision"),
             "canvas_layers": copy.deepcopy(job.get("canvas_layers", [])),
             "canvas_checks": copy.deepcopy(job.get("canvas_checks", {})),
+            "motion_floor_required": self._motion_floor_required(job.get("job_id")),
+            "batch_preview_status": self._batch_preview_status(job),
             "canvas_diagnostics": copy.deepcopy(job.get("canvas_diagnostics", {})),
             "canvas_preview_html": job.get("canvas_preview_html"),
             "canvas_seam_preview": job.get("canvas_seam_preview"),
@@ -1464,7 +1467,9 @@ class StudioJobManager:
             }
             validate_visual_evidence(evidence, job["module_contract"], decision=decision)
             report = finalize_visual_review(copy.deepcopy(job["health_report"]), decision=decision, evidence=evidence)
-            with self._state_lock:
+            with self._state_lock, self.batch_manager.transaction():
+                if decision == 'pass' and self._motion_floor_required(job_id):
+                    raise InvalidJobStateError('此批次需要生成并通过动作底线体检的分层预览，才能人工签收。')
                 job["health_report"] = report
                 job["visual_review"] = {"decision": decision, "evidence": evidence}
                 allowed = (report.get("quality") or {}).get("overall", {}).get("exportAllowed") is True
@@ -1478,7 +1483,37 @@ class StudioJobManager:
         finally:
             self._release_serial()
 
-    def apply_canvas_layers_job(self, job_id, payload):
+    def _motion_floor_required(self, job_id):
+        from src.gates.motion_floor import motion_floor_batch_id, requires_motion_floor
+        if not job_id:
+            return False
+        job = self._jobs.get(job_id) or {}
+        if requires_motion_floor(job.get('batch_id'), job.get('character')):
+            return True
+        linked = self.batch_manager.find_item_by_job_id(job_id, batch_id=motion_floor_batch_id())
+        return bool(linked and requires_motion_floor(linked[0], linked[1].get('character')))
+
+    def _batch_preview_status(self, job):
+        linked = self.batch_manager.find_item_by_job_id(job['job_id'])
+        if not linked:
+            return None
+        _, item = linked
+        required = self._motion_floor_required(job['job_id'])
+        light, summary = self._compute_item_traffic_light(dict(item, motion_floor_required=required), job)
+        return {'traffic_light': light, 'traffic_summary': summary, 'status': item['status']}
+
+    def _verify_tweak_binding(self, job, binding):
+        if binding is None:
+            return
+        batch_id, item_id = binding
+        try:
+            item = self.batch_manager.get_item(batch_id, item_id)
+        except (BatchNotFoundError, BatchItemNotFoundError):
+            item = {}
+        if item.get('job_id') != job['job_id'] or item.get('item_id') != item_id or item.get('locked'):
+            raise InvalidJobStateError('角色预览绑定已经变化或已锁定，请刷新后再调整。', 409)
+
+    def apply_canvas_layers_job(self, job_id, payload, *, tweak_binding=None):
         """Local aligned layers go directly to a preview; no model/service calls."""
         from scripts.canvas_to_spine import run_preview
         from PIL import Image
@@ -1489,10 +1524,13 @@ class StudioJobManager:
         self._acquire_serial(job_id, wait=bool(payload.get('wait_if_busy', False)))
         previous = copy.deepcopy(job)
         try:
+            with self._state_lock:
+                self._assert_unlocked(job)
             config = copy.deepcopy(payload)
             expected = config.pop('expected_rig_version', None)
             if expected is not None and expected != job['rig_build_count']:
                 raise InvalidJobStateError('预览版本已经变化，请刷新后重新调整。', 409)
+            self._verify_tweak_binding(job, tweak_binding)
             parts = Path(config['parts_dir']).resolve()
             plan_path = Path(config['plan']).resolve()
             material = json.loads((parts/'parts.json').read_text())
@@ -1511,7 +1549,8 @@ class StudioJobManager:
             job.update(status='running', exports={}, visual_review=None, canvas_signoff=None, canvas_revision=revision)
             diagnostics = run_preview(parts, plan_path, destination, evidence_root=root,
                 character=job['character'], preset=job['preset'], gain=job['gain'], fps=30,
-                cleanup=config.get('cleanup', True), tweaks=config.get('tweaks'))
+                cleanup=config.get('cleanup', True), tweaks=config.get('tweaks'),
+                motion_floor_required=self._motion_floor_required(job_id))
             prepared = destination/'prepared'/'parts'/'parts.json'
             actual = json.loads(prepared.read_text()) if prepared.exists() else material
             spec = json.loads((destination/'rig-spec/rig-spec.json').read_text())
@@ -1528,25 +1567,27 @@ class StudioJobManager:
             for row in rows:
                 row['thumb_url'] = self._job_url(job_id, destination.name+'/rig/images/'+row['name']+'.png')
                 row['seam_crops_url'] = seam_url
-            job.update(canvas_mode=True, canvas_config=config, canvas_output=str(destination),
-                canvas_checks=checks, canvas_diagnostics=diagnostics,
-                canvas_layers=rows, canvas_global_motion_scale=(config.get('tweaks') or {}).get('global_motion_scale', 1.),
-                status='canvas_preview', rig_spec=spec, health_report=health, module_contract=None,
-                rig_url=self._job_url(job_id, destination.name+'/rig/'+job['character']+'.spine.json'),
-                health_report_url=self._job_url(job_id,destination.name+'/rig/health-report.json'),
-                canvas_preview_html=self._job_url(job_id,destination.name+'/'+job['character']+'-standalone-preview.html'),
-                canvas_seam_preview=seam_url,
-                canvas_live_rig_url=self._job_url(job_id,destination.name+'/rig/live.spine.json'),
-                canvas_diagnostics_url=self._job_url(job_id,destination.name+'/preview-diagnostics.json'),
-                canvas_all_layers_url=self._job_url(job_id,destination.name+'/all-layers-sheet.jpg'),
-                rig_build_count=job['rig_build_count']+1, updated_at=_now_iso())
-            self._persist_job_meta(job)
-            linked = self.batch_manager.find_item_by_job_id(job_id)
-            if linked is not None:
-                bid, bit = linked
-                if not bit.get('locked'):
-                    self.batch_manager.update_item(bid, bit['item_id'], {'status': 'preview_ready', 'error': None})
-            return self._public_view(job)
+            with self.batch_manager.transaction():
+                self._verify_tweak_binding(job, tweak_binding)
+                job.update(canvas_mode=True, canvas_config=config, canvas_output=str(destination),
+                    canvas_checks=checks, canvas_diagnostics=diagnostics,
+                    canvas_layers=rows, canvas_global_motion_scale=(config.get('tweaks') or {}).get('global_motion_scale', 1.),
+                    status='canvas_preview', rig_spec=spec, health_report=health, module_contract=None,
+                    rig_url=self._job_url(job_id, destination.name+'/rig/'+job['character']+'.spine.json'),
+                    health_report_url=self._job_url(job_id,destination.name+'/rig/health-report.json'),
+                    canvas_preview_html=self._job_url(job_id,destination.name+'/'+job['character']+'-standalone-preview.html'),
+                    canvas_seam_preview=seam_url,
+                    canvas_live_rig_url=self._job_url(job_id,destination.name+'/rig/live.spine.json'),
+                    canvas_diagnostics_url=self._job_url(job_id,destination.name+'/preview-diagnostics.json'),
+                    canvas_all_layers_url=self._job_url(job_id,destination.name+'/all-layers-sheet.jpg'),
+                    rig_build_count=job['rig_build_count']+1, updated_at=_now_iso())
+                self._persist_job_meta(job)
+                linked = self.batch_manager.find_item_by_job_id(job_id)
+                if linked is not None:
+                    bid, bit = linked
+                    if not bit.get('locked'):
+                        self.batch_manager.update_item(bid, bit['item_id'], {'status': 'preview_ready', 'error': None})
+                return self._public_view(job)
         except Exception:
             if job.get('status')=='running':
                 if previous.get('canvas_mode'):
@@ -1562,11 +1603,21 @@ class StudioJobManager:
             job=self._jobs.get(job_id)
             if job is None: raise JobNotFoundError(job_id)
             self._assert_unlocked(job)
+            if payload.get('expected_job_id') != job_id or type(payload.get('expected_rig_version')) is not int:
+                raise InvalidJobStateError('微调需要当前预览的任务编号和版本，请刷新后再调整。', 409)
+            if payload['expected_rig_version'] != job['rig_build_count']:
+                raise InvalidJobStateError('预览版本已经变化，请刷新后重新调整。', 409)
             if not job.get('canvas_mode'): raise InvalidJobStateError('先接入Canvas图层。')
             config=copy.deepcopy(job['canvas_config'])
         tweaks=config.setdefault('tweaks',{})
-        if 'expected_rig_version' in payload:
-            config['expected_rig_version'] = payload['expected_rig_version']
+        config['expected_rig_version'] = payload['expected_rig_version']
+        batch_id, item_id = payload.get('expected_batch_id'), payload.get('expected_item_id')
+        binding = None
+        if batch_id is not None or item_id is not None:
+            if not all(isinstance(value, str) and value and Path(value).name == value and value not in ('.', '..')
+                       for value in (batch_id, item_id)):
+                raise InvalidJobStateError('微调缺少有效的批次或角色编号。', 409)
+            binding = (batch_id, item_id)
         if 'global_motion_scale' in payload:
             value = payload['global_motion_scale']
             if type(value) not in (float, int) or not 0 <= value <= 1.8:
@@ -1578,34 +1629,37 @@ class StudioJobManager:
                 if group == 'layers' and changes.get('enabled') is True and 'effect_mode' not in changes:
                     changes['effect_mode'] = 'keep'
                 tweaks.setdefault(group,{}).setdefault(name,{}).update(changes)
-        return self.apply_canvas_layers_job(job_id,config)
+        return self.apply_canvas_layers_job(job_id, config, tweak_binding=binding)
 
     def canvas_signoff_job(self, job_id, payload):
-        with self._state_lock:
-            job=self._jobs.get(job_id)
-            if job is None: raise JobNotFoundError(job_id)
-            if not job.get('canvas_mode') or job['status'] not in ('canvas_preview','ready'):
-                raise InvalidJobStateError('当前没有可签收的Canvas预览。')
-            if payload.get('decision') != 'pass' or not all(job['canvas_checks'].values()):
-                raise InvalidJobStateError('四项基础检查通过且实际验收后才能签收。')
-            if (job['canvas_diagnostics'].get('exposure_stress') or {}).get('status') != 'pass':
-                raise InvalidJobStateError('先通过满滑块露底压力体检，再人工签收。')
         self._acquire_serial(job_id)
         try:
-            expected = payload.get('expected_rig_version')
-            if expected is not None and expected != job['rig_build_count']:
-                raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
-            out=Path(job['canvas_output']);signoff=out/'user-signoff.json'
-            signoff.write_text(json.dumps({'decision':'pass','reviewer':str(payload.get('reviewer') or '工具页使用者'),
-                'user_quote':'人工验收通过','revision':job['canvas_revision'],'date':_now_iso()},ensure_ascii=False))
-            result=export_default_package(out/'rig',out/'exports',render_previews=False,user_signoff_path=signoff)
-            files=[Path(result['zip_path']),Path(result['standalone_html'])]
-            files += sorted(out.glob('*-preview-*.mp4'))
-            job['exports']={'spine_package':{'kind':'spine_package','files':[{
-                'label':p.name,'filename':p.name,'url':self._job_url(job_id,str(p.relative_to(Path(job['job_dir']))))} for p in files]}}
-            job.update(status='ready',canvas_signoff=str(signoff),updated_at=_now_iso())
-            self._persist_job_meta(job)
-            return self._public_view(job)
+            with self.batch_manager.transaction():
+                job=self._jobs.get(job_id)
+                if job is None: raise JobNotFoundError(job_id)
+                if not job.get('canvas_mode') or job['status'] not in ('canvas_preview','ready'):
+                    raise InvalidJobStateError('当前没有可签收的Canvas预览。')
+                if payload.get('decision') != 'pass' or not all(job['canvas_checks'].values()):
+                    raise InvalidJobStateError('四项基础检查通过且实际验收后才能签收。')
+                if (job['canvas_diagnostics'].get('exposure_stress') or {}).get('status') != 'pass':
+                    raise InvalidJobStateError('先通过满滑块露底压力体检，再人工签收。')
+                expected = payload.get('expected_rig_version')
+                if expected is not None and expected != job['rig_build_count']:
+                    raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
+                if (self._motion_floor_required(job_id)
+                        and ((job.get('canvas_diagnostics') or {}).get('motion_floor') or {}).get('status') != 'pass'):
+                    raise InvalidJobStateError('本版缺少通过的动作底线体检，暂不能人工签收。')
+                out=Path(job['canvas_output']);signoff=out/'user-signoff.json'
+                signoff.write_text(json.dumps({'decision':'pass','reviewer':str(payload.get('reviewer') or '工具页使用者'),
+                    'user_quote':'人工验收通过','revision':job['canvas_revision'],'date':_now_iso()},ensure_ascii=False))
+                result=export_default_package(out/'rig',out/'exports',render_previews=False,user_signoff_path=signoff)
+                files=[Path(result['zip_path']),Path(result['standalone_html'])]
+                files += sorted(out.glob('*-preview-*.mp4'))
+                job['exports']={'spine_package':{'kind':'spine_package','files':[{
+                    'label':p.name,'filename':p.name,'url':self._job_url(job_id,str(p.relative_to(Path(job['job_dir']))))} for p in files]}}
+                job.update(status='ready',canvas_signoff=str(signoff),updated_at=_now_iso())
+                self._persist_job_meta(job)
+                return self._public_view(job)
         finally: self._release_serial()
 
     def export_job(self, job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1759,56 +1813,64 @@ class StudioJobManager:
             job = self._jobs.get(job_id)
             if job is None:
                 raise JobNotFoundError(job_id)
-            is_canvas = bool(job.get("canvas_mode"))
-            if is_canvas:
-                if job["status"] not in ("canvas_preview", "ready"):
-                    raise InvalidJobStateError("当前没有可确认锁定的动画预览。")
-                checks = job.get("canvas_checks") or {}
-                if not checks or not all(checks.values()):
-                    raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
-                stress = (job.get("canvas_diagnostics") or {}).get("exposure_stress") or {}
-                if stress.get("status") != "pass":
-                    raise InvalidJobStateError("请先通过 100%/150% 满滑块露底压力体检再确认锁定。")
-            else:
-                if job["status"] != "ready":
-                    raise InvalidJobStateError("任务未就绪，无法确认锁定。")
-
+            if job.get('status') == 'running':
+                raise InvalidJobStateError('预览正在生成，请完成后再审核锁定。', 409)
+            expected = payload.get('expected_rig_version', job.get('rig_build_count'))
         self._acquire_serial(job_id, wait=True)
         try:
-            with self._state_lock:
-                job = self._jobs[job_id]
-                expected = payload.get("expected_rig_version")
-                if expected is not None and expected != job.get("rig_build_count"):
-                    raise InvalidJobStateError("预览版本已经变化，请刷新后再锁定。", 409)
-                now = _now_iso()
-                if job.get("canvas_mode"):
-                    out = Path(job["canvas_output"])
-                    signoff = out / "user-signoff.json"
-                    signoff.write_text(
-                        json.dumps(
-                            {
-                                "decision": "pass",
-                                "reviewer": str(payload.get("reviewer") or "批量验收使用者"),
-                                "user_quote": "人工过目确认锁定",
-                                "revision": job.get("canvas_revision"),
-                                "date": now,
-                            },
-                            ensure_ascii=False,
-                            indent=2,
-                        ),
-                        encoding="utf-8",
-                    )
-                    job["canvas_signoff"] = str(signoff)
-                    job["status"] = "ready"
-                job["locked"] = True
-                job["locked_at"] = now
-                job["locked_revision"] = job.get("canvas_revision")
-                job["locked_rig_version"] = job.get("rig_build_count")
-                job["updated_at"] = now
-                self._persist_job_meta(job)
-                return self._public_view(job)
+            with self._state_lock, self.batch_manager.transaction():
+                return self._lock_job_version(job_id, expected, payload)
         finally:
             self._release_serial()
+
+    def _lock_job_version(self, job_id, expected, payload):
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise JobNotFoundError(job_id)
+        if expected is not None and expected != job.get("rig_build_count"):
+            raise InvalidJobStateError("预览版本已经变化，请刷新后再锁定。", 409)
+        diagnostics = job.get("canvas_diagnostics") or {}
+        if self._motion_floor_required(job_id) and (diagnostics.get("motion_floor") or {}).get("status") != "pass":
+            raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
+        if job.get("locked"):
+            return self._public_view(job)
+        if job.get("canvas_mode"):
+            if job["status"] not in ("canvas_preview", "ready"):
+                raise InvalidJobStateError("当前没有可确认锁定的动画预览。")
+            checks = job.get("canvas_checks") or {}
+            if not checks or not all(checks.values()):
+                raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
+            if (diagnostics.get("exposure_stress") or {}).get("status") != "pass":
+                raise InvalidJobStateError("请先通过 100%/150% 满滑块露底压力体检再确认锁定。")
+        elif job["status"] != "ready":
+            raise InvalidJobStateError("任务未就绪，无法确认锁定。")
+        now = _now_iso()
+        if job.get("canvas_mode"):
+            out = Path(job["canvas_output"])
+            signoff = out / "user-signoff.json"
+            signoff.write_text(
+                json.dumps(
+                    {
+                        "decision": "pass",
+                        "reviewer": str(payload.get("reviewer") or "批量验收使用者"),
+                        "user_quote": "人工过目确认锁定",
+                        "revision": job.get("canvas_revision"),
+                        "date": now,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            job["canvas_signoff"] = str(signoff)
+            job["status"] = "ready"
+        job["locked"] = True
+        job["locked_at"] = now
+        job["locked_revision"] = job.get("canvas_revision")
+        job["locked_rig_version"] = job.get("rig_build_count")
+        job["updated_at"] = now
+        self._persist_job_meta(job)
+        return self._public_view(job)
 
     def unlock_job(self, job_id: str) -> Dict[str, Any]:
         with self._state_lock:
@@ -1824,6 +1886,11 @@ class StudioJobManager:
     def _compute_item_traffic_light(self, item: Dict[str, Any], job: Optional[Dict[str, Any]]) -> Tuple[str, str]:
         if item.get("status") == "failed" or (job and job.get("status") == "failed"):
             return "red", item.get("error") or "处理失败"
+        motion_floor = ((job or {}).get("canvas_diagnostics") or {}).get("motion_floor") or {}
+        locked = item.get('locked') or (job or {}).get('locked')
+        enforce_motion = bool(item.get('motion_floor_required') or (motion_floor and not locked))
+        if enforce_motion and motion_floor.get("status") == "fail":
+            return "red", "动作底线未过：请检查幅度、可动部位和 150% 露底证据"
         if item.get("status") == "needs_fix":
             return "yellow", f"待修改：{item.get('fix_note') or ''}"
         if job is None or job.get("status") in ("running", "awaiting_analysis", "awaiting_rig_confirmation"):
@@ -1852,7 +1919,11 @@ class StudioJobManager:
                 return "red", f"漏认补缺过多（{rec_cnt}块/{rec_px}px），存在碎渣错粘风险"
             if severe or stress.get("status") != "pass":
                 return "yellow", "存在串层/软层或边缘告警"
-            return "green", "体检全绿（0露底）"
+            if enforce_motion and motion_floor.get("status") != "pass":
+                return "yellow", "本版缺少动作底线体检，请重新生成预览。"
+            return "green", "自动检查通过，待用户审核" if not item.get("locked") else "体检全绿（0露底）"
+        if enforce_motion and motion_floor.get('status') != 'pass':
+            return 'yellow', '本版缺少动作底线体检，请重新生成预览。'
         if job.get("status") == "ready":
             return "green", "就绪"
         return "yellow", str(job.get("status"))
@@ -1877,6 +1948,7 @@ class StudioJobManager:
         return self.get_batch_view(batch["batch_id"])
 
     def get_batch_view(self, batch_id: str) -> Dict[str, Any]:
+        from src.gates.motion_floor import requires_motion_floor
         batch = self.batch_manager.reload_batch(batch_id)
         enriched_items: List[Dict[str, Any]] = []
         counts = {
@@ -1894,7 +1966,8 @@ class StudioJobManager:
                 with self._state_lock:
                     job = self._jobs.get(jid)
             pub_job = self._public_view(job) if job else None
-            light, summary_text = self._compute_item_traffic_light(item, job)
+            motion_required = requires_motion_floor(batch_id, item.get('character')) or (pub_job or {}).get('motion_floor_required', False)
+            light, summary_text = self._compute_item_traffic_light(dict(item, motion_floor_required=motion_required), job)
 
             thumb_url = None
             if job and job.get("matted_url"):
@@ -1914,6 +1987,8 @@ class StudioJobManager:
             enriched["job_status"] = pub_job["status"] if pub_job else None
             enriched["canvas_checks"] = pub_job.get("canvas_checks") if pub_job else None
             enriched["exposure_stress"] = ((pub_job.get("canvas_diagnostics") or {}).get("exposure_stress") if pub_job else None)
+            enriched["motion_floor"] = ((pub_job.get("canvas_diagnostics") or {}).get("motion_floor") if pub_job else None)
+            enriched["motion_floor_required"] = motion_required
             enriched["canvas_revision"] = pub_job.get("canvas_revision") if pub_job else None
             enriched["rig_build_count"] = pub_job.get("rig_build_count") if pub_job else None
             enriched["source_size"] = ((pub_job.get("preprocess") or {}).get("new_size") if pub_job else None)
@@ -1957,17 +2032,29 @@ class StudioJobManager:
         return self.get_batch_view(batch_id)
 
     def lock_batch_item(self, batch_id: str, item_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = payload or {}
+        self.batch_manager.reload_batch(batch_id)
         item = self.batch_manager.get_item(batch_id, item_id)
         jid = item.get("job_id")
         if not jid:
             raise InvalidJobStateError("该角色尚未生成预览，无法确认锁定。")
-        job_view = self.lock_job(jid, payload)
-        self.batch_manager.lock_item(
-            batch_id,
-            item["item_id"],
-            revision=job_view.get("canvas_revision"),
-            rig_version=job_view.get("rig_build_count"),
-        )
+        expected_job = payload.get('expected_job_id')
+        expected_version = payload.get('expected_rig_version')
+        if expected_job != jid or type(expected_version) is not int:
+            raise InvalidJobStateError('该角色已换用其他预览任务，请重新观看后再锁定。', 409)
+        self._acquire_serial(jid, wait=True)
+        try:
+            with self._state_lock, self.batch_manager.transaction():
+                current = self.batch_manager.get_item(batch_id, item['item_id'])
+                if current.get('job_id') != jid:
+                    raise InvalidJobStateError('该角色已换用其他预览任务，请重新观看后再锁定。', 409)
+                job_view = self._lock_job_version(jid, expected_version, payload)
+                self.batch_manager.lock_item(
+                    batch_id, item['item_id'], revision=job_view.get('canvas_revision'),
+                    rig_version=job_view.get('rig_build_count'),
+                )
+        finally:
+            self._release_serial()
         return self.get_batch_view(batch_id)
 
     def unlock_batch_item(self, batch_id: str, item_id: str) -> Dict[str, Any]:

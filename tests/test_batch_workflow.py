@@ -200,7 +200,9 @@ class TestBatchWorkflow(unittest.TestCase):
                     self.assertEqual(st_a, 200, applied)
                     self.assertEqual(applied["status"], "canvas_preview")
 
-                st_l, bv_after_lock = self._http(base, f"/api/batches/{bid}/items/{item1['item_id']}/lock", {"reviewer": "tester"})
+                _, reviewed = self._http(base, f"/api/jobs/{item1['job_id']}")
+                binding = {"expected_job_id": item1["job_id"], "expected_rig_version": reviewed["rig_version"]}
+                st_l, bv_after_lock = self._http(base, f"/api/batches/{bid}/items/{item1['item_id']}/lock", {"reviewer": "tester", **binding})
                 self.assertEqual(st_l, 200, bv_after_lock)
                 self.assertEqual(bv_after_lock["counts"]["locked"], 1)
 
@@ -263,10 +265,10 @@ class TestBatchWorkflow(unittest.TestCase):
 
                 st_un, _ = self._http(base, f"/api/batches/{bid}/items/{item1['item_id']}/unlock", {})
                 self.assertEqual(st_un, 200)
-                st_tw2, tw_ok = self._http(base, f"/api/jobs/{item1['job_id']}/layer-tweaks", {"global_motion_scale": 1.1})
+                st_tw2, tw_ok = self._http(base, f"/api/jobs/{item1['job_id']}/layer-tweaks", {"global_motion_scale": 1.1, **binding})
                 self.assertEqual(st_tw2, 200, tw_ok)
 
-                self._http(base, f"/api/batches/{bid}/items/{item1['item_id']}/lock", {})
+                self._http(base, f"/api/batches/{bid}/items/{item1['item_id']}/lock", dict(binding, expected_rig_version=tw_ok['rig_version']))
             finally:
                 srv.shutdown()
                 srv.server_close()

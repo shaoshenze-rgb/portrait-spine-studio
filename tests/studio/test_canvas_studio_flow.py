@@ -3,11 +3,13 @@ import hashlib
 import json
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.request
 import urllib.error
 from pathlib import Path
 from tests.pipeline import test_canvas_layer_rig as fixtures
 from src.studio.server import StudioJobManager,create_studio_server
+from src.studio.batch_manager import BatchManager
 
 class CanvasStudioFlowTests(unittest.TestCase):
     def setUp(self):
@@ -29,6 +31,77 @@ class CanvasStudioFlowTests(unittest.TestCase):
         try:
             with urllib.request.urlopen(req,timeout=120) as response:return response.status,json.load(response)
         except urllib.error.HTTPError as e:return e.code,json.load(e)
+    def preview_fixture(self):
+        _, job = self.post('/api/jobs', {'filename': 'sample.png', 'image_base64': base64.b64encode(self.source.read_bytes()).decode()})
+        path = '/api/jobs/' + job['job_id']
+        config = {'parts_dir': str(self.parts), 'plan': str(self.planpath)}
+        status, job = self.post(path + '/apply-canvas-layers', config)
+        self.assertEqual(status, 200, job)
+        return path, config, job
+
+    def test_layer_tweaks_reject_wrong_job_and_stale_version(self):
+        path, _, job = self.preview_fixture()
+        for binding in ({'expected_job_id': 'another-job', 'expected_rig_version': job['rig_version']},
+                        {'expected_job_id': job['job_id'], 'expected_rig_version': job['rig_version'] - 1},
+                        {}):
+            status, detail = self.post(path + '/layer-tweaks', dict(binding, global_motion_scale=.9))
+            self.assertEqual(status, 409, detail)
+        with urllib.request.urlopen(self.url + path) as response:
+            self.assertEqual(json.load(response)['rig_version'], job['rig_version'])
+
+    def make_external_batch(self, job, batch_id=None):
+        external = BatchManager(self.server.job_manager.work_dir)
+        folder = self.root / 'batch-source'
+        folder.mkdir()
+        (folder / '10.png').write_bytes(self.source.read_bytes())
+        if batch_id:
+            with patch('src.studio.batch_manager.uuid.uuid4') as identifier, patch('src.studio.batch_manager.datetime') as clock, patch('src.studio.batch_manager._now_iso', return_value='2026-11-30T00:00:00Z'):
+                _, day, time, suffix = batch_id.split('_')
+                clock.now.return_value.strftime.return_value = day + '_' + time
+                identifier.return_value.hex = suffix
+                batch = external.create_or_rescan_batch(folder)
+        else:
+            batch = external.create_or_rescan_batch(folder)
+        item = batch['items'][0]['item_id']
+        external.update_item(batch['batch_id'], item, {'job_id': job['job_id'], 'status': 'preview_ready'})
+        return external, batch['batch_id'], item
+
+    def test_batch_lock_rechecks_binding_after_waiting_for_serial_slot(self):
+        path, _, job = self.preview_fixture()
+        external, batch_id, item = self.make_external_batch(job)
+        manager = self.server.job_manager
+        acquire = manager._acquire_serial
+
+        def replace_while_waiting(job_id, **options):
+            external.update_item(batch_id, item, {'job_id': 'replacement'})
+            acquire(job_id, **options)
+
+        with patch.object(manager, '_acquire_serial', side_effect=replace_while_waiting):
+            status, detail = self.post(f'/api/batches/{batch_id}/items/{item}/lock', {
+                'expected_job_id': job['job_id'], 'expected_rig_version': job['rig_version'],
+            })
+        self.assertEqual(status, 409, detail)
+        with urllib.request.urlopen(self.url + path) as response:
+            self.assertFalse(json.load(response)['locked'])
+        self.assertEqual(external.reload_batch(batch_id)['items'][0]['job_id'], 'replacement')
+        self.assertFalse(external.get_item(batch_id, item)['locked'])
+
+    def test_direct_job_api_enforces_motion_floor_after_external_batch_write(self):
+        from src.gates.motion_floor import REFERENCE
+        from src.studio.server import InvalidJobStateError
+        path, config, job = self.preview_fixture()
+        batch_id = json.loads(REFERENCE.read_text())['acceptance']['motion_floor']['scope']['batch_id']
+        self.make_external_batch(job, batch_id)
+        with urllib.request.urlopen(self.url + path) as response:
+            self.assertTrue(json.load(response)['motion_floor_required'])
+        status, detail = self.post(path + '/user-signoff', {'decision': 'pass'})
+        self.assertEqual(status, 400, detail)
+        with self.assertRaisesRegex(InvalidJobStateError, '动作底线'):
+            self.server.job_manager.lock_job(job['job_id'])
+        status, latest = self.post(path + '/apply-canvas-layers', config)
+        self.assertEqual(status, 200, latest)
+        self.assertEqual(latest['canvas_diagnostics']['motion_floor']['status'], 'fail')
+
     def test_prepare_apply_tweak_signoff_export(self):
         status,job=self.post('/api/jobs',{'filename':'sample.png','image_base64':base64.b64encode(self.source.read_bytes()).decode()})
         self.assertEqual(status,200,job);self.assertEqual(job['status'],'awaiting_analysis')
@@ -61,7 +134,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.assertRegex(body['label'],r'[\u4e00-\u9fff]')
         with urllib.request.urlopen(self.url+head['thumb_url']) as response:
             self.assertEqual(response.read(8),b'\x89PNG\r\n\x1a\n')
-        status,job=self.post(path+'/layer-tweaks',{'layers':{'head':{'drawOrder':0},'body':{'drawOrder':2},'flame':{'effect_mode':'omit'}},'modules':{'head':{'motion_scale':.5}},'global_motion_scale':1.8})
+        status,job=self.post(path+'/layer-tweaks',{'expected_job_id':job['job_id'],'expected_rig_version':job['rig_version'],'layers':{'head':{'drawOrder':0},'body':{'drawOrder':2},'flame':{'effect_mode':'omit'}},'modules':{'head':{'motion_scale':.5}},'global_motion_scale':1.8})
         self.assertEqual(status,200,job);self.assertFalse(next(p for p in job['canvas_layers'] if p['name']=='flame')['enabled'])
         self.assertEqual(next(p for p in job['canvas_layers'] if p['name']=='head')['baked_motion_scale'],.9)
         self.assertEqual(job['canvas_global_motion_scale'],1.8)
@@ -72,7 +145,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         status,_=self.post(path+'/user-signoff',{'decision':'pass','expected_rig_version':1})
         self.assertEqual(status,409)
         # Hiding a layer can expose missing original pixels; re-enable before signing.
-        status,job=self.post(path+'/layer-tweaks',{'layers':{'flame':{'enabled':True}}})
+        status,job=self.post(path+'/layer-tweaks',{'expected_job_id':job['job_id'],'expected_rig_version':job['rig_version'],'layers':{'flame':{'enabled':True}}})
         self.assertEqual(status,200,job)
         status,job=self.post(path+'/user-signoff',{'decision':'pass','reviewer':'test-human'})
         self.assertEqual(status,200,job);self.assertEqual(job['status'],'ready')

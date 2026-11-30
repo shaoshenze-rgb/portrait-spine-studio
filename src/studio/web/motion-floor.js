@@ -1,0 +1,19 @@
+export function motionFloorLines(report) {
+  if (!report) return ['本版尚无动作底线体检记录'];
+  const lines = [report.status === 'pass' ? '动作底线通过，待用户审核' : '动作底线未通过'];
+  for (const [key, item] of Object.entries(report.categories ?? {})) {
+    if (item.status === 'not_applicable') {
+      lines.push(item.label + '：不适用 · ' + item.reason);
+      continue;
+    }
+    const modules = (report.modules ?? []).filter(module => module.category === key);
+    const measure = modules.map(module => {
+      const suffix = module.angle_peak_to_peak_deg == null ? '未测到' : module.angle_peak_to_peak_deg + '° / ' + module.tip_peak_from_rest_height_pct + '% 身高';
+      return module.id + ' ' + suffix;
+    });
+    const limits = item.angle_floor_deg == null ? '实际在动，健康幅度至少 80%' : '下限 ' + item.angle_floor_deg + '° / ' + item.displacement_floor_height_pct + '% 身高';
+    lines.push(item.label + '：在动 ' + item.moving_modules + '，达标 ' + item.qualified_modules + '/' + item.minimum_moving_modules + ' · ' + limits + (measure.length ? ' · ' + measure.join('；') : '') + (item.reason ? ' · ' + item.reason : ''));
+  }
+  for (const item of report.substitutions ?? []) lines.push(item.part + '：' + item.reason + ' · ' + (item.status === 'pass' ? '达标' : '未达标'));
+  return lines;
+}

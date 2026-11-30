@@ -29,7 +29,7 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
     advisory_notes = {}
     placement_warnings = []
     allowed = {'pose_type', 'anatomy', 'modules', 'connections', 'uncertainties',
-               'occlusions', 'input_issues', 'boundary_refinements', 'plan_mode'}
+               'occlusions', 'input_issues', 'boundary_refinements', 'plan_mode', 'motion_tuning_evidence'}
     if not isinstance(plan, dict) or set(plan) - allowed:
         raise ValueError('Canvas binding plan contains unsupported fields')
     # Strict callers keep their original rejection behavior. Preview callers

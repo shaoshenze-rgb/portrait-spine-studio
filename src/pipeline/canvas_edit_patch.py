@@ -465,6 +465,9 @@ def compose_canvas_edit_patch(
     else:
         diagnosis, next_action = "usable_backing", "inspect_check_image_and_probe"
 
+    patched_rows, patched_cols = np.nonzero(patched_mask)
+    patched_bbox = ([int(patched_cols.min()), int(patched_rows.min()), int(patched_cols.max()) + 1,
+                     int(patched_rows.max()) + 1] if patched_rows.size else None)
     stats: Dict[str, Any] = {
         "method": "aligned_occluded_backing_patch",
         "registration": reg_metrics,
@@ -473,6 +476,7 @@ def compose_canvas_edit_patch(
         "occluded_mask_px": int(occ.sum()),
         "patch_zone_px": patch_zone_px,
         "patched_px": int(patched_mask.sum()),
+        "patched_bbox": patched_bbox,
         "edit_fg_in_patch_zone_px": edit_fg_in_patch_px,
         "edit_fg_ratio_in_patch_zone": round(edit_fg_ratio, 4),
         "backing_diagnosis": diagnosis,

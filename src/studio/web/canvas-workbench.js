@@ -1,4 +1,5 @@
 import { PortraitSpinePlayer, effectiveCanvasMotionRatio } from '/player/player-widget.js';
+import { motionFloorLines } from './motion-floor.js';
 
 const stageChecks = {
   files_complete: '文件完整', loop_seam: '8 秒无缝循环',
@@ -27,7 +28,7 @@ function description(row) {
   return row.label + '摆动幅度';
 }
 
-export function createCanvasWorkbench({ request, onJob, onStatus }) {
+export function createCanvasWorkbench({ request, onJob, onStatus, captureSelection = () => ({isCurrent: () => true}) }) {
   const get = name => document.getElementById(name);
   const tabs = ['Motion', 'Order', 'Review'];
   const stage = get('canvasLiveStage');
@@ -54,8 +55,9 @@ export function createCanvasWorkbench({ request, onJob, onStatus }) {
     const locked = isLocked();
     get('btnCanvasTweaks').disabled = locked || !dirty;
     get('btnCanvasTweaks').classList.toggle('cw-dirty', dirty && !locked);
-    get('btnCanvasSignoff').disabled = locked;
-    get('canvasReviewExport').disabled = locked || !get('canvasWatched').checked;
+    const motionFailed = job?.motion_floor_required && job?.canvas_diagnostics?.motion_floor?.status !== 'pass';
+    get('btnCanvasSignoff').disabled = locked || motionFailed;
+    get('canvasReviewExport').disabled = locked || motionFailed || !get('canvasWatched').checked;
     get('canvasGlobal').disabled = locked;
     get('canvasReset').disabled = locked || !initial;
     for (const control of get('canvasControlScroll').querySelectorAll('[data-local-control]')) {
@@ -189,6 +191,9 @@ export function createCanvasWorkbench({ request, onJob, onStatus }) {
   function drawOrder() { get('canvasOrderRows').replaceChildren(...rows.map((row, index) => makeRow(row, 'order', index))); }
 
   function drawChecks() {
+    const motion = job.canvas_diagnostics?.motion_floor;
+    get('canvasMotionFloor').hidden = !job.motion_floor_required && !motion;
+    get('canvasMotionFloor').replaceChildren(...motionFloorLines(motion).map(line => element('li', '', line)));
     for (const listId of ['canvasHardChecks', 'canvasReviewChecks']) {
       get(listId).replaceChildren(...Object.entries(stageChecks).map(([key, text]) => {
         const pass = job.canvas_checks?.[key];
@@ -203,8 +208,9 @@ export function createCanvasWorkbench({ request, onJob, onStatus }) {
       result.textContent = '全身露底压力：100% '+base+' px · 150% '+high+' px'+(pressure.status==='pass'?' · 通过':' · 待修');
     } else { result.textContent = '当前版本未生成压力体检，请重新保存预览。'; }
     const labels = new Map(rows.map(row => [row.name, row.label]));
-    const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length;
-    banner.textContent = warnings.length ? warnings.length + ' 条分层提醒 · 建议查看接缝特写' : '';
+    const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length && motion?.status !== 'fail';
+    banner.textContent = [motion?.status === 'fail' ? '动作底线未过 · 查看「检查与导出」' : '',
+      warnings.length ? warnings.length + ' 条分层提醒 · 建议查看接缝特写' : ''].filter(Boolean).join('；');
     get('canvasLayerWarnings').replaceChildren(...warnings.map(warning => {
       const name = labels.get(warning.layer) ?? '局部';
       const text = warning.code === 'max_slider_exposure'
@@ -265,7 +271,7 @@ export function createCanvasWorkbench({ request, onJob, onStatus }) {
     job = next;
     get('canvasWorkbench').hidden = false;
     get('canvasJobTitle').textContent = next.character + ' · 待机预览';
-    if (revision === nextRevision) { drawChecks(); drawActionState(); return; }
+    if (revision === nextRevision && ready) { drawChecks(); drawActionState(); return; }
     revision = nextRevision;
     if (!sameJob) { initial = null; lowerOpen = false; selectTab('Motion'); }
     const current = getPlayer();
@@ -299,10 +305,13 @@ export function createCanvasWorkbench({ request, onJob, onStatus }) {
     } finally { if (!pending.signal.aborted) drawActionState(); }
   }
 
-  async function post(action, data) {
-    const next = await request('/api/jobs/' + encodeURIComponent(job.job_id) + '/' + action,
-      {method:'POST',body:JSON.stringify({...data, expected_rig_version:job.rig_version})});
+  async function post(action, data, target, selection) {
+    const binding = selection.batchId ? {expected_batch_id:selection.batchId, expected_item_id:selection.itemId} : {};
+    const next = await request('/api/jobs/' + encodeURIComponent(target.job_id) + '/' + action,
+      {method:'POST',body:JSON.stringify({...data, ...binding, expected_job_id:target.job_id, expected_rig_version:target.rig_version})});
+    if (!selection.isCurrent() || next.job_id !== target.job_id || job !== target) return null;
     await onJob(next);
+    return next;
   }
 
   async function save(exportAfter = false) {
@@ -311,21 +320,26 @@ export function createCanvasWorkbench({ request, onJob, onStatus }) {
       selectTab('Review'); get('canvasWatched').focus(); message('请先观看完整循环并勾选验收。'); return;
     }
     const activate = requiresActivation();
+    let target = job;
+    const selection = captureSelection(target.job_id);
+    if (!selection.isCurrent()) return;
     busy = true; drawActionState();
     try {
       if (isDirty()) {
         message('保存烘焙中，仍可观看左侧预览。');
         const layers = Object.fromEntries(rows.map((row, index) => [row.name, {drawOrder:rows.length - 1 - index, enabled:row.enabled}]));
         const modules = Object.fromEntries([...scales].map(([driver, value]) => [driver, {motion_ratio:value}]));
-        await post('layer-tweaks', {layers, modules, global_motion_scale:overall});
+        target = await post('layer-tweaks', {layers, modules, global_motion_scale:overall}, target, selection);
       }
+      if (!target || !selection.isCurrent() || job !== target) return;
       if (exportAfter && activate) { selectTab('Review'); message('原本静止的部位已激活，请重新看完并确认这版。'); return; }
       if (exportAfter) {
         message('正在生成正式包…');
-        await post('user-signoff', {decision:'pass', reviewer:'Studio 使用者'});
+        const signed = await post('user-signoff', {decision:'pass', reviewer:'Studio 使用者'}, target, selection);
+        if (!signed || !selection.isCurrent() || job !== signed) return;
         selectTab('Review'); message('已验收，可在检查页下载。');
       } else { message('已保存。请核对本版的实际动作。'); }
-    } catch (error) { message(error.message); }
+    } catch (error) { if (selection.isCurrent()) message(error.message); }
     finally { busy = false; drawActionState(); }
   }
 
@@ -363,11 +377,15 @@ export function createCanvasWorkbench({ request, onJob, onStatus }) {
 
   return {
     render,
+    loadedPreview() {
+      return ready && job && !isDirty() ? { jobId: job.job_id, version: job.rig_build_count } : null;
+    },
     hide() {
       if (!job) return;
       controller?.abort(); player?.dispose(); observer?.disconnect(); player = null; observer = null;
       job = null; revision = null; ready = false;
       get('canvasWorkbench').hidden = true;
+      onStatus({ busy: false, ready: false });
     },
   };
 }

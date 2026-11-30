@@ -175,7 +175,7 @@ class FrameSequence:
 
 def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                 character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
-                cleanup=False, tweaks=None, recover_missing=True):
+                cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False):
     parts_dir, plan_path = Path(parts_dir).resolve(), Path(plan_path).resolve()
     out = Path(out_dir).resolve()
     if not isinstance(fps, int) or fps <= 0: raise ValueError('fps must be a positive integer')
@@ -209,10 +209,12 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     (out/'rig-spec/rig-spec.json').write_text(json.dumps(rig_spec, ensure_ascii=False, indent=2))
     made = build_rig(parts_dir, rig_spec, out / 'rig', preset=preset, gain=gain)
     return render_preview(parts_dir, out/'rig', out, fps=fps, rig_spec=rig_spec,
-                          plan_path=plan_path, cleanup_report=cleanup_report, stress_rig_dir=baseline_rig)
+                          plan_path=plan_path, cleanup_report=cleanup_report, stress_rig_dir=baseline_rig,
+                          evidence_root=root, motion_floor_required=motion_floor_required, plan=plan)
 
 
-def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_path=None, cleanup_report=None, stress_rig_dir=None):
+def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_path=None, cleanup_report=None,
+                   stress_rig_dir=None, evidence_root=None, motion_floor_required=False, plan=None):
     """Same preview and diagnostics for Canvas and existing source-sliced rigs."""
     out=Path(out_dir).resolve();parts_dir=Path(parts_dir).resolve();rig_dir=Path(rig_dir).resolve()
     material=json.loads((parts_dir/'parts.json').read_text())
@@ -289,8 +291,18 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     paths += list((out/'rig'/'images').glob('*.png'))
     from src.gates.preview_diagnostics import inspect_dynamic
     stress_renderer = (renderer if Path(stress_rig_dir).resolve() == rig_dir else SpineRenderer(stress_rig_dir)) if stress_rig_dir else None
+    motion_floor = None
+    if motion_floor_required and material.get('materialMode') == 'canvas_layers':
+        from src.gates.motion_floor import inspect_motion_floor
+        (out/'motion-plan.json').write_text(json.dumps(plan or {}, ensure_ascii=False, indent=2), encoding='utf-8')
+        motion_floor = inspect_motion_floor(renderer.spine_path, rig_spec, material, plan or {}, evidence_root=evidence_root)
     dynamic = inspect_dynamic(renderer, dynamic_frames, np.asarray(source), out,
                               parts_dir=parts_dir, material=material, stress_renderer=stress_renderer)
+    unadjusted_stress = None
+    if motion_floor and motion_floor['status'] == 'pass' and motion_floor.get('qualified_reduction_module') and stress_renderer is not renderer:
+        unadjusted_stress = dynamic.get('exposure_stress')
+        dynamic = inspect_dynamic(renderer, dynamic_frames, np.asarray(source), out,
+                                  parts_dir=parts_dir, material=material, stress_renderer=renderer)
     diagnostics = {
         'cleanup': cleanup_report, 'dynamic_checks': dynamic,
         'exposure_stress': dynamic.get('exposure_stress'),
@@ -307,6 +319,11 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         'new_canvas_calls': 0, 'visual_review': 'pending', 'export_approved': False,
         'files': {str(p.relative_to(out)): p.stat().st_size for p in paths},
     }
+    if motion_floor is not None:
+        diagnostics['source_sha256'] = material['originalSourceSHA256']
+        diagnostics['motion_floor'] = motion_floor
+        if unadjusted_stress is not None:
+            diagnostics['unadjusted_exposure_stress'] = unadjusted_stress
     (out/'preview-diagnostics.json').write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
     return diagnostics
 
@@ -322,11 +339,13 @@ def main():
     parser.add_argument('--fps', default=30, type=int)
     parser.add_argument('--gain', default=1.0, type=float)
     parser.add_argument('--cleanup', action='store_true')
+    parser.add_argument('--motion-floor', action='store_true', help='检查 P4 批次动作底线')
     parser.add_argument('--tweaks', type=Path, help='JSON layers/module settings')
     args = parser.parse_args()
     result = run_preview(args.parts_dir, args.plan, args.out_dir, evidence_root=args.evidence_root,
                          character=args.character, preset=args.preset, fps=args.fps, gain=args.gain, cleanup=args.cleanup,
-                         tweaks=json.loads(args.tweaks.read_text()) if args.tweaks else None)
+                         tweaks=json.loads(args.tweaks.read_text()) if args.tweaks else None,
+                         motion_floor_required=args.motion_floor)
     print(json.dumps({key: result[key] for key in ('character', 'files_complete', 'frame_count', 'loop_seam_max_diff')}, ensure_ascii=False))
 
 
