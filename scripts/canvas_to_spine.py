@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
+import hashlib
 import json
 import multiprocessing
 import os
@@ -199,7 +200,7 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
         cleanup_report = inspect_canvas_parts_warnings(parts_dir, evidence_root=root)
     material = json.loads((parts_dir / 'parts.json').read_text(encoding='utf-8'))
     rig_spec = compile_canvas_layer_bindings(parts_dir, plan, out / 'rig-spec',
-        evidence_root=root, character=character, strict_placement=False)
+        evidence_root=root, character=character, strict_placement=False, motion_floor_required=motion_floor_required)
     baseline_rig = out / 'rig'
     if any(value != 1 for value in effective.values()):
         baseline_rig = out / 'stress-baseline'
@@ -295,7 +296,8 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     if motion_floor_required and material.get('materialMode') == 'canvas_layers':
         from src.gates.motion_floor import inspect_motion_floor
         (out/'motion-plan.json').write_text(json.dumps(plan or {}, ensure_ascii=False, indent=2), encoding='utf-8')
-        motion_floor = inspect_motion_floor(renderer.spine_path, rig_spec, material, plan or {}, evidence_root=evidence_root)
+        motion_floor = inspect_motion_floor(renderer.spine_path, rig_spec, material, plan or {},
+                                            evidence_root=evidence_root, parts_root=parts_dir)
     dynamic = inspect_dynamic(renderer, dynamic_frames, np.asarray(source), out,
                               parts_dir=parts_dir, material=material, stress_renderer=stress_renderer)
     unadjusted_stress = None
@@ -322,6 +324,14 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     if motion_floor is not None:
         diagnostics['source_sha256'] = material['originalSourceSHA256']
         diagnostics['motion_floor'] = motion_floor
+        evidence_files = {'plan': out/'motion-plan.json', 'parts': parts_dir/'parts.json',
+                          'spec': out/'rig-spec/rig-spec.json', 'build': rig_dir/'rig-build-report.json',
+                          'stress_150': out/'stress-150-frame.jpg', 'seam': out/'seam-worst-crops.jpg',
+                          'preview_dark': out/f'{character}-preview-dark.mp4'}
+        diagnostics['motion_evidence_sha256'] = {
+            name: hashlib.sha256(file.read_bytes()).hexdigest()
+            for name, file in evidence_files.items() if file.is_file()
+        }
         if unadjusted_stress is not None:
             diagnostics['unadjusted_exposure_stress'] = unadjusted_stress
     (out/'preview-diagnostics.json').write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')

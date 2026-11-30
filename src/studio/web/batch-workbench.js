@@ -209,7 +209,8 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     const item = currentItem();
     $('bwBtnLock').disabled = !item || busyAction || !item.job_id || item.traffic_light === 'pending' ||
       (item.canvas_revision && previewVersion(item) == null) ||
-      (item.motion_floor_required && item.motion_floor?.status !== 'pass');
+      !$('bwReviewWatched').checked || !$('bwReviewer').value.trim() ||
+      (item.motion_floor_required && (item.motion_floor?.status !== 'pass' || !item.reference_comparison_url || !$('bwReferenceWatched').checked));
   }
 
   function renderReviewBar() {
@@ -231,10 +232,16 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
       : item.traffic_summary || '请在下方观看完整循环与微调，满意后点「确认锁定」。';
 
     $('bwBtnLock').hidden = !!item.locked;
+    $('bwAttestation').hidden = !!item.locked;
+    $('bwReferenceAttestation').hidden = !item.motion_floor_required;
     updateLockAvailability();
     const motion = $('bwMotionFloor');
     motion.hidden = !item.motion_floor_required && !item.motion_floor;
-    motion.replaceChildren(...motionFloorLines(item.motion_floor).map(line => {
+    const pressure = item.exposure_stress?.levels?.['1.5x']?.largest_region_px;
+    const ghost = item.dynamic_silhouette_ghost?.levels?.['1.5x']?.largest_region_px;
+    const advisory = [pressure == null ? null : '150% 露底 '+pressure+' px（仅提示）',
+      ghost == null ? null : '150% 动态重影 '+ghost+' px（仅提示）'].filter(Boolean);
+    motion.replaceChildren(...[...motionFloorLines(item.motion_floor), ...advisory].map(line => {
       const entry = document.createElement('li');
       entry.textContent = line;
       return entry;
@@ -262,17 +269,26 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     Object.assign(item, {
       rig_build_count: job.rig_build_count, canvas_revision: job.canvas_revision,
       motion_floor_required: job.motion_floor_required,
+      reference_comparison_url: job.reference_comparison_url,
+      exposure_stress: job.canvas_diagnostics?.exposure_stress,
+      dynamic_silhouette_ghost: job.canvas_diagnostics?.dynamic_silhouette_ghost,
       motion_floor: job.canvas_diagnostics?.motion_floor,
       ...(job.batch_preview_status || {}),
     });
     renderHeader();
     renderSidebar();
-    if (item.item_id === activeItemId) renderReviewBar();
+    if (item.item_id === activeItemId) {
+      $('bwReviewWatched').checked = false;
+      $('bwReferenceWatched').checked = false;
+      renderReviewBar();
+    }
   }
 
   async function selectItem(itemId) {
     ++selectionEpoch;
     activeItemId = itemId;
+    $('bwReviewWatched').checked = false;
+    $('bwReferenceWatched').checked = false;
     onClearJob();
     renderSidebar();
     renderReviewBar();
@@ -469,9 +485,11 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     }
   };
 
+  $('bwReviewer').oninput = $('bwReviewWatched').onchange = $('bwReferenceWatched').onchange = updateLockAvailability;
+
   $('bwBtnLock').onclick = async () => {
     const item = currentItem();
-    if (!batch || !item) return;
+    if (!batch || !item || $('bwBtnLock').disabled) return;
     const version = item.canvas_revision ? previewVersion(item) : item.rig_build_count;
     if (version == null) {
       $('bwActiveSummary').textContent = '请重新打开当前预览并审核，再确认锁定。';
@@ -484,7 +502,9 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
       renderReviewBar();
       const next = await request(
         `/api/batches/${encodeURIComponent(batch.batch_id)}/items/${encodeURIComponent(item.item_id)}/lock`,
-        { method: 'POST', body: JSON.stringify({ reviewer: '批量验收使用者', expected_job_id: item.job_id, expected_rig_version: version }) }
+        { method: 'POST', body: JSON.stringify({ reviewer: $('bwReviewer').value.trim(),
+          full_loop_observed: $('bwReviewWatched').checked, original_and_modules_viewed: $('bwReviewWatched').checked,
+          reference_comparison_observed: $('bwReferenceWatched').checked, expected_job_id: item.job_id, expected_rig_version: version }) }
       );
       if (batch?.batch_id !== selection.batchId) return;
       batch = next;

@@ -104,7 +104,9 @@ python3 scripts/portrait_task.py apply-canvas --job <job_id> --parts-dir <parts�
 | --- | --- | --- |
 | `/api/jobs/<id>/apply-canvas-layers` | `parts_dir`、`plan` 为本机路径，`cleanup: true`，可带 tweaks | 新八秒预览；支持 grounded/airborne |
 | `/api/jobs/<id>/layer-tweaks` | layers/modules（`motion_ratio` 为默认动作的 0–1.5 倍）、`global_motion_scale`（0–1.8），可带当前 `expected_rig_version` | 相乘后每部件封顶 1.5 倍默认动作；实时和烘焙同口径，不累积放大 |
-| `/api/jobs/<id>/user-signoff` | `{"decision":"pass","reviewer":"实际验收人"}` | 四项基础检查通过后，写签收并提供 ZIP/MP4/HTML 下载 |
+| `/api/jobs/<id>/reference-comparison` | `{"reference":"carino","expected_rig_version":1}` | 用官网原片和当前版深底预览生成并排视频；更换版本、贴图、成片会使证据失效 |
+| `/api/jobs/<id>/user-signoff` | `decision: "pass"`、实际 `reviewer`、当前 `expected_rig_version`、人工声明（见下） | 人工确认后仅写签收记录，不导出 |
+| `/api/jobs/<id>/export` | `{"kind":"spine_package","expected_rig_version":1}` | 明确导出当前已签收版的 ZIP/MP4/HTML |
 
 工作台左侧播放、右侧调节。动效滑块、显隐、层级实时改变舞台，不发保存请求；武器与持握手臂联动，避免脱手。只有点击“保存实时微调”才烘焙。如果旧动作幅度为零，先保存以激活，再看完整循环并勾选验收。骨骼线默认关闭，原始诊断移入“开发者与技术详情”。需要区分同类部位时，可在分件清单或规划的模块上写可选中文 `label`。
 
@@ -112,11 +114,13 @@ python3 scripts/portrait_task.py apply-canvas --job <job_id> --parts-dir <parts�
 
 签收前检查文件完整、八秒首尾无缝、静止对齐且主体无大块漏件、刚体无明显拉伸。原图的头身/四肢/武器完整性和实际前后关系由人眼复核，边缘微像素和静态间距仅提示。
 
-Studio 自动检查文件、循环、主体覆盖与刚体形变，写 health 的静止合成结果；人眼看完整循环后点“人工验收通过并导出”。直接 Python 导出时，调用者先核 preview-diagnostics 和原图对照，再写实际签收 JSON：
+Studio 自动检查文件、循环、主体覆盖与刚体形变，露底与动态重影在 100% 判定，150% 仅给出定位提示。P4 动作底线范围内，使用完整部件结构并在检查页生成、观看当前版本的官网并排视频后方可锁定或导出。用户看完整循环后选择“确认验收（不导出）”；另点“导出已签收版本”才生成文件。直接 Python 导出时，调用者先核 preview-diagnostics 和原图对照，再写实际签收 JSON：
 
 ```json
 {"decision":"pass","user_quote":"用户对当前版本的实际确认原话","reviewer":"实际验收人"}
 ```
+
+新签收与工作台锁定都必须由验收人确认完整循环和原画／拆层对照：`full_loop_observed` 和 `original_and_modules_viewed` 均为布尔 `true`。P4 动作底线范围另声明 `reference_comparison_observed: true`；导出会校验签收绑定的当版并排视频摘要。批次锁必须从原批次条目解锁；独立 Job 锁不能被未锁的批次条目接管或清除。排队批导逐项复查原任务与锁定版本；解绑、重锁或重烘焙后的项须重新启动导出。
 
 ```python
 from src.export.exporter import export_default_package

@@ -1057,6 +1057,11 @@
           <ul id="bwMotionFloor" hidden></ul>
         </div>
         <div class="bw-review-controls">
+          <div id="bwAttestation">
+            <label>验收人 <input id="bwReviewer" type="text" maxlength="120" autocomplete="off" /></label>
+            <label><input id="bwReviewWatched" type="checkbox" />已观看完整循环并对照原画和拆层</label>
+            <label id="bwReferenceAttestation" hidden><input id="bwReferenceWatched" type="checkbox" />已观看当前版官网并排视频</label>
+          </div>
           <button id="bwBtnLock" type="button" class="bw-btn bw-btn-lock">确认锁定 ✓</button>
           <button id="bwBtnUnlock" type="button" class="bw-btn" hidden>解锁以修改</button>
           <input id="bwFixNoteInput" type="text" class="bw-input bw-fix-input" placeholder="不符合标准？写一句备注（如：右脚有灰边 / 后摆露底）" />
@@ -1109,12 +1114,19 @@
       <section id="canvasReviewPanel" role="tabpanel" aria-labelledby="canvasReviewTab" hidden>
         <h3>预览体检</h3><ul id="canvasReviewChecks" class="cw-checks"></ul>
         <p id="canvasStressResult" class="cw-note"></p>
+        <div id="canvasReferenceComparison" hidden>
+          <label>官网参考 <select id="canvasReferenceProfile"><option value="carino">卡里诺</option><option value="erika">艾瑞卡</option><option value="rehan">雷恩</option></select></label>
+          <button type="button" id="canvasMakeComparison" class="cw-button">为当前版本生成并排视频</button>
+          <a id="canvasComparisonLink" target="_blank" rel="noopener" hidden>观看并排视频（左：当前版／右：官网）</a>
+        </div>
         <ul id="canvasMotionFloor" class="cw-note"></ul>
         <ul id="canvasLayerWarnings" class="cw-warning-list"></ul>
         <a id="canvasSeamLink" target="_blank" rel="noopener" hidden><img id="canvasSeamImage" alt="原图、起始帧及最大变化帧的接缝对照" loading="lazy"><span>打开原尺寸接缝特写 ↗</span></a>
         <a id="canvasLayerSheet" target="_blank" rel="noopener" hidden>查看全部图层补全总览 ↗</a>
-        <label class="cw-attestation"><input type="checkbox" id="canvasWatched">我已看过完整循环并确认画面无穿帮</label>
-        <button type="button" id="canvasReviewExport" class="cw-button cw-primary">保存当前微调并导出正式包</button>
+        <label class="cw-attestation">实际验收人 <input id="canvasReviewer" type="text" maxlength="120" autocomplete="off"></label>
+        <label class="cw-attestation"><input type="checkbox" id="canvasWatched">我已观看完整循环并对照原画和拆层</label>
+        <label class="cw-attestation" id="canvasReferenceAttestation" hidden><input type="checkbox" id="canvasReferenceWatched">我已观看当前版官网并排视频</label>
+        <button type="button" id="canvasReviewExport" class="cw-button cw-primary">导出已签收版本</button>
         <div id="canvasDownloads" class="cw-downloads"></div>
         <details class="cw-technical"><summary>开发者与技术详情</summary>
           <a id="canvasOpenStandalone" target="_blank" rel="noopener">单独打开单文件 HTML</a>
@@ -1125,7 +1137,7 @@
     </div>
     <footer class="cw-actions"><p id="canvasWorkbenchMessage" role="status">拖动滑块即可看到变化，不必等待保存。</p><div>
       <button type="button" id="btnCanvasTweaks" class="cw-button" disabled>保存实时微调</button>
-      <button type="button" id="btnCanvasSignoff" class="cw-button cw-primary">确认验收并导出</button>
+      <button type="button" id="btnCanvasSignoff" class="cw-button cw-primary">确认验收（不导出）</button>
     </div></footer>
   </aside>
 </section>

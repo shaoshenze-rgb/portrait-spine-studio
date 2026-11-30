@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from src.gates.motion_floor import (REFERENCE, evaluate_motion_floor, motion_binding, requires_motion_floor,
+from src.gates.motion_floor import (REFERENCE, evaluate_motion_floor, measure_screen_track, motion_binding, motion_structure_issues, requires_motion_floor,
                                     _same_patched_pixels, _verify_exposure_proof, _visibility)
 from src.studio.server import StudioJobManager
 
@@ -80,6 +80,52 @@ class MotionFloorTests(unittest.TestCase):
         self.measurements['effect_group']['absolute_tip_peak_px'] = 0
         self.assert_red(self.evaluate(), 'category_below_floor')
 
+    def test_ground_and_fixed_feet_are_not_reduced_or_counted_as_motion(self):
+        ground = dict(id='shadow', role='ground', motion='required', motionProfile='sway', effective_scale=0.)
+        foot = dict(id='planted', role='foot', motion='static', motionProfile='static', effective_scale=0.)
+        metrics = dict(self.measurements, planted=self.measurements['arm'])
+        modules = [*self.modules, ground, foot]
+        report = evaluate_motion_floor(modules, metrics, 1000, self.policy, {}, pose_type='grounded')
+        self.assertEqual(report['status'], 'pass')
+        self.assertEqual(report['categories']['limbs']['modules'], ['arm'])
+        self.assertEqual([row['support'] for row in report['modules'][-2:]], ['ground_or_contact_shadow', 'planted_foot'])
+        modules[1] = dict(modules[1], role='lower_leg')
+        metrics.pop('arm')
+        report = evaluate_motion_floor(modules, metrics, 1000, self.policy, {}, pose_type='grounded')
+        self.assertEqual(report['categories']['limbs']['status'], 'fail')
+
+    def test_one_piece_cannot_qualify_as_both_prop_and_effect(self):
+        self.modules[-2].update(role='prop', pieces=['orb'])
+        self.modules[-1].update(pieces=['orb'])
+        report = self.evaluate()
+        self.assert_red(report, 'duplicate_category_credit')
+        self.assertEqual(report['categories']['weapon']['qualified_modules'], 0)
+        self.assertEqual(report['categories']['effects']['qualified_modules'], 0)
+        self.modules[-1]['pieces'] = ['orb-glow']
+        self.assertEqual(self.evaluate()['status'], 'pass')
+
+    def test_static_foot_or_lower_body_cannot_supply_limb_credit_without_pose(self):
+        for pose in (None, 'airborne', 'grounded'):
+            for role in ('foot', 'lower_body'):
+                with self.subTest(role=role, pose=pose):
+                    module = dict(self.modules[1], role=role, motion='static', motionProfile='static')
+                    result = evaluate_motion_floor([module], self.measurements, 1000, self.policy, {}, pose_type=pose)
+                    self.assertEqual(result['categories']['limbs']['qualified_modules'], 0)
+                    self.assertFalse(result['modules'][0]['moving'])
+
+    def test_screen_motion_matches_anchor_subtraction_and_visible_pair_angle(self):
+        import numpy as np
+        anchor = [[0, 0], [30, 20], [0, 0]]
+        base = [[10, 10], [40, 30], [10, 10]]
+        tip = [[20, 10], [45, 35], [20, 10]]
+        metrics = measure_screen_track(anchor, base, tip)
+        self.assertAlmostEqual(metrics['angle_peak_to_peak_deg'], 45.)
+        self.assertAlmostEqual(metrics['tip_peak_from_rest_px'], np.sqrt(50))
+        self.assertAlmostEqual(metrics['absolute_tip_peak_px'], np.sqrt(1250))
+        masked = measure_screen_track(anchor, base, tip, [True, False, True])
+        self.assertEqual(masked['angle_peak_to_peak_deg'], 0.)
+        self.assertIsNone(measure_screen_track(anchor, base, tip, [False, True, True]))
+
     def test_approved_replacement_must_be_the_specific_moving_module(self):
         inventory = {'substitutions': [{'category': 'weapon', 'role': 'prop', 'module_id': 'bottles',
                                        'part': '药瓶', 'reason': '原画药瓶取代武器'}]}
@@ -111,6 +157,134 @@ class MotionFloorTests(unittest.TestCase):
         self.assertFalse(requires_motion_floor(batch_id, '09'))
         self.assertFalse(requires_motion_floor('different-batch', '10'))
 
+    def test_structure_requires_both_arm_chains_and_two_real_foot_anchors(self):
+        def module(role, side=None, parent=None, motion='sway'):
+            mid = role + (side or '')
+            return dict(id=mid, bone=mid, role=role, side=side, parent=parent,
+                        motionProfile=motion, pieces=[mid])
+
+        modules = [module('head')]
+        for side in ('L', 'R'):
+            modules += [module('upper_arm', side), module('forearm', side, 'upper_arm'+side),
+                        module('upper_leg', side), module('lower_leg', side, 'upper_leg'+side),
+                        module('foot', side, motion='static')]
+        spec = {'pose_type':'grounded', 'ik':[{'bones':['upper_leg'+side, 'lower_leg'+side], 'target':'foot'+side}
+                                                for side in ('L', 'R')]}
+        self.assertEqual(motion_structure_issues(spec, modules, {}), [])
+        face_modules = [dict(modules[0], role='face'), *modules[1:]]
+        self.assertEqual(motion_structure_issues(spec, face_modules, {}), [])
+        face_modules[0]['motionProfile'] = 'static'
+        self.assertEqual([issue['part'] for issue in motion_structure_issues(spec, face_modules, {})], ['head'])
+        spec['ik'].pop()
+        modules = [item for item in modules if item['id'] != 'forearmR']
+        self.assertEqual({item['part'] for item in motion_structure_issues(spec, modules, {})}, {'arm_R', 'leg_R'})
+        absent = {'required_parts':{key:{'status':'not_applicable','reason':'explicit source evidence'} for key in ('arm_R','leg_R')}}
+        self.assertEqual(motion_structure_issues(spec, modules, absent), [])
+
+    def test_150_percent_pressure_and_ghost_are_advisory_but_100_is_blocking(self):
+        from src.studio.server import InvalidJobStateError
+        manager = StudioJobManager.__new__(StudioJobManager)
+        pressure = {'status':'fail', 'threshold_px':20, 'levels':{'1.0x':{'largest_region_px':10}, '1.5x':{'largest_region_px':120}}}
+        job = {'status':'canvas_preview', 'canvas_mode':True, 'canvas_checks':{'basic':True},
+               'canvas_diagnostics':{'exposure_stress':copy.deepcopy(pressure), 'dynamic_silhouette_ghost':copy.deepcopy(pressure)}}
+        self.assertEqual(manager._compute_item_traffic_light({'status':'preview_ready'}, job)[0], 'green')
+        manager._check_canvas_pressure(job)
+        job['canvas_diagnostics']['dynamic_silhouette_ghost']['levels']['1.0x']['largest_region_px'] = 21
+        self.assertEqual(manager._compute_item_traffic_light({'status':'preview_ready'}, job)[0], 'red')
+        with self.assertRaises(InvalidJobStateError):
+            manager._check_canvas_pressure(job)
+
+    def test_comparison_rejects_missing_replaced_or_copied_revision_evidence(self):
+        import hashlib
+        import shutil
+        from src.gates.review_binding import (_comparison_binding, _reference_profile,
+                                               ExportApprovalError, verify_reference_comparison)
+        with tempfile.TemporaryDirectory() as temporary:
+            revision = Path(temporary).resolve()/'job/canvas-r3'
+            (revision/'rig/images').mkdir(parents=True)
+            files = {'rig/rig-build-report.json': b'{"spineFile":"hero.json","character":"hero"}',
+                     'rig/hero.json': b'{"slots":[{"attachment":"arm"}]}', 'rig/images/arm.png': b'arm',
+                     'hero-preview-dark.mp4': b'baked', 'reference-comparison.mp4': b'comparison'}
+            for name, content in files.items():
+                (revision/name).write_bytes(content)
+            with self.assertRaises(ExportApprovalError):
+                verify_reference_comparison(revision)
+            receipt = {'binding':_comparison_binding(revision), 'reference':'carino',
+                       'contract_sha256':_reference_profile('carino')['source_sha256'],
+                       'preview_sha256':hashlib.sha256(files['hero-preview-dark.mp4']).hexdigest(),
+                       'movie_sha256':hashlib.sha256(files['reference-comparison.mp4']).hexdigest()}
+            (revision/'reference-comparison.json').write_text(json.dumps(receipt))
+            self.assertEqual(verify_reference_comparison(revision), revision/'reference-comparison.mp4')
+            stale = shutil.copytree(revision, revision.with_name('canvas-r4'))
+            with self.assertRaises(ExportApprovalError):
+                verify_reference_comparison(stale)
+            for name in ('reference-comparison.mp4', 'hero-preview-dark.mp4', 'rig/images/arm.png'):
+                with self.subTest(file=name):
+                    (revision/name).write_bytes(b'changed')
+                    with self.assertRaises(ExportApprovalError):
+                        verify_reference_comparison(revision)
+                    (revision/name).write_bytes(files[name])
+
+    def test_readonly_audit_only_certifies_matching_lock_and_bound_plan(self):
+        import hashlib
+        from unittest.mock import patch
+        from scripts.audit_motion_floor import audit_batch
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary).resolve()
+            batch = work/'batches'/self.policy['scope']['batch_id']/'batch.json'
+            revision = work/'job/canvas-r3'
+            snapshot = revision/'motion-plan.json'
+            plan = b'{"proof": "archived"}'
+            locked_at = '2026-11-30T00:00:00+00:00'
+            item = dict(character='01', job_id='job', locked=True, locked_revision=3, locked_rig_version=7,
+                        locked_at=locked_at)
+            files = {batch: {'items': [item]}, revision.parent/'job-state.json':
+                     dict(job_id='job', canvas_mode=True, locked=True, locked_at=locked_at,
+                          locked_revision=3, canvas_revision=3, locked_rig_version=7,
+                          rig_build_count=7, canvas_output=str(revision)),
+                     revision/'preview-diagnostics.json': {'parts_dir': str(revision),
+                         'motion_evidence_sha256': {'plan': hashlib.sha256(plan).hexdigest()}},
+                     revision/'rig-spec/rig-spec.json': {}, revision/'parts.json': {},
+                     revision/'rig/rig-build-report.json': {'spineFile': 'job.spine.json'},
+                     revision/'rig/job.spine.json': {}}
+            for path, value in files.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(value))
+            snapshot.write_bytes(plan)
+            with patch('scripts.audit_motion_floor.inspect_motion_floor', return_value={'status': 'pass'}) as inspect:
+                self.assertEqual(audit_batch(batch, {'01'})['items'], [])
+                run = lambda: audit_batch(batch, {'01'}, include_locked=True)['items'][0]
+                self.assertEqual(run()['lock_evidence'], 'verified')
+                self.assertEqual(inspect.call_args.args[3], {'proof': 'archived'})
+                for field, value in [('locked_at', None), ('locked_at', '2026-11-30T00:00:01+00:00'),
+                                     ('locked_revision', True), ('locked_rig_version', True)]:
+                    with self.subTest(field=field, value=value):
+                        batch.write_text(json.dumps({'items': [dict(item, **{field:value})]}))
+                        self.assertEqual(run()['status'], 'fail')
+                job_state = revision.parent/'job-state.json'
+                original_state = files[job_state]
+                for field, values in [('locked_revision', {'locked_revision':True, 'canvas_revision':True}),
+                                      ('locked_rig_version', {'locked_rig_version':True, 'rig_build_count':True})]:
+                    batch.write_text(json.dumps({'items':[dict(item, **{field:1})]}))
+                    job_state.write_text(json.dumps({**original_state, **values}))
+                    self.assertEqual(run()['status'], 'fail')
+                job_state.write_text(json.dumps(original_state))
+                for batch_revision, expected in [(2, 'fail'), (None, 'unverified')]:
+                    batch.write_text(json.dumps({'items': [dict(item, locked_revision=batch_revision)]}))
+                    outcome = run()
+                    self.assertEqual(outcome['status'], expected)
+                    if expected == 'unverified':
+                        self.assertNotIn('motion_floor', outcome)
+                        self.assertEqual(outcome['observed_motion_floor']['status'], 'pass')
+                batch.write_text(json.dumps({'items': [item]}))
+                for contents in (b'{"proof": "stale"}', None):
+                    if contents is None:
+                        snapshot.unlink()
+                    else:
+                        snapshot.write_bytes(contents)
+                    self.assertEqual(run()['status'], 'unverified')
+                    self.assertEqual(inspect.call_args.args[3], {})
+
     def test_batch_refuses_lock_after_preview_job_is_rebound(self):
         from unittest.mock import Mock
         from src.studio.server import InvalidJobStateError
@@ -132,12 +306,12 @@ class MotionFloorTests(unittest.TestCase):
             cleaned = root / 'cleaned.png'
             image = Image.new('RGBA', (8, 8), (200, 0, 0, 255))
             image.save(patch)
-            original_sha = hashlib.sha256(patch.read_bytes()).hexdigest()
+            patch_bytes = patch.read_bytes()
             for position, expected in [((7, 7), True), ((2, 2), False)]:
                 image.putpixel(position, (0, 0, 0, 0))
                 image.save(cleaned)
                 layer = {'image': str(cleaned), 'sha256': hashlib.sha256(cleaned.read_bytes()).hexdigest()}
-                self.assertEqual(_same_patched_pixels(layer, patch, original_sha, [1, 1, 4, 4], root), expected)
+                self.assertEqual(_same_patched_pixels(layer, patch_bytes, [1, 1, 4, 4], root), expected)
 
     def test_backing_pixels_accept_symlinked_evidence_root(self):
         import hashlib
@@ -151,45 +325,71 @@ class MotionFloorTests(unittest.TestCase):
             patch = actual / 'patch.png'
             Image.new('RGBA', (8, 8), (200, 0, 0, 255)).save(patch)
             layer = {'image': 'patch.png', 'sha256': hashlib.sha256(patch.read_bytes()).hexdigest()}
-            self.assertTrue(_same_patched_pixels(layer, patch, 'prior-sha', [1, 1, 4, 4], alias))
+            self.assertTrue(_same_patched_pixels(layer, patch.read_bytes(), [1, 1, 4, 4], alias))
 
     def test_proof_binds_source_material_patched_layer_area_and_150_percent(self):
         import hashlib
+        from PIL import Image
         modules = [{'id': 'arm', 'role': 'arm', 'pieces': ['sleeve']}]
         spec = {'moduleContract': {'modules': modules}}
-        blob = b'fixture patch image'
-        sha = hashlib.sha256(blob).hexdigest()
-        parts = {'parts': [{'name': 'sleeve'}, {'name': 'body', 'canvasLayer': {'sha256': sha}}]}
-        binding = motion_binding(spec, parts, 'source')
-        report = {'source_sha256': 'source', 'motion_floor': {'binding_sha256': binding, 'modules': []},
-                  'exposure_stress': {'status': 'fail', 'threshold_px': 20,
-                    'levels': {'1.5x': {'frames': [{'regions': [{'area_px': 21, 'bbox': [1, 1, 7, 7], 'layers': ['sleeve', 'body']}]}]}}}}
-        plan = {'motion_tuning_evidence': {'module_id': 'arm', 'diagnostics': 'previous.json', 'backing_report': 'backing.json'}}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            for name in ('patch.png', 'current.png', 'texture.png', 'patch-check.jpg', 'stress-150-frame.jpg', 'seam-worst-crops.jpg'):
+                Image.new('RGB', (8, 8), (210, 0, 0)).save(root/name)
+            def digest(name):
+                return hashlib.sha256((root/name).read_bytes()).hexdigest()
+            part = {'name': 'body', 'image': 'texture.png', 'imageSHA256': digest('texture.png'), 'bbox': [0, 0, 8, 8],
+                    'canvasLayer': {'image': 'current.png', 'sha256': digest('patch.png')}}
+            parts = {'parts': [{'name': 'sleeve'}, part]}
+            binding = motion_binding(spec, parts, 'source')
+            report = {'source_sha256': 'source', 'parts_dir': str(root),
+                      'motion_floor': {'binding_sha256': binding, 'modules': []},
+                      'exposure_stress': {'status': 'fail', 'threshold_px': 20, 'levels': {
+                          '1.5x': {'frames': [{'regions': [{'area_px': 21, 'bbox': [1, 1, 7, 7], 'layers': ['sleeve', 'body']}]}]}}}}
             files = {'rig-spec/rig-spec.json': spec, 'rig/rig-build-report.json': {'preset': 'regular', 'gain': 1},
                      'motion-plan.json': {}, 'parts.json': parts,
-                     'backing.json': {'ok': True, 'stats': {'patched_px': 10, 'max_outside_diff': 0,
+                     'backing.json': {'ok': True, 'source_sha256': 'source', 'stats': {'patched_px': 10, 'max_outside_diff': 0,
                                                           'backing_diagnosis': 'usable_backing', 'patched_bbox': [0, 0, 4, 4]},
-                                      'out': 'patch.png', 'check_image': 'patch-check.jpg', 'out_sha256': sha}}
+                                      'out': 'patch.png', 'check_image': 'patch-check.jpg', 'out_sha256': digest('patch.png'),
+                                      'check_image_sha256': digest('patch-check.jpg')}}
             for name, item in files.items():
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(json.dumps(item))
-            for name in ('patch.png', 'patch-check.jpg', 'stress-150-frame.jpg', 'seam-worst-crops.jpg'):
-                (root / name).write_bytes(blob)
-            path = root / 'previous.json'
-            report['parts_dir'] = temporary
-            path.write_text(json.dumps(report))
-            self.assertEqual(_verify_exposure_proof(plan, modules, parts, 'source', binding, 'regular', root), 'arm')
-            self.assertIsNone(_verify_exposure_proof(plan, modules, parts, 'source', 'stale binding', 'regular', root))
+            report['motion_evidence_sha256'] = {key: digest(name) for key, name in {
+                'spec': 'rig-spec/rig-spec.json', 'build': 'rig/rig-build-report.json', 'plan': 'motion-plan.json',
+                'parts': 'parts.json', 'stress_150': 'stress-150-frame.jpg', 'seam': 'seam-worst-crops.jpg'}.items()}
+            (root / 'previous.json').write_text(json.dumps(report))
+            record = {'module_id': 'arm', 'diagnostics': 'previous.json', 'backing_report': 'backing.json',
+                      'diagnostics_sha256': digest('previous.json'), 'backing_report_sha256': digest('backing.json')}
+            plan = {'motion_tuning_evidence': record}
+
+            def verify(expected_binding=binding):
+                return _verify_exposure_proof(plan, modules, parts, 'source', expected_binding, 'regular', root, parts_root=root)
+
+            self.assertEqual(verify(), 'arm')
+            self.assertIsNone(verify('stale binding'))
             self.assertNotEqual(motion_binding(dict(spec, pose_type='airborne'), parts, 'source'), binding)
+            for name in ('current.png', 'texture.png', 'patch.png', 'patch-check.jpg', 'stress-150-frame.jpg',
+                         'seam-worst-crops.jpg', 'parts.json', 'motion-plan.json', 'previous.json', 'backing.json'):
+                with self.subTest(changed_file=name):
+                    path = root / name
+                    original = path.read_bytes()
+                    path.write_bytes(original + b' changed')
+                    self.assertIsNone(verify())
+                    path.write_bytes(original)
+            part['bbox'] = [5, 0, 3, 8]
+            self.assertIsNone(verify())
+            part['bbox'] = [0, 0, 8, 8]
             displaced = copy.deepcopy(files['backing.json'])
             displaced['stats']['patched_bbox'] = [20, 20, 25, 25]
             (root / 'backing.json').write_text(json.dumps(displaced))
-            self.assertIsNone(_verify_exposure_proof(plan, modules, parts, 'source', binding, 'regular', root))
+            record['backing_report_sha256'] = digest('backing.json')
+            self.assertIsNone(verify())
             (root / 'backing.json').write_text(json.dumps(files['backing.json']))
+            record['backing_report_sha256'] = digest('backing.json')
             only_normal = copy.deepcopy(report)
             only_normal['exposure_stress']['levels']['1.0x'] = only_normal['exposure_stress']['levels'].pop('1.5x')
-            path.write_text(json.dumps(only_normal))
-            self.assertIsNone(_verify_exposure_proof(plan, modules, parts, 'source', binding, 'regular', root))
+            (root / 'previous.json').write_text(json.dumps(only_normal))
+            record['diagnostics_sha256'] = digest('previous.json')
+            self.assertIsNone(verify())

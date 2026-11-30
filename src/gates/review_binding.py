@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import nullcontext
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -13,6 +15,119 @@ from PIL import Image
 class ExportApprovalError(ValueError):
     code = "EXPORT_APPROVAL_REQUIRED"
     retryable = False
+
+
+def legacy_p4_batch_lock(batch_id, item):
+    from .motion_floor import motion_floor_batch_id
+    return (batch_id == motion_floor_batch_id() and item.get('locked') is True
+            and str(item.get('character')) in {f'{number:02d}' for number in range(1, 10)}
+            and item.get('locked_revision') is None)
+
+
+def validate_batch_lock_metadata(batch_id, item, job):
+    legacy = legacy_p4_batch_lock(batch_id, item)
+    rig_versions = (item.get('locked_rig_version'), job.get('locked_rig_version'), job.get('rig_build_count'))
+    revisions = (item.get('locked_revision'), job.get('locked_revision'), job.get('canvas_revision'))
+    if (item.get('locked') is not True or job.get('locked') is not True or not item.get('job_id')
+            or item['job_id'] != job.get('job_id') or any(type(value) is not int or value <= 0 for value in rig_versions)
+            or len(set(rig_versions)) != 1):
+        raise ValueError('locked batch item and job rig version do not agree')
+    if job.get('batch_lock_owner') is not None and job['batch_lock_owner'] != [batch_id, item.get('item_id')]:
+        raise ValueError('lock belongs to a different batch item')
+    if job.get('canvas_mode'):
+        checked_revisions = revisions[1:] if legacy else revisions
+        if any(type(value) is not int or value <= 0 for value in checked_revisions) or len(set(checked_revisions)) != 1:
+            raise ValueError('locked Canvas revisions do not agree')
+    elif legacy or any(value is not None for value in revisions):
+        raise ValueError('non-Canvas lock has an unexpected Canvas revision')
+    batch_time = datetime.fromisoformat(item['locked_at'])
+    job_time = datetime.fromisoformat(job['locked_at'])
+    if batch_time.utcoffset() is None or job_time.utcoffset() is None:
+        raise ValueError('lock timestamp lacks a timezone')
+    if batch_time != job_time and (not legacy or abs((batch_time-job_time).total_seconds()) > 1):
+        raise ValueError('batch item and job refer to different lock events')
+    return legacy
+
+
+def _reference_profile(name):
+    from .motion_floor import REFERENCE
+    return json.loads(REFERENCE.read_text(encoding='utf-8'))['profiles'][name]
+
+
+def _comparison_binding(revision):
+    root = revision/'rig'
+    build = resolve_evidence_path('rig-build-report.json', root=root)
+    build_data = build.read_bytes()
+    spine = resolve_evidence_path(json.loads(build_data)['spineFile'], root=root)
+    spine_data = spine.read_bytes()
+    images = sorted({slot['attachment'] for slot in json.loads(spine_data)['slots']})
+    return {'job': revision.parent.name, 'revision': revision.name,
+            'build': hashlib.sha256(build_data).hexdigest(), 'rig': hashlib.sha256(spine_data).hexdigest(),
+            'textures': {name: hashlib.sha256(resolve_evidence_path('images/'+name+'.png', root=root).read_bytes()).hexdigest()
+                         for name in images}}
+
+
+def verify_reference_comparison(revision):
+    revision = Path(revision).resolve()
+    try:
+        record = json.loads(resolve_evidence_path('reference-comparison.json', root=revision).read_bytes())
+        movie = resolve_evidence_path('reference-comparison.mp4', root=revision)
+        build = json.loads(resolve_evidence_path('rig/rig-build-report.json', root=revision).read_bytes())
+        preview = resolve_evidence_path(build['character']+'-preview-dark.mp4', root=revision)
+        if (record['contract_sha256'] != _reference_profile(record['reference'])['source_sha256']
+                or record['binding'] != _comparison_binding(revision)
+                or record['preview_sha256'] != hashlib.sha256(preview.read_bytes()).hexdigest()
+                or record['movie_sha256'] != hashlib.sha256(movie.read_bytes()).hexdigest()
+                or movie.stat().st_size == 0):
+            raise ValueError('comparison revision or file mismatch')
+        return movie
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ExportApprovalError('缺少绑定当前版本的官网并排对比视频，请先生成并观看。') from exc
+
+
+def create_reference_comparison(revision, reference, *, publish_guard=None):
+    import os
+    import subprocess
+    from src.render.renderer import find_ffmpeg
+    from .motion_floor import REFERENCE
+    revision = Path(revision).resolve()
+    root = REFERENCE.parents[2]
+    profile = _reference_profile(reference)
+    official = resolve_evidence_path(profile['file'], root=root)
+    if hashlib.sha256(official.read_bytes()).hexdigest() != profile['source_sha256']:
+        raise ExportApprovalError('官网参考视频字节不符，请恢复合同对应的原始文件。')
+    binding = _comparison_binding(revision)
+    build = json.loads((revision/'rig/rig-build-report.json').read_text(encoding='utf-8'))
+    preview = resolve_evidence_path(build['character']+'-preview-dark.mp4', root=revision)
+    preview_digest = hashlib.sha256(preview.read_bytes()).hexdigest()
+    preview_report = json.loads((revision/'preview-diagnostics.json').read_bytes())
+    if (preview_report.get('motion_evidence_sha256') or {}).get('preview_dark') != preview_digest:
+        raise ExportApprovalError('当前预览没有匹配的生成摘要，请重新生成后再制作并排视频。')
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise ExportApprovalError('找不到用于生成并排预览的 FFmpeg。')
+    movie = revision/'reference-comparison.mp4'
+    temporary = revision/'reference-comparison.tmp.mp4'
+    receipt = revision/'reference-comparison.json'
+    pending = revision/'reference-comparison.tmp.json'
+    panel = 'scale=480:640:force_original_aspect_ratio=decrease,pad=480:640:(ow-iw)/2:(oh-ih)/2:color=0x111111,setsar=1,fps=30,setpts=PTS-STARTPTS'
+    try:
+        subprocess.run([ffmpeg, '-v', 'error', '-y', '-i', str(preview), '-i', str(official),
+                        '-filter_complex', f'[0:v]{panel}[ours];[1:v]crop=iw/2:ih:0:0,{panel}[ref];[ours][ref]hstack=shortest=1',
+                        '-t', '8', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(temporary)],
+                       check=True, capture_output=True, timeout=120)
+        if binding != _comparison_binding(revision) or preview_digest != hashlib.sha256(preview.read_bytes()).hexdigest():
+            raise ExportApprovalError('生成对比时动画版本已变化。')
+        pending.write_text(json.dumps({'binding': binding, 'reference': reference, 'contract_sha256': profile['source_sha256'],
+                                       'preview_sha256': preview_digest,
+                                       'movie_sha256': hashlib.sha256(temporary.read_bytes()).hexdigest()}), encoding='utf-8')
+        with publish_guard() if publish_guard else nullcontext():
+            os.replace(temporary, movie)
+            os.replace(pending, receipt)
+            return verify_reference_comparison(revision)
+    finally:
+        temporary.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
 
 
 VISUAL_DIMENSIONS = ("semanticCompleteness", "rigidShape", "softDeformation", "contactsOcclusion", "loopAppearance")
@@ -311,6 +426,16 @@ def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
                 for key in ("user_quote", "reviewer"))):
             raise ExportApprovalError("人工签收必须明确 pass 并有用户原话或验收人。")
         build = json.loads((rdir / "rig-build-report.json").read_text(encoding="utf-8"))
+        preview_path = rdir.parent / 'preview-diagnostics.json'
+        if ((build.get('moduleContract') or {}).get('motionFloorVersion')
+                or (preview_path.is_file() and json.loads(preview_path.read_bytes()).get('motion_floor') is not None)):
+            movie = verify_reference_comparison(rdir.parent)
+            if (any(signoff.get(key) is not True for key in ('full_loop_observed', 'original_and_modules_viewed',
+                                                          'reference_comparison_observed'))
+                    or signoff.get('reference_comparison_sha256') != hashlib.sha256(movie.read_bytes()).hexdigest()
+                    or not rdir.parent.name.startswith('canvas-r')
+                    or rdir.parent.name != f"canvas-r{signoff.get('revision')}"):
+                raise ExportApprovalError('签收须包含同版的完整循环、原画和官网并排视频观看声明。')
         spine = json.loads((rdir / build["spineFile"]).read_text(encoding="utf-8"))
         images = rdir / "images"
         required = {slot["attachment"] for slot in spine["slots"]}

@@ -3,11 +3,17 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.gates.motion_floor import measure_screen_track
 
 REGIONS = {
     'carino': ('ribbon', (410, 347), ((201, 154), (255, 123), (375, 215))),
@@ -80,14 +86,13 @@ def measure(root, hero, spec):
     anchor, base, tip = votes
     offset = tip - anchor
     radius = np.linalg.norm(offset, axis=1)
-    axis = (centers[2] - centers[1]) + tip - base
-    angle = np.rad2deg(np.unwrap(np.arctan2(axis[:, 1], axis[:, 0])))
+    metrics = measure_screen_track(anchor, centers[1] + base, centers[2] + tip)
     return {'part': name, 'frames': len(frames), 'fps': fps,
-            'angle_peak_to_peak_deg': round(float(np.ptp(angle)), 2),
-            'tip_peak_from_rest_px': round(float(radius.max()), 2),
-            'tip_peak_from_rest_height_pct': round(float(radius.max() * 100 / height), 3),
+            'angle_peak_to_peak_deg': round(metrics['angle_peak_to_peak_deg'], 2),
+            'tip_peak_from_rest_px': round(metrics['tip_peak_from_rest_px'], 2),
+            'tip_peak_from_rest_height_pct': round(metrics['tip_peak_from_rest_px'] * 100 / height, 3),
             'tip_peak_to_peak_xy_px': [round(float(value), 2) for value in np.ptp(offset, axis=0)],
-            'absolute_tip_peak_from_rest_px': round(float(np.linalg.norm(tip, axis=1).max()), 2),
+            'absolute_tip_peak_from_rest_px': round(metrics['absolute_tip_peak_px'], 2),
             'peak_time_s': round(float(radius.argmax() / fps), 3),
             'closure_px': errors, 'usable_points_per_cluster': counts,
             'confidence': 'usable' if min(counts) >= 3 and max(errors) <= LIMIT else 'review',

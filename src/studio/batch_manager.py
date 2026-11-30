@@ -389,7 +389,9 @@ class BatchManager:
                     return copy.deepcopy(item)
             raise BatchItemNotFoundError(batch_id, item_id)
 
-    def find_item_by_job_id(self, job_id: str, *, batch_id: Optional[str] = None) -> Optional[Tuple[str, Dict[str, Any]]]:
+    def find_item_by_job_id(self, job_id: str, *, batch_id: Optional[str] = None,
+                            locked_only: bool = False,
+                            exclude_item: Optional[Tuple[str, str]] = None) -> Optional[Tuple[str, Dict[str, Any]]]:
         with self._lock:
             batches = [self._batch_file(batch_id)] if batch_id else sorted(self.batches_root.glob('*/batch.json'))
             for meta in batches:
@@ -398,7 +400,9 @@ class BatchManager:
                 except FileNotFoundError:
                     continue
                 for item in batch['items']:
-                    if item.get("job_id") == job_id:
+                    if (meta.parent.name, item['item_id']) == exclude_item:
+                        continue
+                    if item.get('job_id') == job_id and (not locked_only or item.get('locked')):
                         return meta.parent.name, item
             return None
 
@@ -449,8 +453,8 @@ class BatchManager:
         *,
         revision: Optional[int] = None,
         rig_version: Optional[int] = None,
+        locked_at: Optional[str] = None,
     ) -> Dict[str, Any]:
-        now = _now_iso()
         return self.update_item(
             batch_id,
             item_id,
@@ -459,7 +463,7 @@ class BatchManager:
                 "status": "approved_locked",
                 "locked_revision": revision,
                 "locked_rig_version": rig_version,
-                "locked_at": now,
+                "locked_at": locked_at or _now_iso(),
                 "fix_note": "",
                 "error": None,
             },
@@ -477,6 +481,8 @@ class BatchManager:
                     "locked": False,
                     "status": next_status,
                     "locked_at": None,
+                    "locked_revision": None,
+                    "locked_rig_version": None,
                 },
                 allow_locked=True,
             )

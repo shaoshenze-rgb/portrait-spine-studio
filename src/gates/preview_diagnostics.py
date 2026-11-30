@@ -454,6 +454,15 @@ def _is_two_sided_exterior_notch(renderer, unwarp_fn, region, time, gain, border
     return False
 
 
+def primary_pressure_status(report, *, optional=False):
+    if not report:
+        return 'not_applicable' if optional else 'missing'
+    level = (report.get('levels') or {}).get('1.0x')
+    if level is not None:
+        return 'fail' if level['largest_region_px'] > report['threshold_px'] else 'pass'
+    return report.get('status', 'missing')
+
+
 def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, threshold=None):
     """Measure missing opaque interior and open seams near material contacts at both gains."""
     roles = {m['id']:m.get('role') for m in modules}
@@ -519,7 +528,7 @@ def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, th
         levels[key] = {'peak_exposure_px':peak, 'largest_region_px':largest, 'frames':frames}
         if largest > threshold:
             warnings.append({'code':'max_slider_exposure','gain':gain,'peak_exposure_px':peak,'largest_region_px':largest})
-    return {'status':'fail' if warnings else 'pass','threshold_px':threshold,'sample_times':list(times),
+    return {'status':primary_pressure_status({'levels':levels,'threshold_px':threshold}),'threshold_px':threshold,'sample_times':list(times),
             'levels':levels,'warnings':warnings,'contact_pairs':[pair for pair, _, _ in contacts],
             'edge_guard_px':edge_guard,'body_layer_count':len(body),
             'anchor_registered':anchor_bone is not None,'anchor_bone':anchor_bone}, worst or (
@@ -636,7 +645,7 @@ def inspect_dynamic_silhouette_ghost(renderer, parts_dir, material, modules, tim
             warnings.append({'code': 'dynamic_silhouette_ghost', 'gain': gain,
                              'peak_ghost_px': peak, 'largest_region_px': largest})
     return {
-        'status': 'fail' if warnings else 'pass',
+        'status': primary_pressure_status({'levels': levels, 'threshold_px': threshold}),
         'threshold_px': threshold,
         'levels': levels,
         'warnings': warnings,

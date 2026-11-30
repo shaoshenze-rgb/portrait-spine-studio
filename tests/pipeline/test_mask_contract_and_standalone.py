@@ -696,7 +696,7 @@ class GroundedStabilityPhysicsTests(unittest.TestCase):
         self.assertLessEqual(sum(abs(t[0]) for t in a_mot['module_torso']['rotate']), 1.7)
         self.assertLessEqual(sum(abs(t[0]) for t in a_mot['module_torso']['tx']), sum(AIRBORNE_BREATH_TX) + 0.01)
 
-    def test_unified_upper_body_plan_mode_supports_grounded_and_airborne_without_neck_cut(self):
+    def test_unified_upper_body_plan_mode_rejects_new_grounded_and_airborne_plans(self):
         from src.studio.module_contract import validate_module_contract
         from src.studio.vision_schema import VisionReviewRequired
         import hashlib, tempfile
@@ -724,9 +724,8 @@ class GroundedStabilityPhysicsTests(unittest.TestCase):
                 ],
                 'occlusions': [],
             }
-            # Valid under canvas_layers + unified_upper_body
-            c = validate_module_contract(base_grounded, input_sha256=h, image_size=(128, 160), material_mode='canvas_layers')
-            self.assertEqual(c['plan_mode'], 'unified_upper_body')
+            with self.assertRaisesRegex(VisionReviewRequired, "仅保留历史读取"):
+                validate_module_contract(base_grounded, input_sha256=h, image_size=(128, 160), material_mode='canvas_layers')
 
             # Standard mode STILL rejects missing head / single active hard body
             std = dict(base_grounded, plan_mode='standard')
@@ -747,10 +746,9 @@ class GroundedStabilityPhysicsTests(unittest.TestCase):
             with self.assertRaises(VisionReviewRequired):
                 validate_module_contract(no_legs, input_sha256=h, image_size=(128, 160), material_mode='canvas_layers')
 
-            # Airborne unified_upper_body with torso + active effect_group passes
             air_ok = {**no_legs, 'pose_type': 'airborne'}
-            c_air = validate_module_contract(air_ok, input_sha256=h, image_size=(128, 160), material_mode='canvas_layers')
-            self.assertEqual(c_air['plan_mode'], 'unified_upper_body')
+            with self.assertRaisesRegex(VisionReviewRequired, "仅保留历史读取"):
+                validate_module_contract(air_ok, input_sha256=h, image_size=(128, 160), material_mode='canvas_layers')
 
             # Airborne unified_upper_body with ONLY torso + static ground (single active module) is rejected
             air_single = {

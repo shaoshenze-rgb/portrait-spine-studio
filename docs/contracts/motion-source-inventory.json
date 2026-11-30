@@ -1,7 +1,26 @@
 {
   "version": 1,
-  "note": "按原图 SHA-256 保存独立核证的部位清单。仅原图确实没有该类别时可在 categories 中登记 not_applicable 和具体理由；不能从当前分层缺件推断。未登记的类别仍必检。",
+  "note": "按实际绑定的原图 SHA-256 登记，不能从成片缺模块反推原画缺类别。未登记仍必检。随身体的护腕、护手与爪甲默认属四肢/护甲；有独立使用语义的爪刃、实体法器及悬浮道具归武器/道具。纯法术光球、旋涡、光晕归特效；实体法球与可分开的光晕可分计，不能用同一层两次。固定落影和接触影归 ground，不计特效。",
   "sources": {
+    "f427ea6e7b0bebe5302f53e79502f30e346ceaa9764e01c173347eecd6fb1b16": {
+      "part_classes": {"手上实体球": "weapon", "实体球外圈光晕": "effects"}
+    },
+    "4743c7721b6401bab8aff277c7b61c5d9737d845e54dec1385089c74ff9db8d1": {
+      "part_classes": {"掌边紫色实体球": "weapon", "紫球外圈光晕": "effects"}
+    },
+    "28cc7842cbd347aaa87bb9e7f02b7c1fc52fcf9727fbf8e74eeeba201906a0b6": {
+      "categories": {"effects": {"status": "not_applicable", "reason": "02 原画只有贴合法书、法杖的材质光纹，无离开道具轮廓的独立特效。"}}
+    },
+    "205ab4288cedbf334c3519c66b1911eb784cc7f885aeb680290bb7b4c2a612ab": {
+      "categories": {"effects": {"status": "not_applicable", "reason": "05 原画的亮边属于发尾、护甲与服饰，未见独立粒子、光带或法术层。"}},
+      "part_classes": {"爪甲": "weapon", "护腕": "armor"}
+    },
+    "6d1d8372a4fb315dfa58b49fda33c4e2bb8904e8735937b9d49618173d869891": {
+      "part_classes": {"爪甲": "weapon", "护腕": "armor"}
+    },
+    "601bd954584d4c635795fb874f4ae6fa0f90433c7f6c8eb51777f9d24b30a67a": {
+      "part_classes": {"爪甲": "weapon", "护腕": "armor"}
+    },
     "d4631fcc7d1129b8371feda3ba6b03e682af144a600dad0fa1c22533ed18c8bf": {
       "categories": {"weapon": {"status": "not_applicable", "reason": "原画双手空着，只有护腕、翅片与服饰；没有手持武器或独立道具。"}}
     },

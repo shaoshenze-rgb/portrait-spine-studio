@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -69,6 +70,26 @@ class CanvasLayerRigTests(unittest.TestCase):
         self.assertFalse(projection['productionIntakeReady']); self.assertFalse(projection['exportAllowed'])
         with self.assertRaisesRegex(ExportApprovalError, 'Canvas独立层绑定候选'):
             ensure_export_approved(self.root/'rig')
+
+    def test_motion_floor_canvas_binding_accepts_enabled_face_as_head(self):
+        plan = copy.deepcopy(self.plan)
+        plan['modules'][2]['role'] = 'face'
+        inventory = {'required_parts': {
+            part: {'status': 'not_applicable', 'reason': 'This fixture only contains torso and face.'}
+            for part in ('arm_L', 'arm_R', 'leg_L', 'leg_R')
+        }}
+        with patch('src.gates.motion_floor._source_inventory', return_value=inventory):
+            rig = compile_canvas_layer_bindings(self.parts, plan, self.root/'face-binding',
+                                                evidence_root=self.root, motion_floor_required=True)
+            modules = rig['moduleContract']['modules']
+            self.assertEqual([module['role'] for module in modules if module['id'] == 'head'], ['face'])
+            manifest_path = self.parts/'parts.json'
+            material = json.loads(manifest_path.read_bytes())
+            next(part for part in material['parts'] if part['name'] == 'head')['enabled'] = False
+            manifest_path.write_text(json.dumps(material), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '必需动作结构未齐：head'):
+                compile_canvas_layer_bindings(self.parts, plan, self.root/'disabled-face-binding',
+                                              evidence_root=self.root, motion_floor_required=True)
 
     def test_pivot_move_and_grounded_downgrade_are_not_accepted(self):
         for case in ('pivot', 'grounded'):

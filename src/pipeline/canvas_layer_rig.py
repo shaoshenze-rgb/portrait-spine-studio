@@ -23,7 +23,7 @@ from .module_rig import (_bone, _topological, _validate_rig_mask_placement, smoo
 
 
 def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
-                                  character="canvas_layers", strict_placement=True):
+                                  character="canvas_layers", strict_placement=True, motion_floor_required=False):
     """Create a new, explicit binding candidate. Never infer or move joint points."""
     import base64
     advisory_notes = {}
@@ -262,5 +262,13 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
            'placementWarnings': placement_warnings, 'centerlineWarnings': centerline_warnings,
            'moduleContract': projected, 'preserve_visual_joints': True}
     validate_module_rig_spec(rig)
+    if motion_floor_required:
+        from src.gates.motion_floor import _source_inventory, motion_structure_issues
+        active = {part['name'] for part in material['parts'] if part.get('enabled', True)}
+        issues = motion_structure_issues(rig, [module for module in projection if active.intersection(module['pieces'])],
+                                        _source_inventory(material['originalSourceSHA256']))
+        if issues:
+            raise VisionReviewRequired('必需动作结构未齐：' + '、'.join(issue['part'] for issue in issues))
+        projected['motionFloorVersion'] = 'structured-screen-motion-v1'
     (out/'rig-spec.json').write_text(json.dumps(rig, ensure_ascii=False, indent=2))
     return rig

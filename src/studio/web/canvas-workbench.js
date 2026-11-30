@@ -55,9 +55,13 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const locked = isLocked();
     get('btnCanvasTweaks').disabled = locked || !dirty;
     get('btnCanvasTweaks').classList.toggle('cw-dirty', dirty && !locked);
-    const motionFailed = job?.motion_floor_required && job?.canvas_diagnostics?.motion_floor?.status !== 'pass';
-    get('btnCanvasSignoff').disabled = locked || motionFailed;
-    get('canvasReviewExport').disabled = locked || motionFailed || !get('canvasWatched').checked;
+    const motion = job?.canvas_diagnostics?.motion_floor;
+    const motionFailed = job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
+    const comparisonMissing = job?.motion_floor_required && (!job.reference_comparison_url || dirty);
+    get('btnCanvasSignoff').disabled = locked || dirty || motionFailed || comparisonMissing || !get('canvasWatched').checked ||
+      !get('canvasReviewer').value.trim() || (job?.motion_floor_required && !get('canvasReferenceWatched').checked);
+    get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || motionFailed || comparisonMissing;
+    get('canvasMakeComparison').disabled = locked || dirty;
     get('canvasGlobal').disabled = locked;
     get('canvasReset').disabled = locked || !initial;
     for (const control of get('canvasControlScroll').querySelectorAll('[data-local-control]')) {
@@ -89,6 +93,7 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
 
   function availabilityChanged() {
     get('canvasWatched').checked = false;
+    get('canvasReferenceWatched').checked = false;
     frameState();
     message(isDirty() ? '实时预览已更新 · 尚未保存' : '当前与已保存版本一致');
     drawActionState();
@@ -191,6 +196,11 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
   function drawOrder() { get('canvasOrderRows').replaceChildren(...rows.map((row, index) => makeRow(row, 'order', index))); }
 
   function drawChecks() {
+    get('canvasReferenceComparison').hidden = !job.motion_floor_required;
+    get('canvasReferenceAttestation').hidden = !job.motion_floor_required;
+    const comparison = get('canvasComparisonLink');
+    comparison.hidden = !job.reference_comparison_url;
+    if (job.reference_comparison_url) comparison.href = job.reference_comparison_url;
     const motion = job.canvas_diagnostics?.motion_floor;
     get('canvasMotionFloor').hidden = !job.motion_floor_required && !motion;
     get('canvasMotionFloor').replaceChildren(...motionFloorLines(motion).map(line => element('li', '', line)));
@@ -205,7 +215,10 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const result = get('canvasStressResult');
     if (pressure?.levels?.['1.5x']) {
       const [base,high] = ['1.0x','1.5x'].map(key=>pressure.levels[key].peak_exposure_px);
-      result.textContent = '全身露底压力：100% '+base+' px · 150% '+high+' px'+(pressure.status==='pass'?' · 通过':' · 待修');
+      const primaryFailed = pressure.levels['1.0x'].largest_region_px > pressure.threshold_px;
+      const ghost = job.canvas_diagnostics?.dynamic_silhouette_ghost?.levels?.['1.5x']?.largest_region_px;
+      result.textContent = '全身露底压力：100% '+base+' px'+(primaryFailed?' · 待修':' · 通过')+
+        '；150% '+high+' px（仅提示）'+(ghost == null ? '' : '；150% 重影 '+ghost+' px（仅提示）');
     } else { result.textContent = '当前版本未生成压力体检，请重新保存预览。'; }
     const labels = new Map(rows.map(row => [row.name, row.label]));
     const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length && motion?.status !== 'fail';
@@ -287,6 +300,7 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     reference = serialize();
     if (!initial) initial = { rows: rows.map(row => ({...row})), scales: new Map(scales), overall };
     get('canvasWatched').checked = false;
+    get('canvasReferenceWatched').checked = false;
     highlight(null); drawMotion(); drawOrder(); updateEyes(); updateRanges(); drawActionState(); drawChecks();
     controller?.abort();
     const pending = new AbortController(); controller = pending;
@@ -314,10 +328,11 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     return next;
   }
 
-  async function save(exportAfter = false) {
+  async function save(signAfter = false) {
     if (isLocked()) return;
-    if (exportAfter && !get('canvasWatched').checked) {
-      selectTab('Review'); get('canvasWatched').focus(); message('请先观看完整循环并勾选验收。'); return;
+    if (signAfter && (isDirty() || !get('canvasWatched').checked || !get('canvasReviewer').value.trim()
+        || (job?.motion_floor_required && !get('canvasReferenceWatched').checked))) {
+      selectTab('Review'); message('请先保存、实际观看并完成验收声明。'); return;
     }
     const activate = requiresActivation();
     let target = job;
@@ -332,16 +347,34 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
         target = await post('layer-tweaks', {layers, modules, global_motion_scale:overall}, target, selection);
       }
       if (!target || !selection.isCurrent() || job !== target) return;
-      if (exportAfter && activate) { selectTab('Review'); message('原本静止的部位已激活，请重新看完并确认这版。'); return; }
-      if (exportAfter) {
-        message('正在生成正式包…');
-        const signed = await post('user-signoff', {decision:'pass', reviewer:'Studio 使用者'}, target, selection);
+      if (signAfter && activate) { selectTab('Review'); message('原本静止的部位已激活，请重新看完并确认这版。'); return; }
+      if (signAfter) {
+        message('正在保存验收记录…');
+        const signed = await post('user-signoff', {decision:'pass', reviewer:get('canvasReviewer').value.trim(),
+          full_loop_observed:get('canvasWatched').checked, original_and_modules_viewed:get('canvasWatched').checked,
+          reference_comparison_observed:get('canvasReferenceWatched').checked}, target, selection);
         if (!signed || !selection.isCurrent() || job !== signed) return;
-        selectTab('Review'); message('已验收，可在检查页下载。');
+        selectTab('Review'); message('验收已记录，尚未导出。');
       } else { message('已保存。请核对本版的实际动作。'); }
     } catch (error) { if (selection.isCurrent()) message(error.message); }
     finally { busy = false; drawActionState(); }
   }
+
+  get('canvasMakeComparison').onclick = async () => {
+    if (isLocked() || isDirty() || !job) return;
+    const target = job, selection = captureSelection(target.job_id);
+    if (!selection.isCurrent()) return;
+    busy = true; drawActionState();
+    try {
+      const next = await post('reference-comparison', {reference: get('canvasReferenceProfile').value}, target, selection);
+      if (next && selection.isCurrent()) {
+        get('canvasWatched').checked = false;
+        get('canvasReferenceWatched').checked = false;
+        message('并排视频已就绪，请在确认前观看。');
+      }
+    } catch (error) { if (selection.isCurrent()) message(error.message); }
+    finally { busy = false; drawActionState(); }
+  };
 
   for (const id of tabs) {
     const button = get('canvas' + id + 'Tab');
@@ -368,8 +401,26 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     drawMotion(); drawOrder(); updateEyes(); updateRanges(); availabilityChanged();
   };
   get('btnCanvasTweaks').onclick = () => save();
-  get('btnCanvasSignoff').onclick = get('canvasReviewExport').onclick = () => save(true);
+  get('btnCanvasSignoff').onclick = () => save(true);
+  get('canvasReviewExport').onclick = async () => {
+    if (!job?.canvas_signed || isDirty() || busy) return;
+    const target = job, selection = captureSelection(target.job_id);
+    if (!selection.isCurrent()) return;
+    busy = true; drawActionState();
+    try {
+      const path = '/api/jobs/' + encodeURIComponent(target.job_id);
+      await request(path + '/export', {method:'POST', body:JSON.stringify({kind:'spine_package', expected_rig_version:target.rig_version})});
+      const next = await request(path);
+      if (selection.isCurrent() && job === target && next.rig_version === target.rig_version) {
+        await onJob(next);
+        message('正式包已生成，可在检查页下载。');
+      }
+    } catch (error) { if (selection.isCurrent()) message(error.message); }
+    finally { busy = false; drawActionState(); }
+  };
   get('canvasWatched').onchange = drawActionState;
+  get('canvasReferenceWatched').onchange = drawActionState;
+  get('canvasReviewer').oninput = drawActionState;
   get('canvasSeamButton').onclick = () => {
     selectTab('Review'); get('canvasSeamLink').focus({preventScroll:true});
     get('canvasSeamLink').scrollIntoView({block:'nearest'});

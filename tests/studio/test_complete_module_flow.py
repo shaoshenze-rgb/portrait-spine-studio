@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -16,6 +17,7 @@ from PIL import Image
 from src.export.exporter import export_default_package, export_transparent_web
 from src.gates.review_binding import ExportApprovalError, VISUAL_DIMENSIONS
 from src.studio.server import StudioJobManager, InvalidJobStateError, create_studio_server
+from src.studio.batch_manager import BatchManager
 from src.studio.nl_adjust import classify_and_polish_adjustment
 from src.render.renderer import find_ffmpeg
 from tests.pipeline.test_complete_modules import fixture
@@ -221,6 +223,37 @@ class TestCompleteModuleFlow(unittest.TestCase):
             for key in ('packed_h264_mp4', 'alpha_vp9_webm', 'poster_webp'):
                 self.assertTrue(Path(web[key]).is_file())
 
+    def test_visual_review_refuses_direct_lock_and_batch_lock_before_publish(self):
+        job = self.generate()
+        job_id = job['job_id']
+        internal = self.manager._jobs[job_id]
+        report = Path(internal['job_dir'])/'rig/health-report.json'
+        before = report.read_bytes()
+        payload = self.decision(job)
+        internal['locked'] = True
+        with self.assertRaises(InvalidJobStateError) as raised:
+            self.manager.review_job(job_id, payload)
+        self.assertEqual(raised.exception.code, 'JOB_LOCKED')
+        internal['locked'] = False
+
+        external = BatchManager(self.manager.work_dir)
+        batch = external.create_or_rescan_batch(self.root)
+        item_id = batch['items'][0]['item_id']
+        external.update_item(batch['batch_id'], item_id, {'job_id':job_id})
+        compute = self.manager._review_binding
+
+        def bind_then_lock(current):
+            result = compute(current)
+            external.lock_item(batch['batch_id'], item_id, rig_version=job['rig_build_count'])
+            return result
+
+        with patch.object(self.manager, '_review_binding', side_effect=bind_then_lock):
+            with self.assertRaises(InvalidJobStateError) as raised:
+                self.manager.review_job(job_id, payload)
+        self.assertEqual(raised.exception.code, 'JOB_LOCKED')
+        self.assertEqual(report.read_bytes(), before)
+        self.assertIsNone(internal['visual_review'])
+
     def test_source_plan_and_rig_change_revoke_direct_export(self):
         for kind in ('source', 'plan', 'rig'):
             with self.subTest(kind=kind):
@@ -243,6 +276,20 @@ class TestCompleteModuleFlow(unittest.TestCase):
         for status in ('pending', 'fail'):
             stored['health_report']['quality']['machineQC']['status'] = status
             with self.assertRaises(InvalidJobStateError): self.manager.review_job(job['job_id'], self.decision(job))
+
+    def test_direct_module_export_rejects_stale_batch_lock_before_writing(self):
+        job = self.generate()
+        job_id = job['job_id']
+        ready = self.manager.review_job(job_id, self.decision(job))
+        external = BatchManager(self.manager.work_dir)
+        batch = external.create_or_rescan_batch(self.root)
+        item_id = batch['items'][0]['item_id']
+        external.update_item(batch['batch_id'], item_id, {'job_id':job_id})
+        external.lock_item(batch['batch_id'], item_id, rig_version=ready['rig_build_count'])
+        with self.assertRaises(InvalidJobStateError) as raised:
+            self.manager.export_job(job_id, {})
+        self.assertEqual(raised.exception.http_status, 409)
+        self.assertFalse((Path(self.manager._jobs[job_id]['job_dir'])/'exports').exists())
 
     def test_previous_qc_rules_cannot_reuse_visual_export_approval(self):
         job = self.generate(); self.manager.review_job(job['job_id'], self.decision(job))

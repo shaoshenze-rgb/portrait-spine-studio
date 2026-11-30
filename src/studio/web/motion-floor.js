@@ -15,5 +15,8 @@ export function motionFloorLines(report) {
     lines.push(item.label + '：在动 ' + item.moving_modules + '，达标 ' + item.qualified_modules + '/' + item.minimum_moving_modules + ' · ' + limits + (measure.length ? ' · ' + measure.join('；') : '') + (item.reason ? ' · ' + item.reason : ''));
   }
   for (const item of report.substitutions ?? []) lines.push(item.part + '：' + item.reason + ' · ' + (item.status === 'pass' ? '达标' : '未达标'));
+  for (const issue of report.issues ?? []) {
+    if (issue.code === 'required_motion_structure_missing') lines.push('必需动作结构未齐：' + issue.part);
+  }
   return lines;
 }

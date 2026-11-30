@@ -577,9 +577,11 @@ def apply_edit_patch(
 
     report = {
         'ok': True,
+        'source_sha256': sha(original_path),
         'out': str(out_p),
         'out_sha256': sha(out_p),
         'check_image': check_path,
+        'check_image_sha256': sha(check_path) if check_path else None,
         'provenance': {
             'operation': 'edit-image',
             'canvas_scene_id': scene_id,

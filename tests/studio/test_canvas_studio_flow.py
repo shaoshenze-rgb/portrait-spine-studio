@@ -11,6 +11,9 @@ from tests.pipeline import test_canvas_layer_rig as fixtures
 from src.studio.server import StudioJobManager,create_studio_server
 from src.studio.batch_manager import BatchManager
 
+HUMAN_APPROVAL = {'reviewer':'test-human', 'full_loop_observed':True, 'original_and_modules_viewed':True,
+                  'reference_comparison_observed':True}
+
 class CanvasStudioFlowTests(unittest.TestCase):
     def setUp(self):
         f=fixtures.CanvasLayerRigTests();f.setUp();self.addCleanup(f.doCleanups);self.root=f.root
@@ -94,13 +97,287 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.make_external_batch(job, batch_id)
         with urllib.request.urlopen(self.url + path) as response:
             self.assertTrue(json.load(response)['motion_floor_required'])
-        status, detail = self.post(path + '/user-signoff', {'decision': 'pass'})
+        status, detail = self.post(path + '/user-signoff', {'decision': 'pass', 'expected_rig_version':job['rig_version']})
         self.assertEqual(status, 400, detail)
         with self.assertRaisesRegex(InvalidJobStateError, '动作底线'):
             self.server.job_manager.lock_job(job['job_id'])
-        status, latest = self.post(path + '/apply-canvas-layers', config)
-        self.assertEqual(status, 200, latest)
-        self.assertEqual(latest['canvas_diagnostics']['motion_floor']['status'], 'fail')
+        status, detail = self.post(path + '/apply-canvas-layers', config)
+        self.assertEqual(status, 400, detail)
+        self.assertIn('必需动作结构', detail['message'])
+
+    def test_direct_preview_does_not_publish_after_persistent_batch_lock(self):
+        from scripts.canvas_to_spine import run_preview
+        path, config, job = self.preview_fixture()
+        external, batch_id, item_id = self.make_external_batch(job)
+        manager = self.server.job_manager
+        state_path = Path(manager._jobs[job['job_id']]['job_dir'])/'job-state.json'
+        before = state_path.read_bytes()
+
+        def bake_then_lock(*args, **kwargs):
+            result = run_preview(*args, **kwargs)
+            external.lock_item(batch_id, item_id, revision=job['canvas_revision'], rig_version=job['rig_version'])
+            return result
+
+        with patch('scripts.canvas_to_spine.run_preview', side_effect=bake_then_lock):
+            status, error = self.post(path+'/apply-canvas-layers', config)
+        self.assertEqual(status, 409, error)
+        self.assertEqual(error['errorCode'], 'JOB_LOCKED')
+        self.assertEqual(state_path.read_bytes(), before)
+        self.assertTrue(external.get_item(batch_id, item_id)['locked'])
+        self.assertEqual(manager.get_job(job['job_id'])['canvas_revision'], job['canvas_revision'])
+
+    def test_scoped_signoff_lock_and_export_require_comparison_before_mutation(self):
+        path, _, job = self.preview_fixture()
+        manager = self.server.job_manager
+        internal = manager._jobs[job['job_id']]
+        internal['canvas_diagnostics']['motion_floor'] = {'status':'pass', 'structure_checked':True}
+        manager._persist_job_meta(internal)
+        payload = {'decision':'pass', 'expected_rig_version':job['rig_version']}
+        with patch.object(manager, '_motion_floor_required', return_value=True):
+            for action in ('user-signoff','lock','export'):
+                with self.subTest(action=action):
+                    status, detail = self.post(path+'/'+action, payload)
+                    self.assertEqual(status, 409, detail)
+                    self.assertIn('并排对比视频', detail['message'])
+        self.assertFalse((Path(internal['canvas_output'])/'user-signoff.json').exists())
+        self.assertFalse(internal.get('locked'))
+
+    def test_canvas_signoff_and_batch_lock_reject_missing_human_attestation(self):
+        path, _, job = self.preview_fixture()
+        external, batch_id, item_id = self.make_external_batch(job)
+        lock_path = f'/api/batches/{batch_id}/items/{item_id}/lock'
+        binding = {'decision':'pass', 'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version']}
+        for key, bad_value in [('reviewer', '  '), ('full_loop_observed', 'true'), ('original_and_modules_viewed', False)]:
+            payload = {**binding, **HUMAN_APPROVAL, key:bad_value}
+            for endpoint in (path+'/user-signoff', path+'/lock', lock_path):
+                with self.subTest(field=key, endpoint=endpoint):
+                    status, response = self.post(endpoint, payload)
+                    self.assertEqual(status, 400, response)
+        self.assertFalse(external.get_item(batch_id, item_id)['locked'])
+        self.assertFalse((Path(self.server.job_manager._jobs[job['job_id']]['canvas_output'])/'user-signoff.json').exists())
+        status, detail = self.post(lock_path, {**binding, **HUMAN_APPROVAL})
+        self.assertEqual(status, 200, detail)
+
+    def test_batch_locked_job_requires_batch_unlock_and_clears_lock_metadata(self):
+        path, config, job = self.preview_fixture()
+        external, batch_id, item_id = self.make_external_batch(job)
+        item_path = f'/api/batches/{batch_id}/items/{item_id}'
+        manager = self.server.job_manager
+        binding = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version'], **HUMAN_APPROVAL}
+        status, detail = self.post(item_path+'/lock', binding)
+        self.assertEqual(status, 200, detail)
+        locked = external.get_item(batch_id, item_id)
+        status, error = self.post(path+'/unlock', {})
+        self.assertEqual(status, 409, error)
+        self.assertEqual(error['errorCode'], 'JOB_LOCKED')
+        self.assertTrue(manager.get_job(job['job_id'])['locked'])
+        self.assertEqual(external.get_item(batch_id, item_id), locked)
+
+        internal = manager._jobs[job['job_id']]
+        internal['locked'] = False
+        status, error = self.post(path+'/lock', binding)
+        self.assertEqual(status, 409, error)
+        self.assertEqual(error['errorCode'], 'JOB_LOCKED')
+        self.assertFalse(manager.get_job(job['job_id'])['locked'])
+        self.assertEqual(external.get_item(batch_id, item_id), locked)
+        status, error = self.post(path+'/apply-canvas-layers', config)
+        self.assertEqual(status, 409, error)
+        self.assertEqual(error['errorCode'], 'JOB_LOCKED')
+        status, error = self.post(item_path+'/lock', binding)
+        self.assertEqual(status, 409, error)
+        status, error = self.post(item_path+'/unlock', {})
+        self.assertEqual(status, 409, error)
+        self.assertEqual(external.get_item(batch_id, item_id), locked)
+        internal['locked'] = True
+
+        for field, value in [('locked_at', 'stale'), ('locked_revision', 0), ('locked_revision', None), ('locked_rig_version', 0)]:
+            with self.subTest(field=field):
+                external.update_item(batch_id, item_id, {field:value}, allow_locked=True)
+                for action in ('/lock', '/unlock'):
+                    status, error = self.post(item_path+action, binding)
+                    self.assertEqual(status, 409, error)
+                self.assertTrue(manager.get_job(job['job_id'])['locked'])
+                self.assertEqual(external.get_item(batch_id, item_id)[field], value)
+                external.update_item(batch_id, item_id, {field:locked[field]}, allow_locked=True)
+
+        external.update_item(batch_id, item_id, {'locked_revision':None}, allow_locked=True)
+        internal.update(locked_revision=None, canvas_revision=None)
+        self.assertEqual(self.post(item_path+'/unlock', {})[0], 409)
+        internal.update(locked_revision=job['canvas_revision'], canvas_revision=job['canvas_revision'])
+        external.update_item(batch_id, item_id, {'locked_revision':locked['locked_revision']}, allow_locked=True)
+        rig_file = Path(internal['canvas_output'])/'rig'/Path(job['rig_url']).name
+        moved = rig_file.with_suffix('.missing')
+        rig_file.rename(moved)
+        try:
+            self.assertEqual(self.post(item_path+'/lock', binding)[0], 409)
+            self.assertEqual(self.post(item_path+'/unlock', {})[0], 409)
+        finally:
+            moved.rename(rig_file)
+
+        status, detail = self.post(item_path+'/unlock', {})
+        self.assertEqual(status, 200, detail)
+        for record in (external.get_item(batch_id, item_id), manager.get_job(job['job_id'])):
+            self.assertFalse(record['locked'])
+            for field in ('locked_at', 'locked_revision', 'locked_rig_version'):
+                self.assertIsNone(record[field])
+        status, detail = self.post(item_path+'/lock', binding)
+        self.assertEqual(status, 200, detail)
+        restored = external.get_item(batch_id, item_id)
+        self.assertNotEqual(locked['locked_at'], restored['locked_at'])
+        self.assertEqual(restored['locked_revision'], job['canvas_revision'])
+        self.assertEqual(restored['locked_rig_version'], job['rig_version'])
+
+    def test_unlocked_batch_item_cannot_adopt_or_clear_independent_job_lock(self):
+        path, _, job = self.preview_fixture()
+        external, batch_id, item_id = self.make_external_batch(job)
+        item_path = f'/api/batches/{batch_id}/items/{item_id}'
+        binding = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version'], **HUMAN_APPROVAL}
+        status, locked = self.post(path+'/lock', binding)
+        self.assertEqual(status, 200, locked)
+        for action in ('/lock', '/unlock'):
+            status, error = self.post(item_path+action, binding)
+            self.assertEqual(status, 409, error)
+        self.assertFalse(external.get_item(batch_id, item_id)['locked'])
+        stored = self.server.job_manager.get_job(job['job_id'])
+        self.assertTrue(stored['locked'])
+        self.assertEqual(locked['locked_at'], stored['locked_at'])
+        status, exported = self.post(path+'/export', {'expected_rig_version':job['rig_version']})
+        self.assertEqual(status, 200, exported)
+        self.assertTrue(exported['files'])
+        self.assertFalse(external.get_item(batch_id, item_id)['locked'])
+        self.assertEqual(self.post(path+'/unlock', {})[0], 200)
+
+    def test_queued_batch_export_refuses_job_rebind_or_relock(self):
+        path, config, job = self.preview_fixture()
+        external, batch_id, item_id = self.make_external_batch(job)
+        manager = self.server.job_manager
+        lock_path = f'/api/batches/{batch_id}/items/{item_id}/lock'
+        binding = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version'], **HUMAN_APPROVAL}
+        status, detail = self.post(lock_path, binding)
+        self.assertEqual(status, 200, detail)
+        queued = external.get_item(batch_id, item_id)
+        output = self.root/'queued-export'
+
+        def run():
+            with patch('src.studio.server.export_job_with_profile') as exporter:
+                manifest = manager._run_batch_export_worker(batch_id, [queued], {}, output, None)
+                self.assertEqual(manifest['exported_count'], 0)
+                self.assertEqual(manifest['error_count'], 1)
+                exporter.assert_not_called()
+
+        external.update_item(batch_id, item_id, {'job_id':'replacement'}, allow_locked=True)
+        run()
+        self.assertNotEqual(external.get_item(batch_id, item_id)['status'], 'exported')
+        external.update_item(batch_id, item_id, {'job_id':job['job_id']}, allow_locked=True)
+        self.assertEqual(self.post(lock_path.replace('/lock','/unlock'), {})[0], 200)
+        status, detail = self.post(lock_path, binding)
+        self.assertEqual(status, 200, detail)
+        run()
+        self.assertEqual(self.post(lock_path.replace('/lock','/unlock'), {})[0], 200)
+        status, newer = self.post(path+'/apply-canvas-layers', config)
+        self.assertEqual(status, 200, newer)
+        status, detail = self.post(lock_path, dict(binding, expected_rig_version=newer['rig_version']))
+        self.assertEqual(status, 200, detail)
+        run()
+        self.assertNotEqual(external.get_item(batch_id, item_id)['status'], 'exported')
+
+    def test_exports_refuse_persisted_job_changes_not_reflected_in_memory(self):
+        path, _, job = self.preview_fixture()
+        external, batch_id, item_id = self.make_external_batch(job)
+        manager = self.server.job_manager
+        binding = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version'], **HUMAN_APPROVAL}
+        status, detail = self.post(f'/api/batches/{batch_id}/items/{item_id}/lock', binding)
+        self.assertEqual(status, 200, detail)
+        queued = external.get_item(batch_id, item_id)
+        job_path = Path(manager._jobs[job['job_id']]['job_dir'])/'job-state.json'
+        original_state = job_path.read_bytes()
+        original_record = json.loads(original_state)
+        with patch('src.studio.server.export_job_with_profile') as batch_exporter, \
+                patch('src.studio.server.export_default_package') as job_exporter:
+            for change in ({'locked':False}, {'batch_lock_owner':['other','item']}, {'locked_at':'stale'},
+                           {'locked_revision':9}, {'locked_rig_version':9}, {'rig_build_count':9},
+                           {'canvas_revision':9}, {'canvas_output':'replacement'}, {'canvas_signoff':None},
+                           {'character':'27'}, {'canvas_diagnostics':{'motion_floor':{'status':'fail'}}},
+                           {'canvas_checks':{'files_complete':False}}, {'health_report':{'quality':{}}},
+                           {'module_contract':{'version':1}}, {'new_persisted_field':'must not be overwritten'}):
+                with self.subTest(change=change):
+                    updated = json.dumps({**original_record, **change}).encode()
+                    incoming = job_path.with_suffix('.external')
+                    incoming.write_bytes(updated)
+                    incoming.replace(job_path)
+                    result = manager._run_batch_export_worker(batch_id, [queued], {}, self.root/'stale-export', None)
+                    self.assertEqual((result['exported_count'], result['error_count']), (0, 1))
+                    self.assertIn('磁盘', result['errors'][0]['error'])
+                    self.assertEqual(self.post(path+'/export', binding)[0], 409)
+                    self.assertEqual(job_path.read_bytes(), updated)
+                    self.assertEqual(external.get_item(batch_id, item_id), queued)
+            batch_exporter.assert_not_called()
+            job_exporter.assert_not_called()
+        job_path.write_bytes(original_state)
+
+    def test_batch_export_refuses_changed_queued_character_or_label(self):
+        _, _, job = self.preview_fixture()
+        external, batch_id, item_id = self.make_external_batch(job)
+        manager = self.server.job_manager
+        binding = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version'], **HUMAN_APPROVAL}
+        status, detail = self.post(f'/api/batches/{batch_id}/items/{item_id}/lock', binding)
+        self.assertEqual(status, 200, detail)
+        queued = external.get_item(batch_id, item_id)
+        destination = self.root/'changed-identity-export'
+        with patch('src.studio.server.export_job_with_profile') as exporter:
+            for field in ('character', 'display_name'):
+                external.update_item(batch_id, item_id, {field:'new-identity'}, allow_locked=True)
+                result = manager._run_batch_export_worker(batch_id, [queued], {}, destination, None)
+                self.assertEqual((result['exported_count'], result['error_count']), (0, 1))
+                self.assertNotEqual(external.get_item(batch_id, item_id)['status'], 'exported')
+                external.update_item(batch_id, item_id, {field:queued[field]}, allow_locked=True)
+            exporter.assert_not_called()
+        self.assertFalse((destination/queued['character']).exists())
+
+    def test_export_does_not_publish_files_if_job_changes_during_render(self):
+        path, _, job = self.preview_fixture()
+        binding = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version'], **HUMAN_APPROVAL}
+        self.assertEqual(self.post(path+'/user-signoff', {**binding, 'decision':'pass'})[0], 200)
+        internal = self.server.job_manager._jobs[job['job_id']]
+        job_path = Path(internal['job_dir'])/'job-state.json'
+        changed = {**json.loads(job_path.read_bytes()), 'character':'new-identity'}
+        destination = Path(internal['canvas_output'])/'exports'
+        destination.mkdir()
+        (destination/'test.zip').write_bytes(b'previous approved export')
+
+        def render_package(rig, out, **kwargs):
+            archive, html = out/'test.zip', out/'test.html'
+            archive.write_bytes(b'new package')
+            html.write_bytes(b'new preview')
+            job_path.write_text(json.dumps(changed))
+            return {'zip_path':str(archive), 'standalone_html':str(html)}
+
+        with patch('src.studio.server.export_default_package', side_effect=render_package):
+            status, error = self.post(path+'/export', binding)
+        self.assertEqual(status, 409, error)
+        self.assertEqual((destination/'test.zip').read_bytes(), b'previous approved export')
+        self.assertFalse((destination/'test.html').exists())
+        self.assertEqual(json.loads(job_path.read_bytes()), changed)
+        self.assertFalse(internal['exports'])
+        self.assertEqual(list(destination.parent.glob('.studio-export-*')), [])
+
+    def test_direct_export_checks_batch_lock_and_refuses_detached_job(self):
+        path, _, job = self.preview_fixture()
+        external, batch_id, item_id = self.make_external_batch(job)
+        binding = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version'], **HUMAN_APPROVAL}
+        status, result = self.post(f'/api/batches/{batch_id}/items/{item_id}/lock', binding)
+        self.assertEqual(status, 200, result)
+        snapshot = external.get_item(batch_id, item_id)
+        with patch('src.studio.server.export_default_package') as exporter:
+            for changes in ({'locked_at':'2026-11-30T00:00:00+00:00'}, {'locked_rig_version':2}, {'job_id':'replacement'}):
+                with self.subTest(changes=changes):
+                    external.update_item(batch_id, item_id, changes, allow_locked=True)
+                    status, response = self.post(path+'/export', {'expected_rig_version':job['rig_version']})
+                    self.assertEqual(status, 409, response)
+                    external.update_item(batch_id, item_id, snapshot, allow_locked=True)
+            exporter.assert_not_called()
+        status, result = self.post(path+'/export', {'expected_rig_version':job['rig_version']})
+        self.assertEqual(status, 200, result)
 
     def test_prepare_apply_tweak_signoff_export(self):
         status,job=self.post('/api/jobs',{'filename':'sample.png','image_base64':base64.b64encode(self.source.read_bytes()).decode()})
@@ -147,8 +424,10 @@ class CanvasStudioFlowTests(unittest.TestCase):
         # Hiding a layer can expose missing original pixels; re-enable before signing.
         status,job=self.post(path+'/layer-tweaks',{'expected_job_id':job['job_id'],'expected_rig_version':job['rig_version'],'layers':{'flame':{'enabled':True}}})
         self.assertEqual(status,200,job)
-        status,job=self.post(path+'/user-signoff',{'decision':'pass','reviewer':'test-human'})
+        status,job=self.post(path+'/user-signoff',{'decision':'pass','expected_rig_version':job['rig_version'],**HUMAN_APPROVAL})
         self.assertEqual(status,200,job);self.assertEqual(job['status'],'ready')
+        self.assertTrue(job['canvas_signed'])
+        self.assertFalse(job['exports'])
         with urllib.request.urlopen(self.url+path) as response:
             self.assertEqual(json.load(response)['status'],'ready')
         status,record=self.post(path+'/export',{'kind':'spine_package'});self.assertEqual(status,200,record)
