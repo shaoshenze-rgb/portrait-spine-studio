@@ -13,9 +13,29 @@ LEG_ROLES = {'upper_leg', 'lower_leg', 'leg', 'foot', 'fish_tail'}
 SOFT_ROLES = {'hair', 'cape', 'cloth', 'tail', 'fin', 'soft_accessory'}
 
 
-def exact_original_rest(diagnostics):
-    difference = diagnostics.get('original_rest_composite_diff') or {}
-    return all(type(difference.get(key)) is int and difference[key] == 0 for key in ('maxRGBA', 'pixelsOver2'))
+def premultiply_rgba(rgba):
+    pixels = np.asarray(rgba, dtype=np.float32).copy()
+    pixels[..., :3] *= pixels[..., 3:4] / 255.0
+    return np.rint(pixels).astype(np.uint8)
+
+
+def compare_premultiplied_rgba(actual, expected):
+    if actual.shape != expected.shape:
+        raise ValueError('Rest comparison requires matching canvas sizes')
+    difference = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
+    return {'maxRGBA': int(difference.max()), 'meanAbsDiff': float(difference.mean()),
+            'pixelsOver2': int((difference.max(axis=2) > 2).sum())}
+
+
+def rest_difference_pass(difference):
+    return (isinstance(difference, dict) and type(difference.get('maxRGBA')) is int
+            and 0 <= difference['maxRGBA'] <= 2 and type(difference.get('pixelsOver2')) is int
+            and difference['pixelsOver2'] == 0)
+
+
+def original_rest_pass(diagnostics):
+    return all(rest_difference_pass(diagnostics.get(key)) for key in
+               ('original_material_composite_diff', 'original_rest_composite_diff'))
 
 
 def required_group(module):

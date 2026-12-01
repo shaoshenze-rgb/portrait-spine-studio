@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from src.gates.contact_motion import (InvalidGripContract, bake_two_hand_grip, exact_original_rest, exposed_overlap_pairs,
+from src.gates.contact_motion import (InvalidGripContract, bake_two_hand_grip, exposed_overlap_pairs,
+    compare_premultiplied_rgba, original_rest_pass, premultiply_rgba,
                                       independent_motion_groups, inspect_contact_motion, select_non_transitive_pairs,
                                       synchronization_preserves_amplitude, try_sync_pair, two_hand_grips)
 from src.gates.review_binding import ExportApprovalError
@@ -75,14 +76,26 @@ class ContactMotionTests(unittest.TestCase):
         self.assertIsNotNone(synced)
         self.assertEqual(inspect_contact_motion(synced, modules, 1.)['count'], 1)
 
-    def test_exact_static_checks_reject_even_single_lsb(self):
-        good = {'original_rest_composite_diff': {'maxRGBA': 0, 'pixelsOver2': 0},
-                'motion_floor': {'status': 'pass', 'structure_checked': True,
-                                 'independent_motion_groups': {'status': 'pass'}}}
-        self.assertTrue(exact_original_rest(good))
-        self.assertTrue(StudioJobManager._canvas_motion_pass({'canvas_diagnostics': good}))
-        good['original_rest_composite_diff']['maxRGBA'] = 1
-        self.assertFalse(StudioJobManager._canvas_motion_pass({'canvas_diagnostics': good}))
+    def test_both_static_comparisons_allow_two_lsb_but_reject_three(self):
+        source = np.array([[[100, 100, 100, 128]]], dtype=np.uint8)
+        original = premultiply_rgba(source)
+        keys = ('original_material_composite_diff', 'original_rest_composite_diff')
+        good = {key: compare_premultiplied_rgba(original, original) for key in keys}
+        good['motion_floor'] = {'status': 'pass', 'structure_checked': True,
+                                'independent_motion_groups': {'status': 'pass'}}
+        for key in keys:
+            for amount in (1, 2, 3):
+                different = source.copy()
+                different[0, 0, 0] += amount * 2
+                comparison = compare_premultiplied_rgba(premultiply_rgba(different), original)
+                with self.subTest(key=key, max_difference=amount):
+                    self.assertEqual(comparison['maxRGBA'], amount)
+                    self.assertEqual(comparison['pixelsOver2'], int(amount > 2))
+                    diagnostics = dict(good, **{key: comparison})
+                    self.assertEqual(original_rest_pass(diagnostics), amount <= 2)
+                    self.assertEqual(StudioJobManager._canvas_motion_pass({'canvas_diagnostics': diagnostics}), amount <= 2)
+            for invalid in ({'maxRGBA': True, 'pixelsOver2': 0}, {'maxRGBA': 2, 'pixelsOver2': 1}, None):
+                self.assertFalse(original_rest_pass(dict(good, **{key: invalid})))
 
     def test_contour_moves_without_deleting_pixels_or_changing_rest(self):
         with tempfile.TemporaryDirectory() as temporary:

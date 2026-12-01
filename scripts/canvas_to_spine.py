@@ -26,6 +26,8 @@ from src.pipeline.canvas_layer_rig import compile_canvas_layer_bindings
 from src.pipeline.build_rig import build_rig
 from src.render.renderer import SpineRenderer, find_ffmpeg, write_preview_mp4, over_bg
 from src.export.exporter import export_standalone_html
+from src.gates.contact_motion import (compare_premultiplied_rgba as _diff, original_rest_pass,
+                                     premultiply_rgba as _pm, rest_difference_pass)
 
 
 
@@ -152,18 +154,6 @@ def _stream_dual_preview_mp4s(rig_dir: Path, dark_path: Path, light_path: Path, 
                 proc.wait()
             if proc.stderr is not None:
                 proc.stderr.close()
-
-
-def _pm(image):
-    rgba = np.asarray(image.convert('RGBA')).astype(np.float32)
-    rgba[..., :3] *= rgba[..., 3:4] / 255.
-    return np.rint(rgba).astype(np.uint8)
-
-
-def _diff(a, b):
-    diff = np.abs(a.astype(np.int16) - b.astype(np.int16))
-    return {'maxRGBA': int(diff.max()), 'meanAbsDiff': float(diff.mean()),
-            'pixelsOver2': int((diff.max(axis=2) > 2).sum())}
 
 
 class FrameSequence:
@@ -328,7 +318,8 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         draw.text((x+12, y+8), label, fill=(255, 255, 255))
     sheet.save(out / 'contact-sheet-keyframes.jpg', quality=94)
     with Image.open(material['source']) as setup:
-        reference = _pm(setup)
+        reference = _pm(setup.convert('RGBA'))
+    original_pm = _pm(source)
     paths = [out/'rig'/'rig-build-report.json', out/'rig'/f'{character}.spine.json', html,
              out/f'{character}-preview-dark.mp4', out/f'{character}-preview-light.mp4']
     paths += list((out/'rig'/'images').glob('*.png'))
@@ -355,7 +346,8 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         'frame_count': total, 'files_complete': all(p.is_file() and p.stat().st_size > 0 for p in paths),
         'loop_seam_max_diff': _diff(frame_zero, renderer.frame(duration))['maxRGBA'],
         'rest_composite_diff': _diff(frame_zero, reference),
-        'original_rest_composite_diff': _diff(frame_zero, _pm(source)),
+        'original_material_composite_diff': _diff(reference, original_pm),
+        'original_rest_composite_diff': _diff(frame_zero, original_pm),
         'setup_pose_composite_diff': _diff(renderer.frame(None), reference),
         'placement_warnings': rig_spec.get('placementWarnings', []),
         'advisory_notes': rig_spec.get('moduleContract', {}).get('advisoryNotes', {}),
@@ -367,10 +359,11 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         sync_path = out / 'contact-sync.json'
         if sync_path.is_file():
             diagnostics['contact_sync'] = json.loads(sync_path.read_text())
-        from src.gates.contact_motion import exact_original_rest
-        if not exact_original_rest(diagnostics):
+        if not original_rest_pass(diagnostics):
             motion_floor['status'] = 'fail'
-            motion_floor['issues'].append({'code': 'original_rest_composite_changed', **diagnostics['original_rest_composite_diff']})
+            for key in ('original_material_composite_diff', 'original_rest_composite_diff'):
+                if not rest_difference_pass(diagnostics[key]):
+                    motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **diagnostics[key]})
         diagnostics['source_sha256'] = material['originalSourceSHA256']
         diagnostics['motion_floor'] = motion_floor
         evidence_files = {'plan': out/'motion-plan.json', 'parts': parts_dir/'parts.json',

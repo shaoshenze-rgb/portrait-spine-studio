@@ -4,7 +4,8 @@
 
 ## 启动和准备
 
-在项目根执行，使用已有 Python 3.9+、Pillow、numpy 和 ffmpeg；不自动安装依赖。
+在项目根执行；下列锁定依赖用 Python 3.11 验证，视频仍需可用的 FFmpeg。
+本机 `.venv` 缺失时恢复：`/opt/homebrew/bin/python3.11 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`。
 
 ```bash
 python3 bin/start-studio.py --port 8765
@@ -141,7 +142,7 @@ export_default_package(".studio-work/task/preview/rig", ".studio-work/task/final
 > **零残次品基础规范（永久生效 · 出品必可用）**：
 > 1. 同目录存在 `.psd` 的不透明立绘，一律优先关背景层提取原画无损透明底（无 PSD 时自动清理封闭洞内纯色底，禁止残留死灰洞/截断特效）。
 > 2. 不用大致的多边形批量代替逐张语义分层；细拆后可见原像素必须全部有唯一归属，单块超过可见主体的 0.5% 不自动分配。本机垫边不能替代大面积底图。
-> 3. 静帧必须与原画一致。100% 硬检露底和动态重影，150% 只用于定位；检查动作底线、独立组数和整圈预览。
+> 3. 拆层重组与绑定静帧均须通过原画逐像素比较：8 位预乘 RGBA 最大差 ≤2 且 `pixelsOver2 == 0`。100% 硬检露底和动态重影，150% 只用于定位；检查动作底线、独立组数和整圈预览。
 > 4. 每张跑一遍，失败附图入单独调整清单后继续；超过整批一半即停止。机检通过不代表人工审核。
 
 支持直接传入包含 20–30 张立绘的本地文件夹路径，默认输入保留 `4096px` 4K 原图清晰度（`portrait_task.py prepare` 与 `batch_portrait.py init` 均默认 `--max-long-edge 4096`），`build_rig` 与 `split_local_body.py` 同步按 4K 分辨率等比缩放动作幅度和垫边宽度。

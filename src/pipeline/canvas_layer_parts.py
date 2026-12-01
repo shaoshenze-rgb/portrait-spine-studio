@@ -333,10 +333,11 @@ def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
     reference = out / 'setup_composite.png'
     composite.save(reference)
     # Original art comparison is a separate, UNSIGNED visual review requirement.
-    delta = np.abs(np.asarray(composite).astype(np.int16) - original.astype(np.int16))
+    from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba
+    difference = compare_premultiplied_rgba(premultiply_rgba(composite), premultiply_rgba(original))
     comparison = {'status': 'pending', 'requiresVisualReview': True,
                   'originalSource': str(source), 'originalSourceSHA256': _sha(source),
-                  'maxRGBA': int(delta.max()), 'pixelsOver2': int((delta.max(axis=2) > 2).sum())}
+                  **difference}
     (out / 'source_comparison.json').write_text(json.dumps(comparison, indent=2))
     result = {'version': '1.0', 'materialMode': 'canvas_layers', 'canvas': size,
               'source': str(reference), 'sourceSHA256': _sha(reference),

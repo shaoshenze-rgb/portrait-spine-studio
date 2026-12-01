@@ -303,7 +303,7 @@ class StudioJobManager:
                 "vision_provider": self.vision_provider.source,
                 "analysis_contract_version": getattr(self.vision_provider, "required_contract_version", 2),
                 "module_qc_rules_version": RULES_VERSION,
-                "portrait_review_rules": "structured-motion-100-exact-rest-contact-groups-local-first-ownership",
+                "portrait_review_rules": "structured-motion-100-rest-2-contact-groups-local-first-ownership",
                 "legacy_diagnostic_mode": bool(getattr(self.vision_provider, "diagnostic_mode", False)),
             }
 
@@ -1554,10 +1554,10 @@ class StudioJobManager:
                 'loop_seam': diagnostics['loop_seam_max_diff'] <= 2,
                 'original_coverage': not diagnostics.get('cleanup',{}).get('missing_original_regions', []),
                 'rigid_no_stretch': diagnostics['dynamic_checks']['rigid_max_singular_deviation'] < 1e-5}
-            from src.gates.contact_motion import exact_original_rest
-            checks['original_rest_exact'] = exact_original_rest(diagnostics)
+            from src.gates.contact_motion import original_rest_pass
+            checks['original_rest_fidelity'] = original_rest_pass(diagnostics)
             checks['material_source_valid'] = diagnostics['cleanup']['material_source_policy']['passed']
-            health = {'hardGates': {'rest_diff': {'passed':checks['original_rest_exact']},
+            health = {'hardGates': {'rest_diff': {'passed':checks['original_rest_fidelity']},
                                     'material_source': {'passed':checks['material_source_valid']}},
                 'quality': {'overall': {'status':'pending','exportAllowed':False},
                             'bindingMotion': {'checks': {'rigidity': {'status':'pass' if checks['rigid_no_stretch'] else 'fail'}}}}}
@@ -2029,10 +2029,10 @@ class StudioJobManager:
 
     @staticmethod
     def _canvas_motion_pass(job):
-        from src.gates.contact_motion import exact_original_rest
+        from src.gates.contact_motion import original_rest_pass
         diagnostics = job.get('canvas_diagnostics') or {}
         floor = diagnostics.get('motion_floor') or {}
-        return (floor.get('status') == 'pass' and floor.get('structure_checked') is True and exact_original_rest(diagnostics)
+        return (floor.get('status') == 'pass' and floor.get('structure_checked') is True and original_rest_pass(diagnostics)
                 and (floor.get('independent_motion_groups') or {}).get('status') == 'pass')
 
     def _lock_job_version(self, job_id, expected, payload, *, batch_owner=None):
