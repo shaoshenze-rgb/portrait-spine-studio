@@ -303,7 +303,7 @@ class StudioJobManager:
                 "vision_provider": self.vision_provider.source,
                 "analysis_contract_version": getattr(self.vision_provider, "required_contract_version", 2),
                 "module_qc_rules_version": RULES_VERSION,
-                "portrait_review_rules": "structured-motion-100-exact-rest-contact-groups",
+                "portrait_review_rules": "structured-motion-100-exact-rest-contact-groups-local-first",
                 "legacy_diagnostic_mode": bool(getattr(self.vision_provider, "diagnostic_mode", False)),
             }
 
@@ -1500,7 +1500,11 @@ class StudioJobManager:
     def apply_canvas_layers_job(self, job_id, payload, *, tweak_binding=None):
         """Local aligned layers go directly to a preview; no model/service calls."""
         from scripts.canvas_to_spine import run_preview
+        from src.pipeline.canvas_layer_cleanup import InvalidMaterialSourceError, read_preview_material
         from PIL import Image
+        if not isinstance(payload, dict) or any(not isinstance(payload.get(key), str) or not payload[key].strip()
+                                                for key in ('parts_dir', 'plan')):
+            raise ValueError('请提供分层目录与动作计划。')
         with self._state_lock:
             job = self._jobs.get(job_id)
             if job is None: raise JobNotFoundError(job_id)
@@ -1525,19 +1529,19 @@ class StudioJobManager:
                     raise InvalidJobStateError('标准流程已运行一遍；请查看待审核预览或单独调整清单。', 409)
             parts = Path(config['parts_dir']).resolve()
             plan_path = Path(config['plan']).resolve()
-            material = json.loads((parts/'parts.json').read_text())
+            root = Path(os.path.commonpath([str(parts), str(plan_path.parent), job['job_dir']]))
+            material, original = read_preview_material(parts, evidence_root=root)
             if not (Path(job['job_dir'])/'matted.png').is_file():
                 raise ValueError('请先完成当前原图预处理。')
-            with Image.open(material['originalSource']) as source, Image.open(Path(job['job_dir'])/'matted.png') as current:
+            with Image.open(Path(job['job_dir'])/'matted.png') as current:
                 import numpy as np
-                if not np.array_equal(np.asarray(source.convert('RGBA')), np.asarray(current.convert('RGBA'))):
+                if not np.array_equal(original, np.asarray(current.convert('RGBA'))):
                     raise ValueError('Canvas原图与当前上传角色不同。')
             revision = job.get('canvas_revision', 0) + 1
             destination = Path(job['job_dir'])/('canvas-r'+str(revision))
             while destination.exists():
                 revision += 1
                 destination = Path(job['job_dir'])/('canvas-r'+str(revision))
-            root = Path(os.path.commonpath([str(parts), str(plan_path.parent), job['job_dir']]))
             started = True
             diagnostics = run_preview(parts, plan_path, destination, evidence_root=root,
                 character=job['character'], preset=job['preset'], gain=job['gain'], fps=30,
@@ -1552,7 +1556,9 @@ class StudioJobManager:
                 'rigid_no_stretch': diagnostics['dynamic_checks']['rigid_max_singular_deviation'] < 1e-5}
             from src.gates.contact_motion import exact_original_rest
             checks['original_rest_exact'] = exact_original_rest(diagnostics)
-            health = {'hardGates': {'rest_diff': {'passed':checks['original_rest_exact']}},
+            checks['material_source_valid'] = diagnostics['cleanup']['material_source_policy']['passed']
+            health = {'hardGates': {'rest_diff': {'passed':checks['original_rest_exact']},
+                                    'material_source': {'passed':checks['material_source_valid']}},
                 'quality': {'overall': {'status':'pending','exportAllowed':False},
                             'bindingMotion': {'checks': {'rigidity': {'status':'pass' if checks['rigid_no_stretch'] else 'fail'}}}}}
             (destination/'rig/health-report.json').write_text(json.dumps(health))
@@ -1585,6 +1591,8 @@ class StudioJobManager:
                     if not bit.get('locked'):
                         self.batch_manager.update_item(bid, bit['item_id'], {'status': 'preview_ready', 'error': None})
                 return self._public_view(job)
+        except InvalidMaterialSourceError:
+            raise
         except Exception:
             if started and not job.get('canvas_mode'):
                 with self._job_publish_guard(job):
@@ -1669,6 +1677,29 @@ class StudioJobManager:
                 or primary_pressure_status(diagnostics.get('dynamic_silhouette_ghost'), optional=True) == 'fail'):
             raise InvalidJobStateError('先通过 100% 露底和动态重影检查；150% 仅供定位。')
 
+    @staticmethod
+    def _canvas_source_check(job):
+        diagnostics = job.get('canvas_diagnostics') or {}
+        policy = ((diagnostics.get('cleanup') or {}).get('material_source_policy') or {})
+        passed = policy.get('passed')
+        if passed is True and not isinstance(policy.get('canvas_intake_evidence'), dict):
+            passed = None
+        return (job.get('canvas_checks') or {}).get('material_source_valid'), passed
+
+    def _require_canvas_material_source(self, job):
+        from src.gates.review_binding import ExportApprovalError, verify_preview_material_source
+
+        flags = self._canvas_source_check(job)
+        if any(flag is False for flag in flags):
+            raise InvalidJobStateError('分层来源或原图、贴图摘要不符。')
+        if any(flag is not True for flag in flags):
+            raise InvalidJobStateError('本版缺少分层来源校验，请重新生成预览。', 409)
+        diagnostics = job['canvas_diagnostics']
+        try:
+            verify_preview_material_source(diagnostics['cleanup']['material_source_policy'])
+        except (ExportApprovalError, OSError) as exc:
+            raise InvalidJobStateError(str(exc), 409) from exc
+
     def _human_review_attestation(self, job, payload):
         fields = ('full_loop_observed', 'original_and_modules_viewed')
         if any(payload.get(key) is not True for key in fields):
@@ -1714,6 +1745,7 @@ class StudioJobManager:
             raise InvalidJobStateError('批次锁定记录、修订或骨架产物不一致，请重新审核。', 409) from exc
 
     def _canvas_signoff_path(self, job, *, legacy=False):
+        self._require_canvas_material_source(job)
         revision = Path(job['canvas_output']).resolve()
         signoff = revision/'user-signoff.json'
         if revision != Path(job['job_dir']).resolve()/f"canvas-r{job['canvas_revision']}":
@@ -1748,6 +1780,7 @@ class StudioJobManager:
                     raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
                 if payload.get('decision') != 'pass' or not all(job['canvas_checks'].values()):
                     raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
+                self._require_canvas_material_source(job)
                 self._check_canvas_pressure(job)
                 if (self._motion_floor_required(job_id)
                         and not self._canvas_motion_pass(job)):
@@ -2022,6 +2055,7 @@ class StudioJobManager:
             checks = job.get("canvas_checks") or {}
             if not checks or not all(checks.values()):
                 raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
+            self._require_canvas_material_source(job)
             self._check_canvas_pressure(job)
             self._require_reference_comparison(job)
         elif job["status"] != "ready":
@@ -2084,24 +2118,26 @@ class StudioJobManager:
             ghost = primary_pressure_status(diag.get('dynamic_silhouette_ghost'), optional=True)
             warnings = diag.get("cleanup_warnings") or []
             fatal = [w for w in warnings if w.get("code") in ("canvas_original_rgb_drift", "duplicate_layer_silhouette")]
-            bypass = [w for w in warnings if w.get("code") == "unjustified_canvas_bypass"]
             unapproved_override = [w for w in warnings if w.get("code") == "unapproved_per_character_override"]
             severe = [w for w in warnings if w.get("code") in ("local_layer_pixel_bleed", "separated_soft_islands")]
             cleanup_rep = diag.get("cleanup") or {}
+            source_flags = StudioJobManager._canvas_source_check(job)
+            if any(flag is False for flag in source_flags):
+                return "red", "分层来源或原图、贴图摘要不符"
             rec_px = int(cleanup_rep.get("recovered_pixel_count") or 0)
             rec_cnt = int(cleanup_rep.get("recovered_region_count") or 0)
             if not all(checks.values()) or pressure == 'fail' or ghost == 'fail':
                 return "red", "基础或压力体检未通过"
             if unapproved_override:
                 return "red", "存在未经用户审核批准的单张特调，禁止擅自亮绿（须先征得用户同意并写入 approved_by_user=true 与 approval_note）"
-            if bypass:
-                return "red", "未走 Mivo Canvas 且缺少有效降级回执，禁止绕过 Canvas 亮绿（须先调 Canvas 或在 local_derivation.canvas_fallback 写明真实失败/拒收回执）"
             if fatal:
-                return "red", "拆层与原图严重失真或存在重影层，禁止采用（须回画布重拆或本机兜底）"
+                return "red", "拆层与原图严重失真或存在重影层，禁止采用"
             if rec_px > 12_000 or rec_cnt > 12:
                 return "red", f"漏认补缺过多（{rec_cnt}块/{rec_px}px），存在碎渣错粘风险"
             if severe or pressure != 'pass':
                 return "yellow", "存在串层/软层或边缘告警"
+            if any(flag is not True for flag in source_flags):
+                return "yellow", "历史预览缺少分层来源校验，未按本轮规则认证"
             if enforce_motion and not StudioJobManager._canvas_motion_pass(job):
                 return "yellow", "本版缺少动作底线体检，请重新生成预览。"
             return "green", "自动检查通过，待用户审核" if not item.get("locked") else "体检全绿（0露底）"

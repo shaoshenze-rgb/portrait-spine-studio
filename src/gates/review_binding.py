@@ -417,6 +417,30 @@ def actual_review_binding(rig_dir: Union[str, Path], *, source_image: Union[str,
                                   analysis_file=analysis_file, job_id=job_id)[0]
 
 
+def verify_preview_material_source(policy):
+    if (not isinstance(policy, dict) or policy.get('passed') is not True
+            or not isinstance(policy.get('canvas_layers'), list)
+            or not isinstance(policy.get('canvas_intake_evidence'), dict)):
+        raise ExportApprovalError('本版缺少通过的分层来源校验，请重新生成预览。')
+    evidence = policy['canvas_intake_evidence']
+    if not policy['canvas_layers'] and not evidence:
+        return
+    reports = [Path(path) for path in evidence if Path(path).name == 'import-report.json']
+    if not reports:
+        raise ExportApprovalError('画布回件缺少已通过的入库证据。')
+    for path, digest in evidence.items():
+        target = Path(path)
+        directory = next((report.parent for report in reports if target.is_relative_to(report.parent)), None)
+        if (not target.is_absolute() or directory is None
+                or any((directory / marker).exists() for marker in ('CANVAS_IMPORT_PENDING', 'CANVAS_IMPORT_FAILED'))):
+            raise ExportApprovalError('画布回件入库状态不再有效。')
+        checked = resolve_evidence_path(target, root=directory)
+        with checked.open('rb') as stream:
+            data = stream.read(24 * 1024 * 1024 + 1)
+        if len(data) > 24 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+            raise ExportApprovalError('画布回件入库证据已改变，请重新生成预览。')
+
+
 def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
     """Explicit human acceptance overrides advisory QC, not broken artifacts."""
     try:
@@ -427,8 +451,9 @@ def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
             raise ExportApprovalError("人工签收必须明确 pass 并有用户原话或验收人。")
         build = json.loads((rdir / "rig-build-report.json").read_text(encoding="utf-8"))
         preview_path = rdir.parent / 'preview-diagnostics.json'
+        preview = json.loads(preview_path.read_bytes()) if preview_path.is_file() else {}
         if ((build.get('moduleContract') or {}).get('motionFloorVersion')
-                or (preview_path.is_file() and json.loads(preview_path.read_bytes()).get('motion_floor') is not None)):
+                or preview.get('motion_floor') is not None):
             movie = verify_reference_comparison(rdir.parent)
             if (any(signoff.get(key) is not True for key in ('full_loop_observed', 'original_and_modules_viewed',
                                                           'reference_comparison_observed'))
@@ -446,6 +471,12 @@ def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
                 image.verify()
         report_path = Path(health_report_path) if health_report_path else rdir / "health-report.json"
         report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
+        if (build.get('moduleContract') or {}).get('materialMode') == 'canvas_layers':
+            policy = (preview.get('cleanup') or {}).get('material_source_policy') or {}
+            source_gate = (report.get('hardGates') or {}).get('material_source') or {}
+            if source_gate.get('passed') is not True:
+                raise ExportApprovalError('本版缺少通过的分层来源校验，不能使用旧签收导出。')
+            verify_preview_material_source(policy)
         if report_path.exists():
             rest = report.get("hardGates", {}).get("rest_diff")
             if not isinstance(rest, dict) or rest.get("passed") is not True:

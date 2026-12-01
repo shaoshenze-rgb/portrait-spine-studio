@@ -72,8 +72,9 @@ class CanvasCleanupTests(unittest.TestCase):
                 path=root/(name+'.png');Image.fromarray(rgba).save(path)
                 pieces.append({'id':name,'module_id':name,'kind':kind,'parent':None,'pivot':[15,15],
                                'draw_order':index,'image':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
-                               'provenance':{'scene_id':'scene','node_id':name,'task_id':'task','operation':'split-layers',
-                                             'source_asset_sha256':original_hash,'result_asset_sha256':original_hash,
+                               'provenance':{'operation':'local-direct-split',
+                                             'local_derivation':{'method':'test_fixture','source_sha256':original_hash},
+                                             'source_asset_sha256':original_hash,'result_asset_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
                                              'transform':[[1,0,0],[0,1,0]]}})
             parts=root/'base'
             materialize_canvas_layer_parts({'version':1,'material_mode':'canvas_layers','image_size':[120,75],
@@ -196,10 +197,11 @@ class CanvasQualityDefenseTests(unittest.TestCase):
                 'status': 'canvas_preview',
                 'canvas_mode': True,
                 'canvas_checks': {'files_complete': True, 'loop_seam': True,
-                                  'original_coverage': True, 'rigid_no_stretch': True},
+                                  'original_coverage': True, 'rigid_no_stretch': True, 'material_source_valid': True},
                 'canvas_diagnostics': {
                     'exposure_stress': {'status': 'pass'},
-                    'cleanup': {'recovered_pixel_count': 0, 'recovered_region_count': 0},
+                    'cleanup': {'recovered_pixel_count': 0, 'recovered_region_count': 0,
+                                'material_source_policy': {'passed': True, 'canvas_layers': [], 'canvas_intake_evidence': {}}},
                     'cleanup_warnings': [],
                 },
             }
@@ -214,161 +216,45 @@ class CanvasQualityDefenseTests(unittest.TestCase):
                 light, msg = mgr._compute_item_traffic_light({'status': 'done'}, bad_job)
                 self.assertEqual(light, 'red', (code, msg))
 
-    def test_canvas_fallback_policy_blocks_unjustified_bypass_and_allows_valid_sources(self):
-        from pathlib import Path
-        import tempfile
-        from src.pipeline.canvas_layer_cleanup import check_canvas_fallback_policy
+    def test_local_source_without_canvas_receipt_and_legacy_warning(self):
+        from src.pipeline.canvas_layer_cleanup import check_material_source_policy
         from src.studio.server import StudioJobManager
 
-        # 1. Pure non-PSD local-direct-split without canvas_fallback -> blocked
-        raw_local = [{
-            'name': 'head', 'enabled': True,
-            'canvasLayer': {'provenance': {
-                'operation': 'local-direct-split',
-                'local_derivation': {'method': 'edge_refined_seed_mask'},
-            }},
-        }]
-        pol = check_canvas_fallback_policy(raw_local)
-        self.assertTrue(pol['bypassed'], pol)
-        self.assertFalse(pol['passed'], pol)
-        self.assertEqual(pol['unjustified_local_layers'], ['head'])
+        source, result = 'a' * 64, 'b' * 64
+        local = {'name': 'head', 'sha256': result, 'provenance': {
+            'operation': 'local-direct-split', 'source_asset_sha256': source, 'result_asset_sha256': result,
+            'transform': [[1, 0, 0], [0, 1, 0]],
+            'local_derivation': {'method': 'edge_refined_seed_mask', 'parent_aligned_sha256': source},
+        }}
+        accepted = check_material_source_policy([local], source)
+        self.assertTrue(accepted['passed'], accepted)
+        self.assertEqual(accepted['local_layers'], ['head'])
+        for corrupted in ({'sha256': 'c' * 64}, {'provenance': {}}, {'provenance': dict(local['provenance'], source_asset_sha256='c' * 64)}):
+            report = check_material_source_policy([dict(local, **corrupted)], source)
+            self.assertFalse(report['passed'])
+            self.assertEqual(report['invalid_layers'], ['head'])
 
-        # 2. Fake/invalid reason or too-short detail -> still blocked
-        fake_fb = [{
-            'name': 'head', 'enabled': True,
-            'canvasLayer': {'provenance': {
-                'operation': 'local-direct-split',
-                'local_derivation': {
-                    'method': 'edge_refined_seed_mask',
-                    'canvas_fallback': {'reason': 'too_slow', 'detail': 'skipped'},
-                },
-            }},
-        }]
-        self.assertTrue(check_canvas_fallback_policy(fake_fb)['bypassed'])
+        diagnostics = {'exposure_stress': {'status': 'pass'},
+                       'cleanup_warnings': [{'code': 'unjustified_canvas_bypass'}]}
+        job = {'status': 'canvas_preview', 'canvas_mode': True, 'canvas_checks': {'files_complete': True},
+               'canvas_diagnostics': diagnostics}
+        traffic = StudioJobManager._compute_item_traffic_light
+        self.assertEqual(traffic(None, {'status': 'preview_ready'}, job)[0], 'yellow')
+        job['canvas_checks']['material_source_valid'] = True
+        diagnostics['cleanup'] = {'material_source_policy': accepted}
+        self.assertEqual(traffic(None, {'status': 'preview_ready'}, job)[0], 'green')
+        diagnostics['cleanup'] = {'material_source_policy': {'passed': False, 'invalid_layers': ['head']}}
+        self.assertEqual(traffic(None, {'status': 'preview_ready'}, job)[0], 'red')
 
-        # 2b. Unmounted / unauthorized Canvas read library MUST be hard-blocked (NEVER allowed as fallback!)
-        for blocked_reason in ('canvas_library_unmounted', 'canvas_read_unavailable', 'canvas_unauthorized'):
-            auth_fb = [{
-                'name': 'head', 'enabled': True,
-                'canvasLayer': {'provenance': {
-                    'operation': 'local-direct-split',
-                    'local_derivation': {
-                        'method': 'edge_refined_seed_mask',
-                        'canvas_fallback': {
-                            'reason': blocked_reason,
-                            'detail': 'Canvas read library not mounted in cross-session turn',
-                        },
-                    },
-                }},
-            }]
-            pol_auth = check_canvas_fallback_policy(auth_fb)
-            self.assertTrue(pol_auth['bypassed'], (blocked_reason, pol_auth))
-            self.assertFalse(pol_auth['passed'], (blocked_reason, pol_auth))
-            self.assertEqual(pol_auth['auth_blocked_layers'], ['head'])
-            self.assertEqual(pol_auth['auth_blocked_reasons'], [blocked_reason])
-
-        # 2c. Explicit user-approved anti-deadlock escape valve -> allowed & audited
-        user_ok_fb = [{
-            'name': 'head', 'enabled': True,
-            'canvasLayer': {'provenance': {
-                'operation': 'local-direct-split',
-                'local_derivation': {
-                    'method': 'edge_refined_seed_mask',
-                    'canvas_fallback': {
-                        'reason': 'canvas_unauthorized',
-                        'detail': 'libraryDiagnostics authorizedReadonly=false on remote host',
-                        'user_approved_fallback': True,
-                        'user_approval_note': '用户明确同意本轮先降级避免卡死，回本机后再补Canvas',
-                    },
-                },
-            }},
-        }]
-        pol_user = check_canvas_fallback_policy(user_ok_fb)
-        self.assertFalse(pol_user['bypassed'], pol_user)
-        self.assertTrue(pol_user['passed'], pol_user)
-        self.assertEqual(pol_user['user_approved_fallback_layers'], ['head'])
-
-        # 2d. Zero-cost pre-flight readiness distinguishes open+readable vs auth_blocked vs stale node
+    def test_optional_canvas_still_requires_readable_authorized_assets(self):
         from src.pipeline.canvas_layer_cleanup import assess_canvas_readiness
-        self.assertEqual(
-            assess_canvas_readiness({'ok': False, 'errorCode': 'PANEL_CLOSED'})['status'],
-            'panel_unavailable',
-        )
-        self.assertEqual(
-            assess_canvas_readiness(
-                {'ok': True},
-                read_receipt={'mediaStates': {'n1': {'state': 'unavailable'}}},
-                library_diagnostics={'handshake': {'attempts': [{'op': 'open', 'outcome': 'unauthorized', 'authorizedReadonly': False}]}},
-            )['status'],
-            'auth_blocked_stop',
-        )
-        self.assertEqual(
-            assess_canvas_readiness(
-                {'ok': True},
-                read_receipt={'mediaStates': {'n1': {'state': 'unavailable'}}},
-                library_diagnostics={'handshake': {'attempts': [{'op': 'open', 'outcome': 'ok', 'authorizedReadonly': True}]}},
-            )['status'],
-            'stale_node_retry_fresh',
-        )
-        self.assertEqual(
-            assess_canvas_readiness(
-                {'ok': True},
-                read_receipt={'mediaStates': {'n1': {'state': 'available'}}},
-                library_diagnostics={'handshake': {'attempts': [{'op': 'open', 'outcome': 'ok', 'authorizedReadonly': True}]}},
-            )['status'],
-            'ready',
-        )
 
-        # 3. Valid structured canvas_fallback receipt -> allowed
-        valid_fb = [{
-            'name': 'head', 'enabled': True,
-            'canvasLayer': {'provenance': {
-                'operation': 'local-direct-split',
-                'local_derivation': {
-                    'method': 'edge_refined_seed_mask',
-                    'canvas_fallback': {
-                        'reason': 'canvas_gate_rejected',
-                        'detail': 'handoff verdict=reject_fallback_local rgb_mae=26.4',
-                    },
-                },
-            }},
-        }]
-        pol_ok = check_canvas_fallback_policy(valid_fb)
-        self.assertFalse(pol_ok['bypassed'], pol_ok)
-        self.assertEqual(pol_ok['fallback_reasons'], ['canvas_gate_rejected'])
-
-        # 4. PSD lossless artist layer split -> allowed without Canvas
-        psd_only = [{
-            'name': 'electric', 'enabled': True,
-            'canvasLayer': {'provenance': {
-                'operation': 'local-direct-split',
-                'local_derivation': {'method': 'psd_artist_layer_split', 'psd_indices': [24, 25]},
-            }},
-        }]
-        self.assertFalse(check_canvas_fallback_policy(psd_only)['bypassed'])
-
-        # 5. Hybrid Mivo Canvas + local helper -> allowed
-        hybrid = [
-            {'name': 'torso', 'enabled': True, 'canvasLayer': {'provenance': {'operation': 'split-layers'}}},
-            raw_local[0],
-        ]
-        self.assertFalse(check_canvas_fallback_policy(hybrid)['bypassed'])
-
-        # 6. Studio traffic light turns red on unjustified_canvas_bypass
-        root_dir = Path(__file__).resolve().parents[2] / '.studio-work'
-        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
-            mgr = StudioJobManager(Path(tmp))
-            job = {
-                'status': 'canvas_preview',
-                'canvas_mode': True,
-                'canvas_checks': {'files_complete': True, 'loop_seam': True,
-                                  'original_coverage': True, 'rigid_no_stretch': True},
-                'canvas_diagnostics': {
-                    'exposure_stress': {'status': 'pass'},
-                    'cleanup': {'recovered_pixel_count': 0, 'recovered_region_count': 0},
-                    'cleanup_warnings': [{'code': 'unjustified_canvas_bypass'}],
-                },
-            }
-            light, msg = mgr._compute_item_traffic_light({'status': 'done'}, job)
-            self.assertEqual(light, 'red', msg)
-            self.assertIn('Canvas', msg)
+        self.assertEqual(assess_canvas_readiness({'ok': False, 'errorCode': 'PANEL_CLOSED'})['status'], 'panel_unavailable')
+        unavailable = {'mediaStates': {'n1': {'state': 'unavailable'}}}
+        def handshake(allowed):
+            return {'handshake': {'attempts': [{'op': 'open', 'outcome': 'ok' if allowed else 'unauthorized',
+                                               'authorizedReadonly': allowed}]}}
+        self.assertEqual(assess_canvas_readiness({'ok': True}, unavailable, handshake(False))['status'], 'auth_blocked_stop')
+        self.assertEqual(assess_canvas_readiness({'ok': True}, unavailable, handshake(True))['status'], 'stale_node_retry_fresh')
+        available = {'mediaStates': {'n1': {'state': 'available'}}}
+        self.assertEqual(assess_canvas_readiness({'ok': True}, available, handshake(True))['status'], 'ready')

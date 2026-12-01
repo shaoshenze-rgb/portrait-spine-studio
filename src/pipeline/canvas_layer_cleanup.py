@@ -501,19 +501,6 @@ def _read_cleanup_layer(part, size, root):
             'draw_order': part['drawOrder'], 'enabled': part.get('enabled', True)}
 
 
-VALID_CANVAS_FALLBACK_REASONS = (
-    'canvas_panel_closed',
-    'canvas_panel_not_ready',
-    'canvas_key_required',
-    'canvas_tool_error',
-    'canvas_gate_rejected',
-)
-
-CANVAS_AUTH_BLOCKED_REASONS = (
-    'canvas_library_unmounted',
-    'canvas_read_unavailable',
-    'canvas_unauthorized',
-)
 
 
 def assess_canvas_readiness(selection_receipt, read_receipt=None, library_diagnostics=None):
@@ -651,121 +638,113 @@ def check_per_character_override_policy(record):
     }
 
 
-def check_canvas_fallback_policy(parts_entries):
-    """Enforce Canvas-first splitting: non-PSD local-direct-split requires real Canvas fallback evidence.
+class InvalidMaterialSourceError(ValueError):
+    pass
 
-    Missing read-library authorization (canvas_library_unmounted / canvas_read_unavailable /
-    canvas_unauthorized) is BLOCKED by default so AI can never silently skip an open Canvas panel.
-    To prevent deadlocks when the user is remote and explicitly chooses to proceed without Canvas,
-    auth-blocked fallback is permitted ONLY with explicit user_approved_fallback=True plus a
-    recorded user_approval_note (>= 8 chars) and real diagnostic detail (>= 8 chars).
-    Cryptographically verified isomorphic sibling transfers (`sibling_variant_transfer`, diff <= 15%,
-    distinct donor SHA) are recognized as lossless transfers alongside `psd_artist_layer_split`.
-    """
-    canvas_layers, psd_layers, sibling_transfer_layers, justified_local, unjustified_local = [], [], [], [], []
-    fallback_reasons, auth_blocked_layers, auth_blocked_reasons = [], [], []
-    user_approved_fallback_layers = []
-    for part in parts_entries:
-        if not part.get('enabled', True):
+
+def read_preview_material(parts_dir, *, evidence_root):
+    from .canvas_layer_parts import read_material_crop_mask, validate_material_layout
+
+    try:
+        manifest = resolve_evidence_path(Path(parts_dir) / 'parts.json', root=evidence_root)
+        parts = json.loads(manifest.read_bytes())
+        if (not isinstance(parts, dict) or parts.get('materialMode') != 'canvas_layers'
+                or not _is_sha256_hex(parts.get('originalSourceSHA256'))
+                or not _is_sha256_hex(parts.get('sourceSHA256'))
+                or not isinstance(parts.get('canvas'), list) or len(parts['canvas']) != 2
+                or any(type(value) is not int or value < 1 for value in parts['canvas'])
+                or parts['canvas'][0] * parts['canvas'][1] > 64_000_000
+                or not isinstance(parts.get('parts'), list) or not parts['parts']):
+            raise ValueError('invalid material manifest')
+        for part in parts['parts']:
+            if (not isinstance(part, dict) or not isinstance(part.get('canvasLayer'), dict)
+                    or any(not isinstance(part.get(key), str) or not part[key] for key in ('name', 'moduleId', 'kind', 'image'))
+                    or 'parent' not in part or type(part.get('enabled', True)) is not bool
+                    or not _is_sha256_hex(part.get('imageSHA256'))
+                    or not isinstance(part.get('bbox'), list) or len(part['bbox']) != 4
+                    or any(type(value) is not int for value in part['bbox'])
+                    or not _is_sha256_hex(part['canvasLayer'].get('sha256'))
+                    or not isinstance(part['canvasLayer'].get('provenance'), dict)):
+                raise ValueError('invalid material part')
+        validate_material_layout(((part['name'], part['moduleId'], part.get('drawOrder'), part['kind'],
+                                   part['parent'], part.get('pivot')) for part in parts['parts']), parts['canvas'])
+        original = _read_canvas_source(parts, evidence_root)
+        read_evidence_rgba(parts.get('source'), parts['sourceSHA256'], parts['canvas'], root=evidence_root)
+        for part in parts['parts']:
+            layer = part['canvasLayer']
+            _, _, rgba = read_evidence_rgba(layer.get('image'), layer['sha256'], parts['canvas'], root=evidence_root)
+            read_material_crop_mask(part, rgba, parts_dir=manifest.parent)
+        return parts, original
+    except (ValueError, OSError, TypeError, KeyError, Image.DecompressionBombError) as exc:
+        raise InvalidMaterialSourceError('分层来源清单无效，或原图、贴图摘要缺失。') from exc
+
+
+def check_material_source_policy(parts_entries, source_sha256, *, original=None, evidence_root=None):
+    from .canvas_layer_parts import validate_material_provenance, verify_canvas_intake
+
+    canvas_layers, psd_layers, sibling_transfer_layers, local_layers, invalid = [], [], [], [], []
+    cache, evidence = {}, {}
+    for part in parts_entries if isinstance(parts_entries, list) else [None]:
+        if not isinstance(part, dict):
+            invalid.append('unknown')
             continue
         name = part.get('name') or part.get('id') or 'unknown'
-        prov = (part.get('canvasLayer') or {}).get('provenance') or part.get('provenance') or {}
-        op = prov.get('operation')
-        if op in ('split-layers', 'edit-image', 'remove-background'):
+        entry = part.get('canvasLayer') or part
+        try:
+            if not isinstance(entry, dict):
+                raise ValueError('invalid material layer')
+            provenance = entry.get('provenance')
+            validate_material_provenance(provenance, source_sha256=source_sha256, result_sha256=entry.get('sha256'))
+            operation = provenance['operation']
+            if operation != 'local-direct-split':
+                if original is None or evidence_root is None:
+                    raise ValueError('Canvas intake evidence required')
+                accepted_digests = verify_canvas_intake(provenance, source_sha256=source_sha256,
+                    original=original, root=evidence_root, cache=cache, hashes=evidence)
+                if entry.get('sha256') not in accepted_digests:
+                    raise ValueError('Canvas layer digest not accepted by intake')
+            if original is not None:
+                read_evidence_rgba(entry.get('image'), entry.get('sha256'),
+                                   (original.shape[1], original.shape[0]), root=evidence_root)
+        except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError,
+                Image.DecompressionBombError, np.linalg.LinAlgError):
+            invalid.append(str(name))
+            continue
+        if operation != 'local-direct-split':
             canvas_layers.append(name)
-        elif op == 'local-direct-split':
-            deriv = prov.get('local_derivation') or {}
-            method = deriv.get('method')
-            if method == 'psd_artist_layer_split':
-                psd_layers.append(name)
-            elif method == 'sibling_variant_transfer':
-                donor_sha = deriv.get('donor_source_sha256')
-                parent_sha = deriv.get('parent_aligned_sha256')
-                manifest_sha = deriv.get('donor_manifest_sha256')
-                diff_ratio = deriv.get('diff_ratio')
-                valid_transfer = (
-                    _is_sha256_hex(donor_sha)
-                    and _is_sha256_hex(parent_sha)
-                    and donor_sha != parent_sha
-                    and _is_sha256_hex(manifest_sha)
-                    and isinstance(diff_ratio, (int, float))
-                    and 0.0 <= float(diff_ratio) <= 0.15
-                )
-                if valid_transfer:
-                    sibling_transfer_layers.append(name)
-                else:
-                    unjustified_local.append(name)
+            continue
+        derivation = provenance['local_derivation']
+        method = derivation.get('method')
+        parent_sha = derivation.get('parent_aligned_sha256') or derivation.get('source_sha256')
+        if method == 'psd_artist_layer_split':
+            psd_layers.append(name)
+        elif method == 'sibling_variant_transfer':
+            donor_sha = derivation.get('donor_source_sha256')
+            diff_ratio = derivation.get('diff_ratio')
+            if (_is_sha256_hex(donor_sha) and donor_sha != parent_sha
+                    and _is_sha256_hex(derivation.get('donor_manifest_sha256'))
+                    and type(diff_ratio) in (int, float) and 0 <= diff_ratio <= .15):
+                sibling_transfer_layers.append(name)
             else:
-                fb = deriv.get('canvas_fallback')
-                reason = fb.get('reason') if isinstance(fb, dict) else None
-                detail = fb.get('detail') if isinstance(fb, dict) else None
-                has_detail = isinstance(detail, str) and len(detail.strip()) >= 8
-                if reason in CANVAS_AUTH_BLOCKED_REASONS:
-                    approved = isinstance(fb, dict) and fb.get('user_approved_fallback') is True
-                    note = fb.get('user_approval_note') if isinstance(fb, dict) else None
-                    has_note = isinstance(note, str) and len(note.strip()) >= 8
-                    if approved and has_detail and has_note:
-                        justified_local.append(name)
-                        user_approved_fallback_layers.append(name)
-                        if reason not in fallback_reasons:
-                            fallback_reasons.append(reason)
-                    else:
-                        unjustified_local.append(name)
-                        auth_blocked_layers.append(name)
-                        if reason not in auth_blocked_reasons:
-                            auth_blocked_reasons.append(reason)
-                elif reason in VALID_CANVAS_FALLBACK_REASONS and has_detail:
-                    justified_local.append(name)
-                    if reason not in fallback_reasons:
-                        fallback_reasons.append(reason)
-                else:
-                    unjustified_local.append(name)
-    bypassed = bool(unjustified_local and not canvas_layers)
-    return {
-        'passed': not bypassed,
-        'bypassed': bypassed,
-        'canvas_layers': canvas_layers,
-        'psd_layers': psd_layers,
-        'sibling_transfer_layers': sibling_transfer_layers,
-        'justified_local_layers': justified_local,
-        'unjustified_local_layers': unjustified_local,
-        'fallback_reasons': fallback_reasons,
-        'auth_blocked_layers': auth_blocked_layers,
-        'auth_blocked_reasons': auth_blocked_reasons,
-        'user_approved_fallback_layers': user_approved_fallback_layers,
-    }
+                invalid.append(str(name))
+        else:
+            local_layers.append(name)
+    return {'passed': not invalid, 'local_layers': local_layers, 'invalid_layers': invalid,
+            'canvas_layers': canvas_layers, 'psd_layers': psd_layers, 'sibling_transfer_layers': sibling_transfer_layers,
+            'canvas_intake_evidence': evidence}
 
 
-def _canvas_bypass_warning(policy):
-    auth_blocked = list(policy.get('auth_blocked_layers') or [])
-    auth_reasons = list(policy.get('auth_blocked_reasons') or [])
-    if auth_blocked:
-        suggestion = (
-            '画布只读图库未挂载或未授权（canvas_library_unmounted / canvas_read_unavailable / '
-            'canvas_unauthorized）严禁降级跳过 Mivo Canvas：请停止跨会话自动派工，由用户在当前窗口'
-            '直接发消息完成一次 Canvas 只读授权后再继续！'
-        )
-    else:
-        suggestion = (
-            '禁止无回执绕过 Mivo Canvas：非 PSD 独立层走本机兜底必须在 local_derivation.canvas_fallback '
-            '写明有效 reason（仅限面板关闭/未就绪/缺Key/工具报错/拆层与局部补图均拒收）与真实回执 detail。'
-        )
-    return {
-        'code': 'unjustified_canvas_bypass',
-        'canvas_layer_count': len(policy['canvas_layers']),
-        'psd_layer_count': len(policy['psd_layers']),
-        'unjustified_local_layers': list(policy['unjustified_local_layers']),
-        'auth_blocked_layers': auth_blocked,
-        'auth_blocked_reasons': auth_reasons,
-        'allowed_reasons': list(VALID_CANVAS_FALLBACK_REASONS),
-        'suggestion': suggestion,
-    }
+def _checked_material_source(parts, original, root):
+    policy = check_material_source_policy(parts['parts'], parts['originalSourceSHA256'],
+                                         original=original, evidence_root=root)
+    if not policy['passed']:
+        raise InvalidMaterialSourceError('分层来源或原图、贴图摘要不符：' + '、'.join(policy['invalid_layers']))
+    return policy
 
 
 def inspect_canvas_parts_warnings(parts_dir, *, evidence_root):
-    manifest = resolve_evidence_path(Path(parts_dir) / 'parts.json', root=evidence_root)
-    parts = json.loads(manifest.read_text())
-    original = _read_canvas_source(parts, evidence_root)
+    parts, original = read_preview_material(parts_dir, evidence_root=evidence_root)
+    source_policy = _checked_material_source(parts, original, evidence_root)
     layers = [_read_cleanup_layer(part, parts['canvas'], evidence_root) for part in parts['parts']]
     warnings = inspect_local_layer_warnings(layers, original)
     canvas = Image.new('RGBA', tuple(parts['canvas']))
@@ -775,10 +754,7 @@ def inspect_canvas_parts_warnings(parts_dir, *, evidence_root):
     fidelity = check_original_fidelity(original, np.asarray(canvas), layers=layers)
     if fidelity['drifted']:
         warnings.append({'code': 'canvas_original_rgb_drift', **fidelity,
-                         'suggestion': 'Canvas 拆层合成与原图外观偏差过大，回 Canvas 重拆或降级本机拆分'})
-    fallback_policy = check_canvas_fallback_policy(parts['parts'])
-    if fallback_policy['bypassed']:
-        warnings.append(_canvas_bypass_warning(fallback_policy))
+                         'suggestion': '分层合成与原图外观偏差过大，核对原层与像素归属'})
     override_policy = check_per_character_override_policy(parts)
     if not override_policy['passed']:
         warnings.append(override_policy)
@@ -786,7 +762,7 @@ def inspect_canvas_parts_warnings(parts_dir, *, evidence_root):
         'layers': {},
         'warnings': warnings,
         'original_fidelity': fidelity,
-        'canvas_fallback_policy': fallback_policy,
+        'material_source_policy': source_policy,
         'per_character_override_policy': override_policy,
     }
 
@@ -794,14 +770,14 @@ def inspect_canvas_parts_warnings(parts_dir, *, evidence_root):
 def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=True, tweaks=None, recover_missing=True):
     """Re-materialize source layers; always start from base inputs, never compound edits."""
     from .canvas_layer_parts import materialize_canvas_layer_parts
-    manifest_path=resolve_evidence_path(Path(parts_dir)/'parts.json',root=evidence_root)
-    parts=json.loads(manifest_path.read_text());plan=copy.deepcopy(plan)
+    parts, original = read_preview_material(parts_dir, evidence_root=evidence_root)
+    source_policy = _checked_material_source(parts, original, evidence_root)
+    plan=copy.deepcopy(plan)
     tweaks=tweaks or {}; overrides=tweaks.get('layers',{}); scales=tweaks.get('modules',{})
     byid={m['id']:m for m in plan['modules']}
     for mid,changes in scales.items():
         if mid not in byid:raise ValueError('Unknown module '+mid)
         byid[mid]['motion_scale']=changes.get('motion_scale',byid[mid].get('motion_scale',1.))
-    original=_read_canvas_source(parts,evidence_root)
     layers=[];entries={}
     for part in parts['parts']:
         name=part['name'];opt=overrides.get(name,{})
@@ -849,11 +825,8 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
     report['original_fidelity']=fidelity
     if fidelity['drifted'] and not any(w.get('code')=='canvas_original_rgb_drift' for w in report.get('warnings',[])):
         report.setdefault('warnings',[]).append({'code':'canvas_original_rgb_drift',**fidelity,
-            'suggestion':'Canvas 拆层合成与原图外观偏差过大，回 Canvas 重拆或降级本机拆分'})
-    fallback_policy=check_canvas_fallback_policy(parts['parts'])
-    report['canvas_fallback_policy']=fallback_policy
-    if fallback_policy['bypassed'] and not any(w.get('code')=='unjustified_canvas_bypass' for w in report.get('warnings',[])):
-        report.setdefault('warnings',[]).append(_canvas_bypass_warning(fallback_policy))
+            'suggestion':'分层合成与原图外观偏差过大，核对原层与像素归属'})
+    report['material_source_policy'] = source_policy
     marked=Image.fromarray(composite);background=Image.new('RGBA',marked.size,(125,125,125,255));background.alpha_composite(marked)
     draw=ImageDraw.Draw(background)
     for r in report['missing_original_regions']:draw.rectangle(r['bbox'],outline='red',width=4)

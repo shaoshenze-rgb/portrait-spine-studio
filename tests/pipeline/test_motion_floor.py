@@ -149,7 +149,7 @@ class MotionFloorTests(unittest.TestCase):
         item = {'status': 'done', 'motion_floor_required': True}
         self.assertEqual(StudioJobManager._compute_item_traffic_light(None, item, job)[0], 'yellow')
         self.assertEqual(StudioJobManager._compute_item_traffic_light(None, dict(item, locked=True), job)[0], 'yellow')
-        self.assertEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'done'}, job)[0], 'green')
+        self.assertEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'done'}, job)[0], 'yellow')
 
     def test_reference_scope(self):
         batch_id = self.policy['scope']['batch_id']
@@ -187,6 +187,10 @@ class MotionFloorTests(unittest.TestCase):
         pressure = {'status':'fail', 'threshold_px':20, 'levels':{'1.0x':{'largest_region_px':10}, '1.5x':{'largest_region_px':120}}}
         job = {'status':'canvas_preview', 'canvas_mode':True, 'canvas_checks':{'basic':True},
                'canvas_diagnostics':{'exposure_stress':copy.deepcopy(pressure), 'dynamic_silhouette_ghost':copy.deepcopy(pressure)}}
+        job['canvas_checks']['material_source_valid'] = True
+        job['canvas_diagnostics']['cleanup'] = {'material_source_policy': {
+            'passed': True, 'canvas_layers': [], 'canvas_intake_evidence': {},
+        }}
         self.assertEqual(manager._compute_item_traffic_light({'status':'preview_ready'}, job)[0], 'green')
         manager._check_canvas_pressure(job)
         job['canvas_diagnostics']['dynamic_silhouette_ghost']['levels']['1.0x']['largest_region_px'] = 21

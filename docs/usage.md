@@ -1,6 +1,6 @@
 # Portrait Spine Studio 使用指南
 
-默认主链是“启动 Studio → 准备 4K 透明原图（PSD 无损透明优先，否则 Mivo Canvas 抠图优先，异常时本机 `local_matte.py` 兜底）→ **Mivo Canvas 优先拆层与 AI 补全**（扁平图及 PSD 合并主体层优先调 `xd-mivo-canvas` `canvas_split_layers`/`canvas_edit_image` + `scripts/canvas_handoff.py import-layers` 对齐入库；原画 PSD 已无损分好的独立附件/特效层直接 4K 提取；仅 Canvas 不可用、报错或对齐失败时自动降级 `scripts/split_local_body.py` 本机兜底）→ 净化与 100%/150% 全身压力体检 → Studio 实时网页微调与人工签收”。交付必须包含可打开的任务页和单文件 HTML，不只给视频。[验收状态](acceptance-summary.md)区分代表图通过与待验证内容。
+默认主链是启动 Studio → 准备透明原图 → 保留 PSD 原层、本机细拆与薄垫边 → 动作与接缝检查 → Studio 预览和人工审核。画布不参与默认流程。交付应包含任务页和预览证据；[验收状态](acceptance-summary.md)区分代表图通过与待验证内容。
 
 ## 启动和准备
 
@@ -15,11 +15,13 @@ python3 scripts/portrait_task.py prepare --image <透明原图.png> --preset agi
 
 服务命令保持运行，prepare 在另一终端执行并返回 job_id。浏览器地址为 http://127.0.0.1:8765/，指运行浏览器那台电脑。已有透明图直接复用；带背景图先取得获授权的真实去底原件。重启不会恢复旧内存任务，保留旧文件后重新 prepare，不伪造恢复。
 
-## Mivo Canvas 默认优先交接、PSD 无损直拆与本机兜底
+## 原层提取和本机分层
 
-默认品质优先顺序：① 无多层原画的扁平图（含单层 PNG/JPG 与扁平 PSD）以及多层 PSD 中被合在一层的合并主体层，**默认优先调用 Mivo Canvas（`xd-mivo-canvas` 的 `canvas_split_layers` / `canvas_edit_image`）**，通过下方 `scripts/canvas_handoff.py import-layers` 验证真实回执并 SIFT 对齐入库；② 多层原画 `.psd` 中画师已无损画好的 4K/8K 独立附件/特效层，直接用 `scripts/psd_split_parts.py inspect` + `split` 无损提取；③ **仅当 Mivo Canvas 不可用、面板未开、缺 Key、报错或 SIFT 对齐失败（`needs_canvas_registration`）时**，才自动降级走 `scripts/split_local_body.py` 本机兜底，并在 `material.json` 如实标记 `provenance.operation = "local-direct-split"`（含 `source_asset_sha256`、`result_asset_sha256`、单位 `transform` 和 `local_derivation`，绝不伪造 Canvas 字段）。
+从 PSD 保留已分开的附件、身体部位和效果；合画主体或扁平图用 `scripts/split_local_body.py` 沿真实边缘分层。`material.json` 中如实写 `local-direct-split`、源与结果摘要、变换和 `local_derivation`，不需要画布回执。缺底只尝试合法重叠同步，仍不通过即进单独调整清单。
 
-调用 Canvas 前务必先无参调 `canvas_selection` 确认面板就绪；遇 `REFERENCE_LIBRARY_CHANGED` 重试一次放图，绝不读取画布旧选中节点。
+## 附加：用户点名的单张画布调整
+
+只有用户在本窗口明确触发单张画布调整时才使用。调用前先无参调 `canvas_selection` 确认面板就绪；遇 `REFERENCE_LIBRARY_CHANGED` 核对后重试一次放图，绝不读取画布旧选中节点。
 
 ### Canvas交接细节
 
@@ -33,11 +35,13 @@ python3 scripts/canvas_handoff.py import-layers --receipt <回执.json> --source
 
 成功产生 aligned PNG、变换、对照图和 import-report；附带 cleaned 候选及清理指标，原 aligned 层不覆盖。`needs_canvas_registration` 表示没有可靠位置，不猜坐标。保留主原图/工作图关系；主链不使用历史 `--parent-report` 递归拆层入口。
 
+入库目录保留回执、上板输入、原始回件、对齐/清理贴图与质检报告。画布分件的 provenance 另填 `import_report` 和 `import_report_sha256`，并选用报告中已接收的贴图摘要。缺原件、质检未通过或证据被更换时，不生成预览，也不能签收或导出；旧报告缺原件需重新入库。局部编辑工具的候选报告不能代替真实回执。
+
 ### 对齐层变成标准 parts
 
-当前对话看图后准备两个 JSON：
+本机取层或单张画布入库后，准备两个 JSON：
 
-- 材质清单：`version=1`、`material_mode=canvas_layers`、原图路径/SHA、画布尺寸、pieces。每 piece 提供 id、module_id、kind（rigid/soft）、parent、像素 pivot、draw_order、全画布 aligned RGBA 路径/SHA 与真实 provenance（scene/node/task、源/结果资产 SHA、相似变换、operation）。
+- 材质清单：`version=1`、`material_mode=canvas_layers`、原图路径/SHA、画布尺寸、pieces。每 piece 提供 id、module_id、kind、parent、像素 pivot、draw_order、全画布 RGBA 路径/SHA 与真实 provenance。只有画布来源需要 scene/node/task，本机拆分需绑定源与结果摘要。
 - 骨架规划：pose_type、anatomy、modules、connections、occlusions、uncertainties。模块的 parent/pivot/type 与材质对应；连接用真实关节点。grounded 全身需两段刚体腿链及独立静态 foot 锚，airborne 采用浮空动作。规划不是根据文件名自动猜人体。
 
 字段以[材质适配器](../src/pipeline/canvas_layer_parts.py)和[绑定编译器](../src/pipeline/canvas_layer_rig.py)为准。若只拿到干净人物整层，先标注语义种子掩码或左右轮廓，再运行：
@@ -50,7 +54,7 @@ python3 scripts/split_local_body.py --body <对齐人物.png> --spec <分层规�
 
 前后衣摆和臂后围巾尾分别提供深度和软链。PSD 与本机细拆的薄垫边只允许在不透明遮挡内，限制为长边每 1080 px 垫 6 px、取整后 1–24 px；禁止跨越大片透明区造底。用原图坐标掩码在材质清单的 `line_art` 声明线稿转移（`from_piece`、`to_piece`、`mask`、`mask_sha256`），重组与原画不一致即拒收。双手使用原有 `grip` 和第二个 `secondary_grip` 接触点；武器附带光效必须刚性 `follow` 武器。
 
-本地分件的 `provenance` 复用已验证 Canvas 父层的 `scene_id`、`node_id`、`task_id`、`operation`、`source_asset_sha256`、`result_asset_sha256`、`transform`，不将本地切分冒充新操作；附 `provenance.local_derivation` 记录父层对齐图 SHA、方法和掩码。分件自身的 `image` 和 `sha256` 指向本地派生 RGBA。已有标准 parts 可跳过物化；首次从清单物化：
+本机分件用 `local-direct-split`，记录源图和结果 SHA、方法和掩码；`image` 和 `sha256` 指向本机派生 RGBA。不要把未在入库报告中验过的派生贴图直接当作画布原层。已有标准 parts 可跳过物化；首次从清单物化：
 
 ```python
 import json
@@ -137,8 +141,8 @@ export_default_package(".studio-work/task/preview/rig", ".studio-work/task/final
 > **零残次品基础规范（永久生效 · 出品必可用）**：
 > 1. 同目录存在 `.psd` 的不透明立绘，一律优先关背景层提取原画无损透明底（无 PSD 时自动清理封闭洞内纯色底，禁止残留死灰洞/截断特效）。
 > 2. 严禁一口气盲写几十份粗多边形跑批；每张拆层漏认率须 `< 1.5%`、禁止大块自动补缺错粘到错位部位（超过 `12000px` 或 `12` 块直接亮红灯拦截）。
-> 3. 每张必须过四项基础检查 + 100%/150% 露底压测绿灯并人工目检拆层与动态无穿帮，红灯必停当场精修，不带病进入下一张。
-> 4. 超过 5 张的批量任务必须先精做前 3 张全绿灯样板交给用户过目确认品质标杆，再按每批 3–5 张小批精做推进。
+> 3. 静帧必须与原画一致。100% 硬检露底和动态重影，150% 只用于定位；检查动作底线、独立组数和整圈预览。
+> 4. 每张跑一遍，失败附图入单独调整清单后继续；超过整批一半即停止。机检通过不代表人工审核。
 
 支持直接传入包含 20–30 张立绘的本地文件夹路径，默认输入保留 `4096px` 4K 原图清晰度（`portrait_task.py prepare` 与 `batch_portrait.py init` 均默认 `--max-long-edge 4096`），`build_rig` 与 `split_local_body.py` 同步按 4K 分辨率等比缩放动作幅度和垫边宽度。
 
@@ -149,7 +153,7 @@ export_default_package(".studio-work/task/preview/rig", ".studio-work/task/final
 # 2. 各角色分层灌入 Studio（带 --wait-if-busy 排队防 409 busy）
 python3 scripts/portrait_task.py apply-canvas --job <job_id> --parts-dir <parts目录> --plan <plan.json> --cleanup --wait-if-busy
 
-# 3. 仅拉取用户在批量网页标记「打回待修」的角色与修改备注（绝不含已锁定角色）
+# 3. 查看机检未通过和人工打回的单独调整项（不含已锁定角色）
 python3 scripts/batch_portrait.py fix-list --batch <batch_id>
 
 # 4. 统一规格批量导出全部已锁定角色（默认官网同款 60帧双档：PC+手机预乘 H.264 + poster.webp + media.json）

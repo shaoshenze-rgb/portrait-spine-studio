@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from src.pipeline.canvas_layer_cleanup import (
-    check_canvas_fallback_policy,
+    check_material_source_policy,
     check_per_character_override_policy,
     inspect_canvas_parts_warnings,
 )
@@ -235,9 +235,9 @@ class SiblingVariantTransferAndGovernanceTests(unittest.TestCase):
             parts_dir = td / "materialized_parts"
             materialize_canvas_layer_parts(new_mat, parts_dir, evidence_root=td)
             inspected = inspect_canvas_parts_warnings(parts_dir, evidence_root=td)
-            pol = inspected["canvas_fallback_policy"]
+            pol = inspected["material_source_policy"]
             self.assertTrue(pol["passed"], pol)
-            self.assertFalse(pol["bypassed"], pol)
+            self.assertEqual(pol["invalid_layers"], [], pol)
             self.assertEqual(sorted(pol["sibling_transfer_layers"]), ["bottles", "swirl_fx", "torso"])
 
     def test_sibling_transfer_rejects_unrelated_image_and_self_transfer(self):
@@ -258,13 +258,17 @@ class SiblingVariantTransferAndGovernanceTests(unittest.TestCase):
 
     def test_spoofed_sibling_transfer_blocked_by_policy(self):
         same_sha = "a" * 64
-        pol = check_canvas_fallback_policy(
+        pol = check_material_source_policy(
             [
                 {
                     "name": "torso",
                     "enabled": True,
+                    "sha256": "c" * 64,
                     "provenance": {
                         "operation": "local-direct-split",
+                        "source_asset_sha256": same_sha,
+                        "result_asset_sha256": "c" * 64,
+                        "transform": [[1, 0, 0], [0, 1, 0]],
                         "local_derivation": {
                             "method": "sibling_variant_transfer",
                             "parent_aligned_sha256": same_sha,
@@ -274,10 +278,10 @@ class SiblingVariantTransferAndGovernanceTests(unittest.TestCase):
                         },
                     },
                 }
-            ]
+            ], same_sha
         )
         self.assertFalse(pol["passed"])
-        self.assertTrue(pol["bypassed"])
+        self.assertEqual(pol["invalid_layers"], ["torso"])
 
     def test_unapproved_per_character_override_blocked_by_policy_and_materialized_gate(self):
         bad = check_per_character_override_policy({"per_character_override": {"approved_by_user": False}})

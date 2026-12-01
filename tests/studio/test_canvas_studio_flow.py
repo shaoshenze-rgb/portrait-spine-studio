@@ -21,6 +21,10 @@ class CanvasStudioFlowTests(unittest.TestCase):
         next(module for module in self.plan['modules'] if module['id']=='head')['label']='角色头部'
         manifest=json.loads((self.parts/'parts.json').read_text());source=Path(manifest['originalSource'])
         source.write_bytes(Path(manifest['source']).read_bytes());manifest['originalSourceSHA256']=hashlib.sha256(source.read_bytes()).hexdigest()
+        for part in manifest['parts']:
+            provenance = part['canvasLayer']['provenance']
+            provenance['source_asset_sha256'] = manifest['originalSourceSHA256']
+            provenance['local_derivation']['source_sha256'] = manifest['originalSourceSHA256']
         (self.parts/'parts.json').write_text(json.dumps(manifest));self.source=source
         self.planpath=self.root/'plan.json';self.planpath.write_text(json.dumps(self.plan))
         manager=StudioJobManager(self.root/'studio')
@@ -41,6 +45,107 @@ class CanvasStudioFlowTests(unittest.TestCase):
         status, job = self.post(path + '/apply-canvas-layers', config)
         self.assertEqual(status, 200, job)
         return path, config, job
+
+    def test_preview_accepts_local_layers_without_canvas_receipt_and_rejects_wrong_source_digest(self):
+        manifest_path = self.parts / 'parts.json'
+        manifest = json.loads(manifest_path.read_text())
+        source_sha = manifest['originalSourceSHA256']
+        for part in manifest['parts']:
+            entry = part['canvasLayer']
+            entry['provenance'] = {'operation': 'local-direct-split', 'source_asset_sha256': source_sha,
+                                   'result_asset_sha256': entry['sha256'], 'transform': [[1, 0, 0], [0, 1, 0]],
+                                   'local_derivation': {'method': 'edge_refined_seed_mask', 'parent_aligned_sha256': source_sha}}
+        manifest_path.write_text(json.dumps(manifest))
+        path, config, job = self.preview_fixture()
+        self.assertTrue(job['canvas_checks']['material_source_valid'])
+        cleanup = job['canvas_diagnostics']['cleanup']
+        self.assertTrue(cleanup['material_source_policy']['passed'])
+        self.assertEqual(set(cleanup['material_source_policy']['local_layers']), {'head', 'body', 'flame'})
+        manifest['parts'][0]['canvasLayer']['provenance']['source_asset_sha256'] = 'f' * 64
+        manifest_path.write_text(json.dumps(manifest))
+        status, blocked = self.post(path + '/apply-canvas-layers', {**config, 'cleanup': False})
+        self.assertEqual(status, 400, blocked)
+        self.assertIn('分层来源', blocked['message'])
+
+    def test_invalid_input_cannot_replace_preview_or_fail_unstarted_job(self):
+        path, config, preview = self.preview_fixture()
+        fresh = self.post('/api/jobs', {'filename': 'sample.png',
+                          'image_base64': base64.b64encode(self.source.read_bytes()).decode()})[1]
+        fresh_path = '/api/jobs/' + fresh['job_id']
+        manager = self.server.job_manager
+        manifest_path = self.parts / 'parts.json'
+        manifest = json.loads(manifest_path.read_bytes())
+        forged = json.loads(json.dumps(manifest))
+        entry = forged['parts'][0]['canvasLayer']
+        entry['provenance'] = {'operation': 'split-layers', 'scene_id': 'synthetic', 'node_id': 'head',
+                               'task_id': 'generated', 'source_asset_sha256': 'a' * 64,
+                               'result_asset_sha256': 'b' * 64, 'transform': [[1, 0, 0], [0, 1, 0]]}
+        missing_sha = dict(manifest)
+        missing_sha.pop('originalSourceSHA256')
+        missing_setup = dict(manifest)
+        missing_setup.pop('sourceSHA256')
+        cases = {'non-object part': dict(manifest, parts=[None]), 'missing original hash': missing_sha,
+                 'missing setup hash': missing_setup, 'forged intake': forged,
+                 'wrong setup hash': dict(manifest, sourceSHA256='f' * 64)}
+        first, second, *remaining = manifest['parts']
+        for field, value in {'bbox': [999, 999, 1, 1], 'pivot': [-1, 0], 'parent': 'missing',
+                             'kind': 'unknown', 'name': second['name'], 'drawOrder': second['drawOrder'],
+                             'imageSHA256': 'f' * 64}.items():
+            cases[field] = dict(manifest, parts=[dict(first, **{field: value}), second, *remaining])
+        shifted_bbox = first['bbox'].copy()
+        shifted_bbox[0] += 1
+        cases['wrong crop pixels'] = dict(manifest, parts=[dict(first, bbox=shifted_bbox), second, *remaining])
+        for target, baseline in ((path, preview), (fresh_path, fresh)):
+            job = manager._jobs[baseline['job_id']]
+            directory = Path(job['job_dir'])
+            state_file = directory / 'job-state.json'
+            persisted = state_file.read_bytes()
+            revision_dirs = set(directory.glob('canvas-r*'))
+            for case, bad_material in cases.items():
+                manifest_path.write_text(json.dumps(bad_material))
+                for cleanup in (True, False):
+                    with self.subTest(job=baseline['job_id'], case=case, cleanup=cleanup):
+                        status, response = self.post(target + '/apply-canvas-layers', {**config, 'cleanup': cleanup})
+                        self.assertEqual(status, 400, response)
+                        self.assertEqual(job['status'], baseline['status'])
+                        self.assertEqual(job['rig_build_count'], baseline['rig_build_count'])
+                        self.assertEqual(state_file.read_bytes(), persisted)
+                        self.assertEqual(set(directory.glob('canvas-r*')), revision_dirs)
+
+    def test_stale_canvas_preview_cannot_be_recategorized_or_signed_after_restore(self):
+        path, _, job = self.preview_fixture()
+        manager = self.server.job_manager
+        internal = manager._jobs[job['job_id']]
+        internal['canvas_checks'].pop('material_source_valid')
+        internal['canvas_diagnostics']['cleanup'].pop('material_source_policy')
+        internal['canvas_diagnostics']['cleanup_warnings'] = [{'code': 'unjustified_canvas_bypass'}]
+        manager._persist_job_meta(internal)
+        manager._restore_persisted_jobs()
+        restored = manager._jobs[job['job_id']]
+        self.assertEqual(manager._compute_item_traffic_light({'status': 'preview_ready'}, restored)[0], 'yellow')
+        for endpoint in ('user-signoff', 'lock'):
+            status, result = self.post(path + '/' + endpoint,
+                                       {'expected_rig_version': job['rig_version'], 'decision': 'pass', **HUMAN_APPROVAL})
+            self.assertEqual(status, 409, result)
+            self.assertIn('分层来源校验', result['message'])
+        self.assertFalse((Path(restored['canvas_output'])/'user-signoff.json').exists())
+        self.assertFalse(restored.get('locked'))
+
+    def test_cleanup_false_cannot_turn_unverified_canvas_origin_into_valid_source(self):
+        path, config, original_job = self.preview_fixture()
+        manifest_path = self.parts/'parts.json'
+        manifest = json.loads(manifest_path.read_text())
+        provenance = manifest['parts'][0]['canvasLayer']['provenance']
+        provenance.update(operation='split-layers', scene_id='scene', task_id='task', node_id='node')
+        for key in ('scene_id', 'task_id', 'source_asset_sha256', 'transform'):
+            altered = json.loads(json.dumps(manifest))
+            altered['parts'][0]['canvasLayer']['provenance'].pop(key)
+            manifest_path.write_text(json.dumps(altered))
+            with self.subTest(key=key):
+                status, result = self.post(path + '/apply-canvas-layers', {**config, 'cleanup': False})
+                self.assertEqual(status, 400, result)
+                self.assertIn('分层来源', result['message'])
+        self.assertEqual(self.server.job_manager._jobs[original_job['job_id']]['rig_build_count'], original_job['rig_version'])
 
     def test_layer_tweaks_reject_wrong_job_and_stale_version(self):
         path, _, job = self.preview_fixture()

@@ -346,10 +346,13 @@ def _import_layers(receipt_path,source_path,working_path,assets_dir,out_dir,*,pa
     elif abs(original_size[0]/original_size[1]-working_size[0]/working_size[1])>.003:
         raise ValueError('工作图比例与Canvas源图不一致；子层须携带父交接记录。')
     shutil.copy2(receipt_path,out/'canvas-receipt.json')
+    shutil.copyfile(source_path,out/'canvas-input.png')
+    raw_dir=out/'canvas-originals';raw_dir.mkdir(exist_ok=True)
     results=[]
     aligned_for_gate=[]
     for node in nodes:
         path=checked_asset(assets_dir,node)
+        shutil.copyfile(path,raw_dir/(node['node_id']+'.png'))
         if node['node_id']==receipt.get('base_node_id'):continue
         with Image.open(path) as im:
             if im.mode!='RGBA':raise ValueError('图层原件必须有RGBA，不能用截图或画布导出替代。')
@@ -389,6 +392,7 @@ def _import_layers(receipt_path,source_path,working_path,assets_dir,out_dir,*,pa
     report={'version':1,'source_asset_sha256':receipt['source_sha256'],'input_sha256':sha(working_path),
             'image_size':list(working_size),'canvas_scene_id':receipt['scene_id'],'source_node_id':receipt['source_node_id'],
             'operation':operation,'layers':results,'status':'needs_layer_review',
+            'receipt_sha256':sha(out/'canvas-receipt.json'),
             'next':'Review important module semantics; incorrect grouping returns to Canvas, never becomes a per-character code patch.'}
     if operation=='split-layers':
         qg=assess_canvas_split_quality(results,aligned_for_gate,source,is_subsplit=bool(parent_report))

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 from pathlib import Path
 
@@ -25,6 +24,185 @@ def _identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,47}', value):
         raise ValueError('Layer/module identifiers must be safe lowercase identifiers')
     return value
+
+
+def validate_material_layout(placements, size):
+    names, orders, module_shapes = set(), set(), {}
+    for name, module_id, order, kind, parent, pivot in placements:
+        _identifier(name)
+        _identifier(module_id)
+        if parent is not None:
+            _identifier(parent)
+        if type(order) is not int or order in orders or name in names:
+            raise ValueError('Duplicate/invalid piece or draw order')
+        names.add(name)
+        orders.add(order)
+        if kind not in ('rigid', 'soft'):
+            raise ValueError('Expected rigid or soft material')
+        if (not isinstance(pivot, list) or len(pivot) != 2
+                or any(type(value) not in (int, float) for value in pivot)
+                or not all(0 <= value < bound for value, bound in zip(pivot, size))):
+            raise ValueError('Explicit finite canvas-space pivot required')
+        shape = (kind, parent, tuple(pivot))
+        if module_id in module_shapes and module_shapes[module_id] != shape:
+            raise ValueError('Pieces of one module must share motion kind, parent and pivot')
+        module_shapes[module_id] = shape
+    for module_id, (_, parent, _) in module_shapes.items():
+        seen = {module_id}
+        while parent is not None:
+            if parent not in module_shapes or parent in seen:
+                raise ValueError('Missing/cyclic layer module parent')
+            seen.add(parent)
+            parent = module_shapes[parent][1]
+
+
+def read_material_crop_mask(part, rgba, *, parts_dir):
+    bbox = part.get('bbox')
+    if (not isinstance(bbox, list) or len(bbox) != 4
+            or any(type(value) is not int for value in bbox)):
+        raise ValueError('Invalid part bbox')
+    left, top, width, height = bbox
+    canvas_height, canvas_width = rgba.shape[:2]
+    if (min(left, top) < 0 or min(width, height) <= 0
+            or left + width > canvas_width or top + height > canvas_height):
+        raise ValueError('Invalid part bbox')
+    _, _, crop = read_evidence_rgba(part.get('image'), part.get('imageSHA256'), (width, height), root=parts_dir)
+    region = np.s_[top:top+height, left:left+width]
+    if not np.array_equal(crop, rgba[region]):
+        raise ValueError('Material crop differs from registered Canvas layer')
+    mask = rgba[..., 3] > 0
+    if not mask[region].any() or np.count_nonzero(mask) != np.count_nonzero(mask[region]):
+        raise ValueError('Empty or incomplete material crop')
+    return mask
+
+
+def validate_material_provenance(provenance, *, source_sha256, result_sha256):
+    if not isinstance(provenance, dict):
+        raise ValueError('Canvas provenance required')
+    op = provenance.get('operation')
+    if op == 'local-direct-split':
+        derivation = provenance.get('local_derivation')
+        if not isinstance(derivation, dict) or not isinstance(derivation.get('method'), str) or not derivation['method'].strip():
+            raise ValueError('Local direct split requires local_derivation.method')
+        parent_sha = derivation.get('parent_aligned_sha256') or derivation.get('source_sha256')
+        if parent_sha != source_sha256:
+            raise ValueError('Local direct split parent SHA mismatch')
+    elif op in ('split-layers', 'edit-image', 'remove-background'):
+        for key in ('scene_id', 'node_id', 'task_id'):
+            if not isinstance(provenance.get(key), str) or not provenance[key].strip():
+                raise ValueError('Canvas identity missing: ' + key)
+    else:
+        raise ValueError('Unsupported Canvas operation')
+    for key in ('source_asset_sha256', 'result_asset_sha256'):
+        if not isinstance(provenance.get(key), str) or not re.fullmatch(r'[0-9a-f]{64}', provenance[key]):
+            raise ValueError('Canvas asset SHA missing: ' + key)
+    if op == 'local-direct-split':
+        if provenance['source_asset_sha256'] != source_sha256:
+            raise ValueError('Local direct split source SHA mismatch')
+        if provenance['result_asset_sha256'] != result_sha256:
+            raise ValueError('Local direct split result SHA mismatch')
+    _registration_matrix(provenance.get('transform'))
+
+
+def _registration_matrix(value):
+    matrix = np.asarray(value, dtype=float)
+    if matrix.shape != (2, 3) or not np.isfinite(matrix).all():
+        raise ValueError('Invalid registered transform')
+    linear = matrix[:, :2]; singular = np.linalg.svd(linear, compute_uv=False)
+    if (np.linalg.det(linear) <= 0 or not .03 < singular[0] < 20
+            or not np.allclose(singular, singular[0], rtol=1e-6)):
+        raise ValueError('Layer registration must be a bounded similarity transform')
+    return matrix
+
+
+def verify_canvas_intake(provenance, *, source_sha256, original, root, cache, hashes):
+    from scripts.canvas_handoff import _downsample_rgba, assess_canvas_split_quality, warp_rgba
+    from .canvas_layer_cleanup import clean_layer
+
+    def verified_bytes(value, digest, directory, limit):
+        path = resolve_evidence_path(value, root=directory)
+        with path.open('rb') as stream:
+            data = stream.read(limit + 1)
+        if not isinstance(digest, str) or len(data) > limit or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError('Canvas intake evidence digest mismatch')
+        hashes[str(path)] = digest
+        return data
+
+    def read_raw(value, digest, directory):
+        import io
+        data = verified_bytes(value, digest, directory, 24 * 1024 * 1024)
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != 'PNG' or image.width * image.height > 64_000_000:
+                raise ValueError('Expected original Canvas PNG')
+            return np.array(image), image.mode
+
+    path = resolve_evidence_path(provenance.get('import_report'), root=root)
+    directory = path.parent
+    key = (path, provenance.get('import_report_sha256'))
+    size = [original.shape[1], original.shape[0]]
+    if key not in cache:
+        if path.name != 'import-report.json' or any((directory / marker).exists() for marker in
+                                                   ('CANVAS_IMPORT_PENDING', 'CANVAS_IMPORT_FAILED')):
+            raise ValueError('Canvas intake has not completed')
+        report = json.loads(verified_bytes(path, key[1], directory, 2 * 1024 * 1024))
+        receipt = json.loads(verified_bytes(directory / 'canvas-receipt.json', report['receipt_sha256'],
+                                           directory, 2 * 1024 * 1024))
+        operation = receipt['operation']
+        if (report['version'] != 1 or receipt['version'] != 1 or report['status'] != 'needs_layer_review'
+                or report.get('lineage') is not None or operation not in ('split-layers', 'edit-image')
+                or report['operation'] != operation or report['input_sha256'] != source_sha256
+                or report['image_size'] != size or report['source_asset_sha256'] != receipt['source_sha256']
+                or report['canvas_scene_id'] != receipt['scene_id'] or report['source_node_id'] != receipt['source_node_id']
+                or any(not isinstance(receipt[key], str) or not receipt[key].strip()
+                       for key in ('scene_id', 'source_node_id', 'task_id'))):
+            raise ValueError('Canvas receipt does not belong to this intake or working image')
+        read_raw(directory / 'canvas-input.png', receipt['source_sha256'], directory)
+        nodes = receipt['nodes']
+        base = receipt.get('base_node_id')
+        count_ok = 2 <= len(nodes) <= 100 if operation == 'split-layers' else len(nodes) == 1
+        ids = {node['node_id'] for node in nodes}
+        if not count_ok or len(ids) != len(nodes) or (base not in ids if operation == 'split-layers' else base is not None):
+            raise ValueError('Invalid Canvas receipt nodes')
+        entries = {layer['node_id']: layer for layer in report['layers']}
+        if set(entries) != ids - {base} or len(entries) != len(report['layers']):
+            raise ValueError('Canvas intake does not account for all receipt nodes')
+        aligned_for_gate = []
+        for node in nodes:
+            ident = node['node_id']
+            if (not isinstance(ident, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', ident)
+                    or node.get('task_id', receipt['task_id']) != receipt['task_id']):
+                raise ValueError('Invalid Canvas node or task identity')
+            raw, mode = read_raw(directory / 'canvas-originals' / (ident + '.png'), node['asset_sha256'], directory)
+            if ident == base:
+                continue
+            layer = entries[ident]
+            if mode != 'RGBA' or layer['raw_sha256'] != node['asset_sha256'] or layer['task_id'] != receipt['task_id']:
+                raise ValueError('Canvas result does not match the receipt')
+            if layer['status'] == 'needs_canvas_registration':
+                continue
+            if layer['status'] != 'aligned_pending_review':
+                raise ValueError('Canvas layer was not accepted for review')
+            matrix = _registration_matrix(layer['transform'])
+            aligned = warp_rgba(raw, matrix, size)
+            cleaned, _ = clean_layer(aligned, original)
+            for record, expected in ((layer, aligned), (layer['cleanup'], cleaned)):
+                pixels, mode = read_raw(record['image'], record['sha256'], directory)
+                if mode != 'RGBA' or not np.array_equal(pixels, expected):
+                    raise ValueError('Canvas layer does not match its registered original')
+            aligned_for_gate.append((ident, _downsample_rgba(cleaned)))
+        if operation == 'split-layers' and (report['quality_gate']['passed'] is not True
+                or report['quality_gate']['verdict'] != 'pass'
+                or not assess_canvas_split_quality(report['layers'], aligned_for_gate, original)['passed']):
+            raise ValueError('Canvas split failed intake quality checks')
+        cache[key] = (report, entries)
+    report, entries = cache[key]
+    layer = entries.get(provenance['node_id'])
+    if (report['operation'] != provenance['operation'] or report['canvas_scene_id'] != provenance['scene_id']
+            or report['source_asset_sha256'] != provenance['source_asset_sha256'] or layer is None
+            or layer['status'] != 'aligned_pending_review' or layer['task_id'] != provenance['task_id']
+            or layer['raw_sha256'] != provenance['result_asset_sha256'] or layer['transform'] != provenance['transform']):
+        raise ValueError('Canvas provenance does not match the accepted intake layer')
+    return (layer['sha256'], layer['cleanup']['sha256'])
 
 
 def reassign_line_art(layers, assignments, original, *, root):
@@ -96,7 +274,8 @@ def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
         raise ValueError('Output must stay within the task evidence root') from exc
     if out.exists() or out.is_symlink():
         raise ValueError('Use a new output directory; existing results are never overwritten')
-    names, orders, module_shapes = set(), set(), {}
+    validate_material_layout(((piece.get('id'), piece.get('module_id'), piece.get('draw_order'),
+                               piece.get('kind'), piece.get('parent'), piece.get('pivot')) for piece in pieces), size)
     records = []
     assignments = manifest.get('line_art', [])
     if assignments:
@@ -122,57 +301,9 @@ def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
     for piece in pieces:
         name = _identifier(piece.get('id'))
         mid = _identifier(piece.get('module_id'))
-        parent = piece.get('parent')
-        if parent is not None:
-            _identifier(parent)
-        order = piece.get('draw_order')
-        if type(order) is not int or order in orders or name in names:
-            raise ValueError('Duplicate/invalid piece or draw order')
-        names.add(name); orders.add(order)
-        kind = piece.get('kind')
-        if kind not in ('rigid', 'soft'):
-            raise ValueError('Expected rigid or soft material')
-        pivot = piece.get('pivot')
-        if (not isinstance(pivot, list) or len(pivot) != 2
-                or any(type(v) not in (int, float) or not math.isfinite(v) for v in pivot)
-                or not (0 <= pivot[0] < size[0] and 0 <= pivot[1] < size[1])):
-            raise ValueError('Explicit finite canvas-space pivot required')
-        shape = (kind, parent, tuple(pivot))
-        if mid in module_shapes and module_shapes[mid] != shape:
-            raise ValueError('Pieces of one module must share motion kind, parent and pivot')
-        module_shapes[mid] = shape
+        parent, order, kind, pivot = piece.get('parent'), piece['draw_order'], piece['kind'], piece['pivot']
         provenance = piece.get('provenance')
-        if not isinstance(provenance, dict):
-            raise ValueError('Canvas provenance required')
-        op = provenance.get('operation')
-        if op == 'local-direct-split':
-            derivation = provenance.get('local_derivation')
-            if not isinstance(derivation, dict) or not isinstance(derivation.get('method'), str) or not derivation['method'].strip():
-                raise ValueError('Local direct split requires local_derivation.method')
-            parent_sha = derivation.get('parent_aligned_sha256') or derivation.get('source_sha256')
-            if parent_sha != manifest.get('source_sha256'):
-                raise ValueError('Local direct split parent SHA mismatch')
-        elif op in ('split-layers', 'edit-image', 'remove-background'):
-            for key in ('scene_id', 'node_id', 'task_id'):
-                if not isinstance(provenance.get(key), str) or not provenance[key].strip():
-                    raise ValueError('Canvas identity missing: ' + key)
-        else:
-            raise ValueError('Unsupported Canvas operation')
-        for key in ('source_asset_sha256', 'result_asset_sha256'):
-            if not isinstance(provenance.get(key), str) or not re.fullmatch(r'[0-9a-f]{64}', provenance[key]):
-                raise ValueError('Canvas asset SHA missing: ' + key)
-        if op == 'local-direct-split':
-            if provenance['source_asset_sha256'] != manifest.get('source_sha256'):
-                raise ValueError('Local direct split source SHA mismatch')
-            if provenance['result_asset_sha256'] != piece.get('sha256'):
-                raise ValueError('Local direct split result SHA mismatch')
-        matrix = np.asarray(provenance.get('transform'), dtype=float)
-        if matrix.shape != (2, 3) or not np.isfinite(matrix).all():
-            raise ValueError('Invalid registered transform')
-        linear = matrix[:, :2]; singular = np.linalg.svd(linear, compute_uv=False)
-        if (np.linalg.det(linear) <= 0 or not .03 < singular[0] < 20
-                or not np.allclose(singular, singular[0], rtol=1e-6)):
-            raise ValueError('Layer registration must be a bounded similarity transform')
+        validate_material_provenance(provenance, source_sha256=manifest['source_sha256'], result_sha256=piece.get('sha256'))
         path, digest, rgba = read_evidence_rgba(piece.get('image'), piece.get('sha256'), size, root=root)
         ys, xs = np.nonzero(rgba[..., 3] > 0)
         if not len(xs):
@@ -188,12 +319,6 @@ def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
             'canvasLayer': {'image': str(path), 'sha256': digest, 'provenance': provenance},
             'completionVisualReview': 'pending',
         }))
-    for mid, (_, parent, _) in module_shapes.items():
-        seen = {mid}
-        while parent is not None:
-            if parent not in module_shapes or parent in seen:
-                raise ValueError('Missing/cyclic layer module parent')
-            seen.add(parent); parent = module_shapes[parent][1]
     # No output is created before all evidence and structural inputs are valid.
     (out / 'parts').mkdir(parents=True, exist_ok=False)
     composite = Image.new('RGBA', tuple(size))

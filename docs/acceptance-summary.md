@@ -1,6 +1,6 @@
 # 当前验收状态
 
-更新：2026-11-27。当前主链以[项目 Skill](../.agents/skills/portrait-spine-idle/SKILL.md)和[使用指南](usage.md)为准：**默认品质优先（Mivo Canvas 优先 + PSD 4K 无损独立层直取 + 本机自动兜底）**（扁平图及合并主体层默认优先调 `xd-mivo-canvas` 的 `canvas_split_layers` / `canvas_edit_image` / `canvas_remove_background` 并经 `scripts/canvas_handoff.py import-layers` 对齐入库；多层原画 PSD 已独立分好的 4K/8K 附件/特效层无损直取；仅当 Canvas 不可用、报错或对齐失败时自动降级 `scripts/local_matte.py` + `scripts/split_local_body.py` 本机兜底，如实记录来源并经 100%/150% 全身压力体检后进 Studio 实时验收导出）。下方历史折叠块仅作追溯，不是现行规则。
+当前主链以[项目流程](../.agents/skills/portrait-spine-idle/SKILL.md)和[使用指南](usage.md)为准：默认保留 PSD 原层并在本机细拆，不需要画布回件。以下代表样本保留其历史验收事实，不代表新门禁下重新认证。
 
 | 代表样本 | 最新验收事实 | 正式交付 |
 | --- | --- | --- |
@@ -10,7 +10,7 @@
 
 ## 已落地的通用升级与硬边界
 
-- **通用本地分层与后层补全（`src/pipeline/local_body_split.py` + `scripts/split_local_body.py`）**：内置 GrabCut / 色彩梯度动态规划贴边、高 `draw_order` 优先归属（前景零外溢）、被遮挡连续后层全桥接补全与 40–64 px 平滑本色深垫边（静止首帧零可见改动）。
+- **通用本机分层（`src/pipeline/local_body_split.py` + `scripts/split_local_body.py`）**：沿真实边缘分层，保持像素归属；只在不透明遮挡内做薄垫边，不桥接大片缺底。
 - **防复发自动检测（`src/pipeline/canvas_layer_cleanup.py` + `src/gates/preview_diagnostics.py`）**：自动检测同源本地分层像素串层（`local_layer_pixel_bleed`）、软层大断岛（`separated_soft_islands`）、100%/150% 满滑块全身封闭与开口露底压力扫描（`exposure_stress`），自动生成全单层棋盘底总览 `all-layers-sheet.jpg` 与高风险接缝特写 `seam-worst-crops.jpg`；红线禁止压低默认布料/呼吸幅度绕过压力检查。
 - **实时交互 Studio 工作台（`src/studio/web/canvas-workbench.{js,css}` + `src/player/`）**：左右分栏、默认关闭骨骼线与 IK 调试字块、中文部件名 + 真实部位缩略图 + 分组折叠、原生 JS Spine 播放器支持 0 延迟实时调节单部位幅度/整体动感/显隐/前后顺序与悬停高亮，支持工作台内一键烘焙并人工签收导出。
 - **冻结与边界**：`canvas_repair_workflow.py` 与 `connection_diagnostics.py` 保持冻结；本轮无角色名/文件名/哈希特判；三张代表样本不代表全图免目检。

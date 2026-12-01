@@ -18,11 +18,15 @@ class UserSignoffExportTests(unittest.TestCase):
         self.signoff = self.root/'signoff.json'
         self.signoff.write_text(json.dumps({'decision': 'pass', 'user_quote': '验收通过'}))
         self.health = self.rig/'health-report.json'
-        self.report = {'hardGates': {'rest_diff': {'passed': True}},
+        self.report = {'hardGates': {'rest_diff': {'passed': True}, 'material_source': {'passed': True}},
             'quality': {'rulesVersion': 'old', 'overall': {'status': 'pending', 'exportAllowed': False},
                         'bindingMotion': {'checks': {'rigidity': {'status': 'pass'}}},
                         'machineQC': {'checks': {'remainingHiddenCoverage': {'status': 'pending'}}}}}
         self.health.write_text(json.dumps(self.report))
+        self.preview = self.root/'preview-diagnostics.json'
+        self.preview.write_text(json.dumps({'cleanup': {'material_source_policy': {
+            'passed': True, 'canvas_layers': [], 'canvas_intake_evidence': {},
+        }}}))
 
     def test_signed_pending_source_sliced_exports_zip_and_html_without_rewriting_health(self):
         path = self.rig/'rig-build-report.json'; build = json.loads(path.read_text())
@@ -41,6 +45,11 @@ class UserSignoffExportTests(unittest.TestCase):
         result = export_default_package(self.rig, self.root/'export', render_previews=False, user_signoff_path=self.signoff)
         self.assertTrue(result['zip_path'].endswith('.zip'))
         export_standalone_html(self.rig, self.root/'direct.html', user_signoff_path=self.signoff)
+
+    def test_old_canvas_signoff_without_source_check_cannot_export(self):
+        self.preview.unlink()
+        with self.assertRaisesRegex(ExportApprovalError, '分层来源校验'):
+            ensure_export_approved(self.rig, user_signoff_path=self.signoff)
 
     def test_unsigned_failed_or_missing_signoff_rejected(self):
         with self.assertRaises(ExportApprovalError):

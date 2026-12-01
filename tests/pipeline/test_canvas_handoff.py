@@ -250,6 +250,58 @@ class CanvasHandoffTests(unittest.TestCase):
         self.assertEqual(report['quality_gate']['verdict'], 'pass')
         self.assertTrue(Path(report['composite_comparison']).exists())
 
+    def test_material_policy_checks_intake_identity_and_current_bytes(self):
+        from src.gates.review_binding import ExportApprovalError, verify_preview_material_source
+        from src.pipeline.canvas_layer_cleanup import check_material_source_policy
+
+        left = np.zeros((100, 100, 4), np.uint8); left[10:90, 10:55] = [40, 90, 160, 255]
+        right = np.zeros_like(left); right[10:90, 50:90] = [200, 120, 50, 255]
+        report = self._run_multi_split([('left', left), ('right', right)])
+        report_path = self.out / 'import-report.json'
+        layer = report['layers'][0]
+        provenance = {'operation': 'split-layers', 'scene_id': report['canvas_scene_id'],
+                      'node_id': layer['node_id'], 'task_id': layer['task_id'],
+                      'source_asset_sha256': report['source_asset_sha256'], 'result_asset_sha256': layer['raw_sha256'],
+                      'transform': layer['transform'], 'import_report': str(report_path),
+                      'import_report_sha256': handoff.sha(report_path)}
+        part = {'name': 'left', 'image': layer['image'], 'sha256': layer['sha256'], 'provenance': provenance}
+        with Image.open(self.source) as image:
+            original = np.array(image)
+
+        def check(candidate=part, source_sha256=report['input_sha256']):
+            return check_material_source_policy([candidate], source_sha256, original=original, evidence_root=self.d)
+
+        accepted = check()
+        self.assertTrue(accepted['passed'], accepted)
+        verify_preview_material_source(accepted)
+        for change in ({'scene_id': 'made-up'}, {'node_id': 'made-up'}, {'task_id': 'made-up'},
+                       {'source_asset_sha256': 'a' * 64}, {'result_asset_sha256': 'b' * 64},
+                       {'import_report': None}, {'transform': [[1, 0, 1], [0, 1, 0]]},
+                       {'operation': 'remove-background'}):
+            with self.subTest(change=change):
+                self.assertFalse(check(dict(part, provenance=dict(provenance, **change)))['passed'])
+        self.assertFalse(check(source_sha256='c' * 64)['passed'])
+        self.assertFalse(check(dict(part, image=report['layers'][1]['image'], sha256=report['layers'][1]['sha256']))['passed'])
+        for name in ('canvas-receipt.json', 'canvas-originals/left.png', 'left-cleaned.png'):
+            path = self.out / name
+            data = path.read_bytes()
+            path.write_bytes(data + b'changed')
+            self.assertFalse(check()['passed'])
+            with self.assertRaises(ExportApprovalError):
+                verify_preview_material_source(accepted)
+            path.write_bytes(data)
+        report['quality_gate']['passed'] = False
+        report_path.write_text(json.dumps(report))
+        candidate = dict(part, provenance=dict(provenance, import_report_sha256=handoff.sha(report_path)))
+        self.assertFalse(check(candidate)['passed'])
+
+        report = self._run_multi_split([('left', left), ('right', np.zeros_like(right) + left)])
+        self.assertFalse(report['quality_gate']['passed'])
+        report['quality_gate'].update(passed=True, verdict='pass')
+        report_path.write_text(json.dumps(report))
+        candidate = dict(part, provenance=dict(provenance, import_report_sha256=handoff.sha(report_path)))
+        self.assertFalse(check(candidate)['passed'])
+
     def test_split_quality_gate_rejects_missing_coverage(self):
         left = np.zeros((100, 100, 4), np.uint8); left[10:90, 10:50] = [40, 90, 160, 255]
         # Missing 35% of right side

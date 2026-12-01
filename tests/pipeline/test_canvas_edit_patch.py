@@ -13,7 +13,7 @@ from src.pipeline.canvas_edit_patch import (
     compose_canvas_edit_patch,
     plan_occluded_edit_crop,
 )
-from src.pipeline.canvas_layer_cleanup import check_canvas_fallback_policy
+from src.pipeline.canvas_layer_cleanup import check_material_source_policy
 
 
 def _make_checkerboard(h: int, w: int, tile: int = 16) -> np.ndarray:
@@ -168,10 +168,10 @@ class CanvasEditPatchTests(unittest.TestCase):
             self.assertTrue((td / "check.jpg").exists())
             self.assertGreater(rep["stats"]["patched_px"], 3000)
 
-            pol = check_canvas_fallback_policy([{"name": "torso", "enabled": True, "provenance": rep["provenance"]}])
-            self.assertTrue(pol["passed"], pol)
-            self.assertFalse(pol["bypassed"], pol)
-            self.assertEqual(pol["canvas_layers"], ["torso"])
+            pol = check_material_source_policy([{"name": "torso", "enabled": True, "provenance": rep["provenance"]}],
+                                               rep["source_sha256"])
+            self.assertFalse(pol["passed"], pol)
+            self.assertEqual(pol["invalid_layers"], ["torso"])
 
 
     def test_opaque_checkerboard_with_warp_oob_border_still_strips_checkerboard(self):

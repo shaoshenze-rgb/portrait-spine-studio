@@ -19,6 +19,7 @@ from src.gates.review_binding import resolve_evidence_path, read_evidence_rgba
 from src.studio.module_contract import (validate_module_contract, MODULE_RULE_VERSION, BODY_ROLES,
                                         validate_hidden_attachment_region)
 from src.studio.vision_schema import VisionReviewRequired, rasterize_polygons
+from .canvas_layer_parts import read_material_crop_mask
 from .module_rig import (_bone, _topological, _validate_rig_mask_placement, smooth_sharp_centerline, validate_module_rig_spec)
 
 
@@ -86,23 +87,7 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
             raise ValueError('Binding cannot silently move the declared material pivot')
         layer = part['canvasLayer']
         _, _, rgba = read_evidence_rgba(layer['image'], layer['sha256'], (w, h), root=root)
-        cropped_path = resolve_evidence_path(part['image'], root=pdir, base=pdir)
-        data = cropped_path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != part['imageSHA256']:
-            raise ValueError('Materialized part changed')
-        x, y, pw, ph = part['bbox']
-        if (any(type(v) is not int for v in (x, y, pw, ph)) or min(x, y) < 0
-                or min(pw, ph) <= 0 or x+pw > w or y+ph > h):
-            raise ValueError('Invalid part bbox')
-        with Image.open(io.BytesIO(data)) as image:
-            if image.mode != 'RGBA' or image.size != (pw, ph):
-                raise ValueError('Material crop format/size changed')
-            if not np.array_equal(np.asarray(image), rgba[y:y+ph, x:x+pw]):
-                raise ValueError('Material crop differs from registered Canvas layer')
-        mask = rgba[..., 3] > 0
-        outside = mask.copy(); outside[y:y+ph, x:x+pw] = False
-        if outside.any():
-            raise ValueError('Material crop omits nontransparent layer pixels')
+        mask = read_material_crop_mask(part, rgba, parts_dir=pdir)
         arrays[name] = mask; module_masks[mid] |= mask
         alphas[name] = rgba[..., 3].copy(); layer_hashes[name] = layer['sha256']
         buf = io.BytesIO(); Image.fromarray(mask.astype('uint8')*255).save(buf, format='PNG')

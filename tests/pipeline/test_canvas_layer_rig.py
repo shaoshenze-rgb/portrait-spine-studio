@@ -37,8 +37,8 @@ class CanvasLayerRigTests(unittest.TestCase):
             rgba[y0:y1, x0:x1] = color; p = self.root/(name+'.png'); Image.fromarray(rgba).save(p)
             material['pieces'].append({'id': name, 'module_id': name, 'kind': kind,
                 'parent': None if i == 0 else 'body', 'pivot': [32, 12] if name == 'head' else [32, 32], 'draw_order': i,
-                'image': str(p), 'sha256': sha(p), 'provenance': {'scene_id': 'test',
-                    'node_id': name, 'task_id': 'test', 'operation': 'split-layers',
+                'image': str(p), 'sha256': sha(p), 'provenance': {'operation': 'local-direct-split',
+                    'local_derivation': {'method': 'test_fixture', 'source_sha256': sha(source)},
                     'source_asset_sha256': sha(source), 'result_asset_sha256': sha(p),
                     'transform': [[1, 0, 0], [0, 1, 0]]}})
         self.parts = self.root/'parts'; materialize_canvas_layer_parts(material, self.parts, evidence_root=self.root)
@@ -193,7 +193,8 @@ class CanvasLayerRigTests(unittest.TestCase):
             kind = 'static' if name == 'foot' else 'rigid'
             material['pieces'].append({'id':name, 'module_id':name, 'kind':'rigid', 'parent':parents[name],
                 'pivot':pivots[name], 'draw_order':order, 'image':str(path), 'sha256':sha(path),
-                'provenance':{'scene_id':'test','node_id':name,'task_id':'test','operation':'split-layers',
+                'provenance':{'operation':'local-direct-split',
+                    'local_derivation':{'method':'test_fixture','source_sha256':sha(source)},
                     'source_asset_sha256':sha(source),'result_asset_sha256':sha(path),'transform':[[1,0,0],[0,1,0]]}})
             m = {'id':name,'role':roles[name],'motion_type':kind,'parent':parents[name],
                  'pivot':[pivots[name][0]/w,pivots[name][1]/h],'confidence':.95}
