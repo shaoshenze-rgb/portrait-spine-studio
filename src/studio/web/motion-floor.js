@@ -1,6 +1,10 @@
 export function motionFloorLines(report) {
   if (!report) return ['本版尚无动作底线体检记录'];
   const lines = [report.status === 'pass' ? '动作底线通过，待用户审核' : '动作底线未通过'];
+  if (report.independent_motion_groups) {
+    const groups = report.independent_motion_groups;
+    lines.push(`独立运动组 ${groups.count}，必要模块独立覆盖 ${groups.credited_count}/${groups.required_count}`);
+  }
   for (const [key, item] of Object.entries(report.categories ?? {})) {
     if (item.status === 'not_applicable') {
       lines.push(item.label + '：不适用 · ' + item.reason);
@@ -17,6 +21,9 @@ export function motionFloorLines(report) {
   for (const item of report.substitutions ?? []) lines.push(item.part + '：' + item.reason + ' · ' + (item.status === 'pass' ? '达标' : '未达标'));
   for (const issue of report.issues ?? []) {
     if (issue.code === 'required_motion_structure_missing') lines.push('必需动作结构未齐：' + issue.part);
+    if (issue.code === 'original_rest_composite_changed') lines.push('静帧与原画不同：最大差 ' + issue.maxRGBA);
+    if (issue.code === 'two_hand_grip_separated') lines.push('双手和武器未能保持同一刚体运动');
+    if (issue.code === 'invalid_grip_contract') lines.push(issue.detail);
   }
   return lines;
 }

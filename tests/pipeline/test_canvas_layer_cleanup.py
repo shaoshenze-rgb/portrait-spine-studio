@@ -47,7 +47,7 @@ class CanvasCleanupTests(unittest.TestCase):
         self.assertEqual(report['warnings'][0]['duplicate_pixels'],640)
         masks=[BodyLayer('lower',lower[...,3]>0,0),BodyLayer('front',front[...,3]>0,1)]
         split=split_local_body(original,masks,padding_px=8)
-        self.assertGreater(split.stats['layers']['lower']['padding_px'],250)
+        self.assertEqual(split.stats['layers']['lower']['padding_px'],80)
         layers[0]['rgba']=split.rgba['lower']
         _,report,_=cleanup_layers(layers,original)
         self.assertEqual(report['warnings'],[])

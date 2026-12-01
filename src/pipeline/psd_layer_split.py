@@ -609,11 +609,9 @@ def split_from_psd(
             f"PSD layer coverage below threshold: unclaimed={unclaimed_px}px ({unclaimed_ratio:.4%} > {max_unclaimed_ratio:.2%})"
         )
 
-    pad_px = (
-        max(24, min(48, int(round(32.0 * max(height, width) / 4096.0))))
-        if underlap_px is None
-        else int(underlap_px)
-    )
+    from src.pipeline.local_body_split import thin_underlap_limit
+    limit = thin_underlap_limit((height, width))
+    pad_px = limit if underlap_px is None else min(limit, max(0, int(underlap_px)))
 
     rgba_out: Dict[str, np.ndarray] = {}
     owner_out: Dict[str, np.ndarray] = {}

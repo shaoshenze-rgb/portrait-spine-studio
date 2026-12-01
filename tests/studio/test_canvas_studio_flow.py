@@ -105,6 +105,23 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.assertEqual(status, 400, detail)
         self.assertIn('必需动作结构', detail['message'])
 
+    def test_more_than_half_needing_adjustment_blocks_standard_pass_without_rewriting_batch(self):
+        from src.gates.motion_floor import motion_floor_batch_id
+        path, config, job = self.preview_fixture()
+        external, batch_id, item = self.make_external_batch(job, motion_floor_batch_id())
+        manager = self.server.job_manager
+        internal = manager._jobs[job['job_id']]
+        internal['canvas_diagnostics']['contact_sync'] = {'synced_pairs': [], 'rejected_pairs': []}
+        internal['canvas_diagnostics']['motion_floor'] = {'status':'fail'}
+        result = manager.get_batch_fix_list(batch_id)
+        self.assertEqual(result['count'], 1)
+        self.assertTrue(result['halt_standard_pass'])
+        self.assertTrue(result['items'][0]['problem_image_url'].endswith('/seam-worst-crops.jpg'))
+        status, detail = self.post(path + '/apply-canvas-layers', {**config, 'expected_rig_version': job['rig_version']})
+        self.assertEqual(status, 409, detail)
+        self.assertIn('超过半数', detail['message'])
+        self.assertEqual(external.get_item(batch_id, item)['status'], 'preview_ready')
+
     def test_direct_preview_does_not_publish_after_persistent_batch_lock(self):
         from scripts.canvas_to_spine import run_preview
         path, config, job = self.preview_fixture()
@@ -130,7 +147,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
         path, _, job = self.preview_fixture()
         manager = self.server.job_manager
         internal = manager._jobs[job['job_id']]
-        internal['canvas_diagnostics']['motion_floor'] = {'status':'pass', 'structure_checked':True}
+        internal['canvas_diagnostics']['motion_floor'] = {'status':'pass', 'structure_checked':True,
+                                                         'independent_motion_groups': {'status':'pass'}}
         manager._persist_job_meta(internal)
         payload = {'decision':'pass', 'expected_rig_version':job['rig_version']}
         with patch.object(manager, '_motion_floor_required', return_value=True):
@@ -421,8 +439,12 @@ class CanvasStudioFlowTests(unittest.TestCase):
             self.assertNotIn('flame',[slot['name'] for slot in json.load(response)['slots']])
         status,_=self.post(path+'/user-signoff',{'decision':'pass','expected_rig_version':1})
         self.assertEqual(status,409)
-        # Hiding a layer can expose missing original pixels; re-enable before signing.
-        status,job=self.post(path+'/layer-tweaks',{'expected_job_id':job['job_id'],'expected_rig_version':job['rig_version'],'layers':{'flame':{'enabled':True}}})
+        version = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version']}
+        blocked, _ = self.post(path+'/user-signoff', {'decision':'pass', **version, **HUMAN_APPROVAL})
+        self.assertEqual(blocked, 400)
+        status,job=self.post(path+'/layer-tweaks',{**version, 'layers':{
+            'head': {'drawOrder': head['drawOrder']}, 'body': {'drawOrder': body['drawOrder']},
+            'flame': {'enabled': True, 'effect_mode': 'keep'}}})
         self.assertEqual(status,200,job)
         status,job=self.post(path+'/user-signoff',{'decision':'pass','expected_rig_version':job['rig_version'],**HUMAN_APPROVAL})
         self.assertEqual(status,200,job);self.assertEqual(job['status'],'ready')

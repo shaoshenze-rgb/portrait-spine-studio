@@ -463,7 +463,7 @@ def primary_pressure_status(report, *, optional=False):
     return report.get('status', 'missing')
 
 
-def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, threshold=None):
+def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, threshold=None, gains=(1., 1.5)):
     """Measure missing opaque interior and open seams near material contacts at both gains."""
     roles = {m['id']:m.get('role') for m in modules}
     body = {part['name'] for part in material['parts'] if part.get('enabled', True)
@@ -487,7 +487,7 @@ def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, th
     levels, warnings, worst = {}, [], None
     extreme = None
     largest_motion = -1
-    for gain in (1., 1.5):
+    for gain in gains:
         frames = []
         for time in times:
             if time == 0:

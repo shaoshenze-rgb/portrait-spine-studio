@@ -27,6 +27,42 @@ def _identifier(value):
     return value
 
 
+def reassign_line_art(layers, assignments, original, *, root):
+    """Move registered line pixels, never invent a backing or alter the rest image."""
+    def composite():
+        canvas = Image.new('RGBA', (original.shape[1], original.shape[0]))
+        for _, layer in sorted(layers.values(), key=lambda value: value[0]):
+            canvas.alpha_composite(Image.fromarray(layer))
+        return np.asarray(canvas)
+
+    if not isinstance(assignments, list) or len(assignments) > 128:
+        raise ValueError('Expected a bounded contour assignment list')
+    taken = np.zeros(original.shape[:2], dtype=bool)
+    if not np.array_equal(composite(), original):
+        raise ValueError('Contour reassignment needs an exact original rest baseline')
+    for item in assignments:
+        source = _identifier(item['from_piece'])
+        target = _identifier(item['to_piece'])
+        if source == target or source not in layers or target not in layers:
+            raise ValueError('Contour assignment must name distinct existing parts')
+        mask_path = resolve_evidence_path(item['mask'], root=root)
+        if _sha(mask_path) != item['mask_sha256']:
+            raise ValueError('Contour evidence changed')
+        with Image.open(mask_path) as mask_file:
+            if mask_file.mode != 'L' or mask_file.size != (original.shape[1], original.shape[0]):
+                raise ValueError('Contour mask must be registered to the original canvas')
+            mask = np.array(mask_file) > 127
+        from_pixels, to_pixels = layers[source][1], layers[target][1]
+        if not mask.any() or (mask & (taken | (from_pixels[..., 3] == 0) | (to_pixels[..., 3] != 0))).any():
+            raise ValueError('No exclusive visible contour ownership; separate pixels before moving')
+        to_pixels[mask] = from_pixels[mask]
+        from_pixels[mask] = 0
+        taken |= mask
+    if not np.array_equal(composite(), original):
+        raise ValueError('Contour reassignment changes original rest artwork')
+    return int(taken.sum())
+
+
 def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
     """Validate all inputs, then publish a NEW parts directory (manifest last).
 
@@ -62,6 +98,27 @@ def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
         raise ValueError('Use a new output directory; existing results are never overwritten')
     names, orders, module_shapes = set(), set(), {}
     records = []
+    assignments = manifest.get('line_art', [])
+    if assignments:
+        pieces = [dict(piece) for piece in pieces]
+        enabled = {piece['id']: (piece['draw_order'], read_evidence_rgba(piece['image'], piece['sha256'], size, root=root)[2].copy())
+                   for piece in pieces if piece.get('enabled', True)}
+        moved = reassign_line_art(enabled, assignments, original, root=root)
+        affected = {item[key] for item in assignments for key in ('from_piece', 'to_piece')}
+        derived = out.with_name(out.name + '-contours')
+        derived.mkdir(parents=True, exist_ok=False)
+        for piece in pieces:
+            if piece['id'] not in affected:
+                continue
+            target = derived / (_identifier(piece['id']) + '.png')
+            Image.fromarray(enabled[piece['id']][1]).save(target)
+            digest = _sha(target)
+            prior = piece['provenance']
+            provenance = dict(prior, local_derivation={**prior.get('local_derivation', {}),
+                'line_art': assignments, 'moved_pixels_total': moved, 'pre_reassignment_sha256': piece['sha256']})
+            if prior.get('operation') == 'local-direct-split':
+                provenance['result_asset_sha256'] = digest
+            piece.update(image=str(target), sha256=digest, provenance=provenance)
     for piece in pieces:
         name = _identifier(piece.get('id'))
         mid = _identifier(piece.get('module_id'))

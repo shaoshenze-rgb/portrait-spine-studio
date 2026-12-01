@@ -427,6 +427,7 @@ def _verify_exposure_proof(plan, modules, parts, source_sha, binding, preset, ev
 
 
 def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=None, parts_root=None):
+    from src.gates.contact_motion import inspect_contact_motion
     policy = _read(REFERENCE)['acceptance']['motion_floor']
     modules = rig_spec.get('moduleContract', {}).get('modules') or []
     ratios = rig_spec.get('canvas_motion_ratios', {})
@@ -451,8 +452,28 @@ def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=
     proof = _verify_exposure_proof(plan, modules, parts, source_sha, binding, build['preset'], evidence_root, parts_root=parts_root)
     inventory = _source_inventory(source_sha)
     result = evaluate_motion_floor(modules, metrics, height, policy, inventory, proof, pose_type=pose_type)
-    structure = motion_structure_issues(rig_spec,
-        [module for module in modules if active.intersection(module['pieces'])], inventory)
+    active_modules = [module for module in modules if active.intersection(module['pieces'])]
+    structure = motion_structure_issues(rig_spec, active_modules, inventory)
+    required_groups = {'head', 'arm_L', 'arm_R', 'legs', 'weapon', 'soft'}
+    for group, category in (('weapon', 'weapon'), ('soft', 'soft')):
+        if result['categories'][category]['status'] == 'not_applicable':
+            required_groups.discard(group)
+    absent = inventory.get('required_parts', {})
+    for group in ('head', 'arm_L', 'arm_R'):
+        if absent.get(group, {}).get('status') == 'not_applicable' and absent[group].get('reason', '').strip():
+            required_groups.discard(group)
+    if all(absent.get(side, {}).get('status') == 'not_applicable' and absent[side].get('reason', '').strip()
+           for side in ('leg_L', 'leg_R')):
+        required_groups.discard('legs')
+    grouping = inspect_contact_motion(skeleton.json, active_modules, float(rig_spec['duration']), required=required_groups,
+                                      contacts=rig_spec.get('moduleContract', {}).get('contacts', []))
+    result['independent_motion_groups'] = grouping
+    if grouping['missing']:
+        structure.append({'code': 'independent_motion_groups_below_floor', 'missing': grouping['missing']})
+    if grouping['grip_failures'] or build.get('gripFailures'):
+        structure.append({'code': 'two_hand_grip_separated', 'groups': grouping['grip_failures'] or build['gripFailures']})
+    if grouping.get('grip_contract_error'):
+        structure.append({'code': 'invalid_grip_contract', 'detail': grouping['grip_contract_error']})
     if rig_spec.get('moduleContract', {}).get('planMode', 'standard') != 'standard':
         structure.append({'code': 'required_motion_structure_missing', 'part': 'unified_upper_body'})
     if structure:

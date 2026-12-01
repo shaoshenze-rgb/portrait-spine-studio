@@ -422,6 +422,7 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
     if not isinstance(connections, list) or len(connections) > 128:
         raise VisionValidationError("connections必须是有界列表。")
     edge_map, foot_modules, conn_ids = {}, set(), set()
+    secondary_grips = {}
     for conn in connections:
         if not isinstance(conn, dict):
             raise VisionValidationError("connection必须是对象。")
@@ -431,11 +432,25 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
             raise VisionValidationError("connection.id重复。")
         conn_ids.add(cid)
         kind, a, b = conn.get("type"), conn.get("a"), conn.get("b")
-        if kind not in ("joint", "grip", "attachment", "foot_anchor"):
+        if kind not in ("joint", "grip", "secondary_grip", "attachment", "foot_anchor"):
             raise VisionReviewRequired("当前连接类型不受支持（双端链/双手闭环须明确规划）。")
         if a not in by_id or b not in by_id or a == b:
             raise VisionValidationError("连接需要不同且已存在的a/b模块。")
         conn["point"] = _point(conn.get("point"), cid + ".point")
+        if kind == "secondary_grip":
+            primary = by_id.get(by_id[b]['parent']) or {}
+            offhand = by_id[a]
+            primary_arm = by_id.get(primary.get('parent')) or {}
+            offhand_arm = by_id.get(offhand['parent']) or {}
+            if (b in secondary_grips or by_id[b]['role'] != 'weapon' or primary.get('id') == a
+                    or primary.get('side') not in ('L', 'R') or offhand.get('side') not in ('L', 'R')
+                    or primary['side'] == offhand['side']
+                    or any(hand.get('role') != 'forearm' or hand.get('motion_type') != 'rigid' for hand in (primary, offhand))
+                    or any(arm.get('role') != 'upper_arm' for arm in (primary_arm, offhand_arm))
+                    or primary_arm.get('parent') != offhand_arm.get('parent') or not primary_arm.get('parent')):
+                raise VisionReviewRequired('双手握持需要同一肩带下的两个刚性上臂／前臂链与独立第二握点。')
+            secondary_grips[b] = a
+            continue
         if kind == "foot_anchor":
             chain = conn.get("chain")
             if (not isinstance(chain, list) or len(chain) != 2 or chain[0] != a
@@ -464,6 +479,10 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
             raise VisionReviewRequired(mid + " 缺少显式父子接触声明。")
         if m["role"] == "weapon" and not any(c["type"] == "grip" and c.get("b") == mid for c in connections):
             raise VisionReviewRequired("武器需要明确grip连接，不独立漂移。")
+        ancestor = by_id.get(m.get('parent'))
+        if (material_mode == 'canvas_layers' and m['role'] == 'effect_group' and ancestor
+                and ancestor['role'] == 'weapon' and (m['motion'] != 'follow' or m['motion_type'] != 'rigid')):
+            raise VisionReviewRequired('武器自带光效必须刚性跟随武器。')
         if m["motion_type"] == "static" and m["role"] == "foot" and mid not in foot_modules:
             raise VisionReviewRequired("人体足部静止必须由明确脚锚解释。")
     grounded_lower_anchors = {

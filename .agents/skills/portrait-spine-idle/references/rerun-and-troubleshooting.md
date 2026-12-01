@@ -5,21 +5,21 @@
 | 观察到的问题 | 最小处理 | 完成条件 |
 | --- | --- | --- |
 | 白块、透明洞残留或白边 | 同一原件重跑 `--cleanup`；查看轮廓裁切和 defringe 指标 | 深浅底都无明显残块，主体轮廓保留 |
-| 特效糊且盖住手/脸 | 将该 `effect_group` 设为 `effect_mode="omit"` 并重跑净化补底 | 特效停止绘制，外围和身体凸包内均无残丝；手/脸未误删 |
+| 特效糊且盖住手/脸 | 分辨原画特效与错归属的边线，按原层重排；不删除原画特效换通过 | 静止合成与原画一致，原线跟随正确部件 |
 | Canvas 漏掉手肘、上臂或躯干 | 自动原图补底；查看恢复块的 target_layer 和对照图 | 主体静止完整，运动中恢复材质随正确父层，不再开裂 |
 | 手压肩甲、衣物盖错 | 先调 `drawOrder`，相关子武器一起核对 | 最大摆角下前后关系正确；静止不双绘 |
-| 头手或关节摆开裂缝 | 单模块 `motion_scale` 先试 0.5–0.7，再检查已有 local 垫边 | 目标接缝完整，躯干呼吸与软摆仍自然 |
+| 头手或关节摆开裂缝 | 先核对 PSD 原底；按主流程检查该接触对是否可满幅同步或补底 | 保持必须的独立运动组，不为遮缝降幅 |
 | 站立脚漂或 IK 不可达 | 核对 grounded 的真实两段刚体链与静态 foot 锚 | 脚稳且硬物不拉长；不要改浮空掩盖问题 |
 | 仅静态距离大或少数边缘像素低 alpha | 保留提示，直接生成完整预览观察 | 以实际露底/穿模判定，不用告警单独阻断 |
 | 整图 `canvas_edit_image` 把腿/躯干画偏 | 先调 `scripts/canvas_handoff.py prepare-edit-crop` 自动裁局部带锚点框再上板，回传用 `apply-edit-patch --crop-meta` | SIFT 高内点对齐，不改动裁框外任何部位 |
 | 遮挡区底层已有旧像素/半透明残影导致补底写不进 | `apply-edit-patch` 加 `--replace-occluded`（半透明光效同时加 `--alpha-mode inpaint_alpha`） | 仅替换遮挡区内旧像素，可见区 `max_outside_diff == 0` |
 | 补底回执报 `open_air_no_backing`（背后本是透明空气） | 调 `scripts/canvas_handoff.py clean-open-air-halo` 清主层紧贴前景的软光晕残边 | 实心主体 `max_solid_core_diff == 0`，无旧光晕残边 |
-| 无底图死交叉层反复压测露底 | 调 `scripts/canvas_handoff.py rebind-dead-crossings` 按解剖层级自动改绑次级交叉件 | 原 `draw_order` 不变、站姿脚底 `0 px`；有任意层对被拦截即退出码 `2` 挂起待审 |
-| 运动后层从静态靴子/腿甲/地面背后探出双边重影 | 调 `scripts/canvas_handoff.py trim-hidden-pokeout` 无损裁掉静态不透明前景背后临近空域的隐藏像素 | 静止可见区 `rest_visible_diff == 0`，正常出露区保留 48 px 垫边，无双边重影 |
-| 前景道具移开后，后层半透明光效露出硬切轮廓边 | 调 `scripts/canvas_handoff.py fill-translucent-underlap` 仅在道具遮挡区内平滑延展半透明光效 | 遮挡区外 `max_outside_diff == 0`，道具摆开后光效连续无硬切边 |
+| 无底图的交叉层在压测中露底 | 按主流程仅同步合法的一对；否则进单独调整清单 | 不合并骨骼、不传递同步，原层序与站姿脚位不变 |
+| 运动后层从静态靴子/腿甲/地面背后探出双边重影 | 只清理被静态不透明前景挡住的冗余像素，保留正面原画像素 | 静止合成差为 0，无双边重影 |
+| 前景道具移开后，后层半透明光效露出硬切轮廓边 | 用 PSD 原底或按主流程补底；原画线稿改归属，不用本机平滑延展 | 静止合成差为 0，道具摆开后光效连续 |
 | 局部裁图面积过大（>55% 整图）或未命中压测露底区 | `prepare-edit-crop` 自动返回 `ok:false`（退出码 `2`）并标注 `warnings` | 不直接发整图冒充局部补底，交用户审核或缩小目标层对 |
 | 同角色和谐版/原版、国内/国际版变体 | 调 `scripts/canvas_handoff.py transfer-sibling-variant` 迁移已绿灯同构兄弟切分 | `diff_ratio <= 15%`，目标变体静止合成与原图一致 |
-| 通用流程 3 轮止损后仍未过门 | **立即挂起标为 `needs_human_review` 并汇报用户**；未获用户明确同意严禁擅自单张手搓特调 | 用户审批后方可在 `per_character_override` 记录批准并定向处理 |
+| 一遍标准流程仍未过门 | 附问题图进单独调整清单，继续下一个；超过批次总数一半立即停 | 整批结束再集中处理，未经用户同意不单张特调 |
 
 ## 遮挡移开后的完整性
 
@@ -31,7 +31,7 @@
 
 ## 默认优先使用 Mivo Canvas 与作品库读取（不可用/报错时降级本机兜底）
 
-默认主链为**品质优先（Mivo Canvas 拆层与补全优先 + 原画多层 PSD 独立层无损直取 + Canvas 不可用/报错/对齐失败时自动降级本机兜底）**。调用 `xd-mivo-canvas` 时严格遵守：
+按主流程优先使用 PSD 原层，缺件才调用画布拆补；符合降级条件才本机细拆。调用 `xd-mivo-canvas` 时严格遵守：
 
 0. **放图顺序防错**：调用 `canvas_place_image` 前先调 `canvas_selection` 唤醒并确认面板就绪；若返回 `REFERENCE_LIBRARY_CHANGED`，先 `canvas_selection` 确认再重试一次 `canvas_place_image`，严禁跳过放图直接读取画布上以前选中的旧节点。
 

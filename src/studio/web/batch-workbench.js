@@ -145,14 +145,15 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
   function renderHeader() {
     if (!batch) return;
     const c = batch.counts || {};
-    const needsFix = (batch.items || []).filter(item => item.status === 'needs_fix').length;
+    const needsFix = batch.single_adjustment?.count ?? (batch.items || []).filter(item => item.status === 'needs_fix').length;
     $('bwBatchTitle').textContent = batch.name || batch.batch_id;
     $('bwBatchIdBadge').textContent = batch.batch_id;
     $('bwSourceDir').textContent = batch.source_dir || '';
     $('bwStats').innerHTML = [
       `<span class="bw-stat-pill">共 ${c.total || 0} 张</span>`,
       `<span class="bw-stat-pill is-locked">已锁定 ${c.locked || 0}</span>`,
-      `<span class="bw-stat-pill is-fix">待修改 ${needsFix}</span>`,
+      `<span class="bw-stat-pill is-fix">单独调整 ${needsFix}</span>`,
+      batch.single_adjustment?.halt_standard_pass ? '<span class="bw-stat-pill is-err">超过半数，标准流程暂停</span>' : '',
       c.exported ? `<span class="bw-stat-pill">已导出 ${c.exported}</span>` : '',
       c.failed ? `<span class="bw-stat-pill is-err">失败 ${c.failed}</span>` : '',
     ].join('');

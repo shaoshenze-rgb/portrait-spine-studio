@@ -40,11 +40,11 @@ class LocalBodySplitTests(unittest.TestCase):
         self.image[5:8, 20:30, 3] = 200
         split = self.split(padding_px=8)
         pad = split.padding['back']
-        self.assertTrue(pad[15, 27])
-        self.assertFalse(pad[15, 28])
+        self.assertTrue(pad[15, 20])
+        self.assertFalse(pad[15, 21])
         self.assertFalse(pad[:8].any())
         self.assertFalse((pad & ~split.ownership['front']).any())
-        self.assertLess(split.rgba['back'][15, 27, 3], 255)
+        self.assertGreater(split.rgba['back'][15, 20, 3], 0)
         np.testing.assert_array_equal(split.rgba['back'][pad, :3],
                                       np.tile((45, 100, 196), (pad.sum(), 1)))
 
@@ -81,7 +81,7 @@ class LocalBodySplitTests(unittest.TestCase):
         split = split_local_body(source, [BodyLayer('edge', mask, 1)], min_island_px=5)
         np.testing.assert_array_equal(split.ownership['edge'], mask)
 
-    def test_hidden_bridge_connects_behind_front_without_changing_rest_pixels(self):
+    def test_thin_underlap_cannot_bridge_large_occlusion(self):
         image = np.zeros((60,110,4), np.uint8)
         image[12:48,8:102] = (195,93,31,255)
         image[12:48,30:80] = (62,90,190,255)
@@ -92,11 +92,10 @@ class LocalBodySplitTests(unittest.TestCase):
         inputs = [BodyLayer('back',back,1,soft=True),BodyLayer('front',front,2)]
         with patch.dict(sys.modules, {'cv2':None}):
             split = split_local_body(image, inputs, padding_px=30, soft_island_px=500)
-        self.assertGreater(split.stats['layers']['back']['occluded_bridge_px'], 1400)
-        self.assertEqual(split.stats['warnings'], [])
+        self.assertEqual(split.stats['layers']['back']['occluded_bridge_px'], 0)
         self.assertFalse((split.padding['back'] & ~front).any())
         np.testing.assert_array_equal(split.rgba['back'][back],image[back])
-        np.testing.assert_array_equal(split.rgba['back'][25:38,42:67,:3], np.broadcast_to([195,93,31],(13,25,3)))
+        self.assertFalse(split.rgba['back'][25:38,42:67].any())
         combined = Image.alpha_composite(Image.fromarray(split.rgba['back']),Image.fromarray(split.rgba['front']))
         np.testing.assert_array_equal(np.asarray(combined),image)
 

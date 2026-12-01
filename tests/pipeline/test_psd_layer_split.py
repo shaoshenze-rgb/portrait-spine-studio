@@ -112,10 +112,10 @@ class PsdLayerSplitTests(unittest.TestCase):
         # And scarf_back carries the exact baked highlight pixels from source_rgba!
         np.testing.assert_array_equal(res.rgba["scarf_back"][40, 30], source_rgba[40, 30])
 
-        # 2. Genuine artist hidden pixels (x=45..49) preserved AND auto-bridge extended behind arm (x=50..60)!
         self.assertGreater(res.stats["layers"]["scarf_back"]["artist_hidden_px"], 200)
-        self.assertGreater(res.stats["layers"]["scarf_back"]["auto_bridged_px"], 300)
-        self.assertGreater(int(res.rgba["scarf_back"][40, 56, 3]), 200)
+        self.assertEqual(res.stats["underlap_px"], 1)
+        self.assertGreater(res.stats["layers"]["scarf_back"]["auto_bridged_px"], 0)
+        self.assertEqual(int(res.rgba["scarf_back"][40, 56, 3]), 0)
 
         # 3. Rest-pose composite of the split parts MUST be pixel-identical to original source_rgba!
         rebuilt = Image.new("RGBA", (w, h), (0, 0, 0, 0))

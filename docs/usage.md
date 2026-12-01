@@ -48,7 +48,7 @@ python3 scripts/split_local_body.py --body <对齐人物.png> --spec <分层规�
 
 规格为 `version: 1`、`layers` 数组；每层声明 `id`、`kind`（rigid/soft）、`draw_order`，再二选一：`seed_mask`（相对规格文件路径，同画布二值 PNG，可设 `band_px`）；或 `contour`（`left_guides`、`right_guides`，各为等高、按 y 递增的像素点，可设 `radius`）。[分层模块](../src/pipeline/local_body_split.py) 用 GrabCut 或无 cv2 时的色差梯度贴边，轮廓分支用感知色差沿行寻边。命令输出 RGBA、可见归属掩码及 `split-stats.json`（含摘要、重叠与告警）；不自动决定语义。
 
-前后衣摆、领巾与臂后围巾尾分别提供深度和软链。低层遇到被前景切开的连续布料，先在不透明遮挡内沿横纵跨度桥接，再以欧氏距离做默认 56 px 本色垫边（常用 40–64 px，外沿 3 px 羽化）。从本层向内轻蚀后取色，不拖暗描边，也不采样遮挡者；原可见像素不改。复核归属和完整性后再合并；已经独立的 Canvas 层不重切。
+前后衣摆和臂后围巾尾分别提供深度和软链。PSD 与本机细拆的薄垫边只允许在不透明遮挡内，限制为长边每 1080 px 垫 6 px、取整后 1–24 px；禁止跨越大片透明区造底。用原图坐标掩码在材质清单的 `line_art` 声明线稿转移（`from_piece`、`to_piece`、`mask`、`mask_sha256`），重组与原画不一致即拒收。双手使用原有 `grip` 和第二个 `secondary_grip` 接触点；武器附带光效必须刚性 `follow` 武器。
 
 本地分件的 `provenance` 复用已验证 Canvas 父层的 `scene_id`、`node_id`、`task_id`、`operation`、`source_asset_sha256`、`result_asset_sha256`、`transform`，不将本地切分冒充新操作；附 `provenance.local_derivation` 记录父层对齐图 SHA、方法和掩码。分件自身的 `image` 和 `sha256` 指向本地派生 RGBA。已有标准 parts 可跳过物化；首次从清单物化：
 

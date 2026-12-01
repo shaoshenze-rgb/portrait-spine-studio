@@ -9,6 +9,10 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 
+def thin_underlap_limit(shape):
+    return max(1, min(24, round(max(shape[:2]) * 6 / 1080)))
+
+
 @dataclass(frozen=True)
 class BodyLayer:
     name: str
@@ -350,7 +354,7 @@ def _pad(source, core, occluded, radius):
     return output, padding, bridge
 
 
-def split_local_body(rgba, layers, *, padding_px=56, min_island_px=12,
+def split_local_body(rgba, layers, *, padding_px=None, min_island_px=12,
                      max_hole_px=24, soft_island_px=120, soft_island_gap_px=24):
     """Return honest visible ownership and synthesized, strictly hidden underlap.
 
@@ -359,6 +363,8 @@ def split_local_body(rgba, layers, *, padding_px=56, min_island_px=12,
     source under the actor doing the occluding. Unclaimed pixels are reported.
     """
     source = _rgba_array(rgba)
+    if padding_px is None:
+        padding_px = thin_underlap_limit(source.shape)
     definitions = sorted(layers, key=lambda layer: layer.draw_order)
     if not definitions or len({layer.name for layer in definitions}) != len(definitions):
         raise ValueError('Expected uniquely named body layers')
@@ -367,6 +373,7 @@ def split_local_body(rgba, layers, *, padding_px=56, min_island_px=12,
     if any(type(value) is not int or value < 0 for value in
            (padding_px, min_island_px, max_hole_px, soft_island_px, soft_island_gap_px)):
         raise ValueError('Mask thresholds must be nonnegative integers')
+    padding_px = min(padding_px, thin_underlap_limit(source.shape))
     subject = source[..., 3] > 0
     proposals = []
     for layer in definitions:
@@ -398,7 +405,8 @@ def split_local_body(rgba, layers, *, padding_px=56, min_island_px=12,
     for index, layer in enumerate(definitions):
         core = owner == index
         occluded = (owner > index) & (source[..., 3] == 255)
-        image, underlap, bridge = _pad(source, core, occluded, padding_px)
+        distance, _, _ = _nearest(core) if core.any() and padding_px else (np.full(core.shape, np.inf), None, None)
+        image, underlap, bridge = _pad(source, core, occluded & (distance <= padding_px), padding_px)
         images[layer.name], ownership[layer.name], padding[layer.name] = image, core, underlap
         islands = separated_soft_islands(image[..., 3] >= 120, min_area=soft_island_px, min_gap=soft_island_gap_px) if layer.soft else []
         if islands:

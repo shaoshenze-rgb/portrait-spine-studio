@@ -240,16 +240,16 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_fix_list(args: argparse.Namespace) -> int:
-    bm = BatchManager(Path(args.work_dir).expanduser().resolve())
-    items = bm.get_fix_list(args.batch)
+    req = _make_requester(args.base_url, timeout=args.timeout)
+    report = req(f'/api/batches/{urllib.parse.quote(args.batch, safe="")}/fix-list')
     print(
         json.dumps(
-            {"ok": True, "batch_id": args.batch, "count": len(items), "items": items},
+            report,
             ensure_ascii=False,
             indent=2,
         )
     )
-    return 0
+    return 2 if report['halt_standard_pass'] else 0
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
@@ -355,7 +355,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_status = sub.add_parser("status", help="查看批次实时状态与统计")
     p_status.add_argument("--batch", required=True)
 
-    p_fix = sub.add_parser("fix-list", help="仅列出被用户标记「打回待修」且未锁定的角色及备注")
+    p_fix = sub.add_parser("fix-list", help="列出未锁定的单独调整项、拦截原因和问题图")
     p_fix.add_argument("--batch", required=True)
 
     p_sync = sub.add_parser("sync", help="从 Studio 同步批内所有未锁定角色的最新预览状态")

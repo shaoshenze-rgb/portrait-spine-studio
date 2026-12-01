@@ -208,10 +208,52 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     rig_spec['canvas_motion_ratios'] = effective
     rig_spec['canvas_motion_requests'] = requests
     (out/'rig-spec/rig-spec.json').write_text(json.dumps(rig_spec, ensure_ascii=False, indent=2))
-    made = build_rig(parts_dir, rig_spec, out / 'rig', preset=preset, gain=gain)
+    build_rig(parts_dir, rig_spec, out / 'rig', preset=preset, gain=gain)
+    if motion_floor_required:
+        _synchronize_exposed_contacts(out, parts_dir, material, rig_spec, baseline_rig)
     return render_preview(parts_dir, out/'rig', out, fps=fps, rig_spec=rig_spec,
                           plan_path=plan_path, cleanup_report=cleanup_report, stress_rig_dir=baseline_rig,
                           evidence_root=root, motion_floor_required=motion_floor_required, plan=plan)
+
+
+def _synchronize_exposed_contacts(out, parts_dir, material, spec, baseline):
+    from src.gates.contact_motion import exposed_overlap_pairs, select_non_transitive_pairs, try_sync_pair, two_hand_grips
+    from src.gates.preview_diagnostics import inspect_exposure_stress
+
+    rig = out / 'rig'
+    contract = spec['moduleContract']
+    modules = contract['modules']
+    duration = float(spec['duration'])
+    times = [index * .5 for index in range(round(duration * 2))]
+    renderer = SpineRenderer(rig)
+    pressure, _ = inspect_exposure_stress(renderer, parts_dir, material, modules, times, gains=(1.,))
+    pairs = exposed_overlap_pairs(pressure, parts_dir, material, modules)
+    ik_bones = {bone for constraint in spec.get('ik', []) for bone in [*constraint['bones'], constraint['target']]}
+    grips = {name for group in two_hand_grips(contract.get('contacts', [])) for name in group}
+    grips |= {row['parent'] for row in modules if row['id'] in grips}
+    protected = grips | {row['id'] for row in modules if row['bone'] in ik_bones}
+    build_report = json.loads((rig / 'rig-build-report.json').read_text())
+    selected, rejected = select_non_transitive_pairs(pairs, modules, protected,
+                                                     ratios=spec.get('canvas_motion_ratios'), gain=build_report['gain'])
+    accepted = []
+    for pair in selected:
+        revisions = []
+        for location in dict.fromkeys([rig, baseline]):
+            report = json.loads((location / 'rig-build-report.json').read_text())
+            path = location / report['spineFile']
+            candidate = try_sync_pair(json.loads(path.read_text()), modules, pair, duration, report['origin'])
+            if candidate is None:
+                break
+            revisions.append((path, candidate))
+        else:
+            for path, candidate in revisions:
+                candidate['skeleton']['hash'] = hashlib.sha1(json.dumps(candidate, sort_keys=True).encode()).hexdigest()[:22]
+                path.write_text(json.dumps(candidate, separators=(',', ':')) + chr(10))
+            accepted.append(pair)
+            continue
+        rejected.append(pair)
+    (out / 'contact-sync.json').write_text(json.dumps({'missing_backing_pairs': pairs, 'synced_pairs': accepted,
+                                                       'rejected_pairs': rejected}, indent=2))
 
 
 def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_path=None, cleanup_report=None,
@@ -322,6 +364,13 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         'files': {str(p.relative_to(out)): p.stat().st_size for p in paths},
     }
     if motion_floor is not None:
+        sync_path = out / 'contact-sync.json'
+        if sync_path.is_file():
+            diagnostics['contact_sync'] = json.loads(sync_path.read_text())
+        from src.gates.contact_motion import exact_original_rest
+        if not exact_original_rest(diagnostics):
+            motion_floor['status'] = 'fail'
+            motion_floor['issues'].append({'code': 'original_rest_composite_changed', **diagnostics['original_rest_composite_diff']})
         diagnostics['source_sha256'] = material['originalSourceSHA256']
         diagnostics['motion_floor'] = motion_floor
         evidence_files = {'plan': out/'motion-plan.json', 'parts': parts_dir/'parts.json',

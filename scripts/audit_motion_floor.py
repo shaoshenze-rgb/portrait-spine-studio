@@ -67,6 +67,33 @@ def audit_batch(batch_path, numbers, *, include_locked=False):
             spine_file = read(revision / 'rig' / 'rig-build-report.json')['spineFile']
             spine_path = resolve_evidence_path(revision / 'rig' / spine_file, root=revision/'rig')
             result = inspect_motion_floor(spine_path, spec, parts, plan, evidence_root=work, parts_root=parts_path.parent)
+            grouping = result.get('independent_motion_groups') or {}
+            from src.gates.contact_motion import exposed_overlap_pairs, select_non_transitive_pairs, inspect_contact_motion, try_sync_pair
+            modules = spec.get('moduleContract', {}).get('modules', [])
+            active = {part['name'] for part in parts.get('parts', []) if part.get('enabled', True)}
+            modules = [module for module in modules if active.intersection(module['pieces'])]
+            pressure = preview.get('exposure_stress') or {}
+            pairs = exposed_overlap_pairs(pressure, parts_path.parent, parts, modules)
+            protected = {bone for constraint in spec.get('ik', []) for bone in [*constraint['bones'], constraint['target']]}
+            build = read(revision / 'rig' / 'rig-build-report.json')
+            eligible, rejected = select_non_transitive_pairs(pairs, modules,
+                {module['id'] for module in modules if module['bone'] in protected},
+                ratios=spec.get('canvas_motion_ratios'), gain=build.get('gain', 1.))
+            original_rig = read(spine_path)
+            simulated = original_rig
+            accepted = []
+            for pair in eligible:
+                proposal = try_sync_pair(simulated, modules, pair, spec['duration'], spec['origin'])
+                if proposal is not None:
+                    simulated = proposal
+                    accepted.append(pair)
+                else:
+                    rejected.append(pair)
+            after = (inspect_contact_motion(simulated, modules, spec['duration'])['count']
+                     if accepted else grouping.get('count'))
+            row['independent_groups_audit'] = {'before': grouping.get('count'), 'after': after,
+                                               'simulated_pairs': accepted, 'blocked_pairs': rejected,
+                                               'disk_written': False}
             row.update(status='unverified' if lock_missing else result['status'], preview=str(preview_path.relative_to(work)))
             if lock_missing:
                 row.update(lock_evidence='incomplete', lock_evidence_missing=lock_missing, observed_motion_floor=result)

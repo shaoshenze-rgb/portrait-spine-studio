@@ -738,6 +738,15 @@ def build_rig(
         check_zero_at_start(idle_anim)
         skel["animations"]["idle"] = idle_anim
 
+    grip_failures = []
+    if module_contract and include_animation:
+        from src.gates.contact_motion import bake_two_hand_grip, two_hand_grips
+        for grip in two_hand_grips(module_contract.get('contacts', [])):
+            candidate = bake_two_hand_grip(skel, module_contract['modules'], grip, duration)
+            if candidate is None:
+                grip_failures.append(list(grip))
+            else:
+                skel = candidate
     module_preflight = None
     if module_contract and include_animation:
         from .module_rig import preflight_module_motion
@@ -765,6 +774,7 @@ def build_rig(
         "preset": preset,
         "gain": float(gain),
         "includeAnimation": bool(include_animation),
+        "gripFailures": grip_failures,
         "bodyHeightPx": round(body_h_px, 1),
         "heightScale": round(height_scale, 4),
         "poseType": rig_spec.get("pose_type", "grounded"),

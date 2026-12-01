@@ -1,0 +1,128 @@
+import hashlib
+import itertools
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from src.gates.contact_motion import (InvalidGripContract, bake_two_hand_grip, exact_original_rest, exposed_overlap_pairs,
+                                      independent_motion_groups, inspect_contact_motion, select_non_transitive_pairs,
+                                      synchronization_preserves_amplitude, try_sync_pair, two_hand_grips)
+from src.gates.review_binding import ExportApprovalError
+from src.pipeline.canvas_layer_parts import reassign_line_art
+from src.studio.server import StudioJobManager
+
+
+def module(name, role, side=None, parent='torso'):
+    return {'id': name, 'bone': name, 'role': role, 'parent': parent, 'side': side,
+            'shape': 'rigid', 'motionProfile': 'sway', 'motion_scale': 1, 'pivot': [0, 0]}
+
+
+def track(amount):
+    samples = np.tile(np.eye(3), (1, 3, 1, 1))
+    samples[0, 1, 0, 2] = amount
+    return samples
+
+
+class ContactMotionTests(unittest.TestCase):
+    def test_all_pairs_overlap_without_transitive_weld(self):
+        roles = [('head', 'head', None), ('left', 'upper_arm', 'L'), ('right', 'upper_arm', 'R'),
+                 ('legs', 'leg', 'L'), ('knife', 'weapon', None), ('cape', 'cape', None),
+                 ('armor', 'armor', None), ('prop', 'prop', None)]
+        modules = [module(*row) for row in roles]
+        required = {'head', 'arm_L', 'arm_R', 'legs', 'weapon', 'soft'}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            Image.new('RGBA', (8, 8), (0, 0, 0, 255)).save(root/'part.png')
+            digest = hashlib.sha256((root/'part.png').read_bytes()).hexdigest()
+            layers = [{'name': row['id'], 'moduleId': row['id'], 'bbox': [0, 0, 8, 8], 'image': 'part.png',
+                       'imageSHA256': digest} for row in modules]
+            regions = [{'layers': list(pair), 'area_px': 100} for pair in itertools.combinations((row['id'] for row in modules), 2)]
+            pressure = {'threshold_px': 1, 'levels': {'1.0x': {'frames': [{'regions': regions}]}}}
+            pairs = exposed_overlap_pairs(pressure, root, {'parts': layers}, modules)
+            self.assertEqual(len(pairs), len(regions))
+            for key, value in (('image', '../part.png'), ('imageSHA256', '0' * 64)):
+                changed = [dict(layers[0], **{key: value}), *layers[1:]]
+                with self.assertRaises(ExportApprovalError):
+                    exposed_overlap_pairs(pressure, root, {'parts': changed}, modules)
+        accepted, rejected = select_non_transitive_pairs(pairs, modules)
+        self.assertTrue(accepted)
+        self.assertTrue(rejected)
+        self.assertEqual(len(set(itertools.chain.from_iterable(accepted))), len(accepted) * 2)
+        tracks = {row['id']: track(index + 1.) for index, row in enumerate(modules)}
+        for first, second in accepted:
+            tracks[second] = tracks[first].copy()
+        outcome = independent_motion_groups(tracks, modules, required)
+        self.assertEqual(outcome['status'], 'pass')
+        welded = independent_motion_groups({name: track(3.) for name in tracks}, modules, required)
+        self.assertEqual(welded['status'], 'fail')
+        self.assertEqual(welded['count'], 1)
+
+    def test_sync_rejects_an_apparent_fix_by_reducing_displacement(self):
+        self.assertFalse(synchronization_preserves_amplitude(track(10.), track(6.), (0, 0)))
+        self.assertTrue(synchronization_preserves_amplitude(track(10.), track(10.), (0, 0)))
+        modules = [module('rear', 'leg', 'L'), module('front', 'leg', 'R')]
+        for settings in ({'ratios': {'front': .85}}, {'gain': .9}):
+            self.assertEqual(select_non_transitive_pairs([('rear', 'front')], modules, **settings),
+                             ([], [['rear', 'front']]))
+        data = {'slots': [], 'skins': [{'name': 'default', 'attachments': {}}], 'bones': [{'name': 'torso'}, {'name': 'rear', 'parent': 'torso'},
+                          {'name': 'front', 'parent': 'torso', 'x': 100}],
+                'animations': {'idle': {'bones': {name: {'rotate': [{'time': 0, 'value': 0},
+                    {'time': .5, 'value': angle}, {'time': 1., 'value': 0}]} for name, angle in (('rear', 4), ('front', 8))}}}}
+        synced = try_sync_pair(data, modules, ['rear', 'front'], 1., (0., 0.))
+        self.assertIsNotNone(synced)
+        self.assertEqual(inspect_contact_motion(synced, modules, 1.)['count'], 1)
+
+    def test_exact_static_checks_reject_even_single_lsb(self):
+        good = {'original_rest_composite_diff': {'maxRGBA': 0, 'pixelsOver2': 0},
+                'motion_floor': {'status': 'pass', 'structure_checked': True,
+                                 'independent_motion_groups': {'status': 'pass'}}}
+        self.assertTrue(exact_original_rest(good))
+        self.assertTrue(StudioJobManager._canvas_motion_pass({'canvas_diagnostics': good}))
+        good['original_rest_composite_diff']['maxRGBA'] = 1
+        self.assertFalse(StudioJobManager._canvas_motion_pass({'canvas_diagnostics': good}))
+
+    def test_contour_moves_without_deleting_pixels_or_changing_rest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mask = root/'outline.png'
+            Image.fromarray(np.array([[255, 0]], dtype=np.uint8)).save(mask)
+            data = np.array([[[21, 16, 19, 192], [0, 0, 0, 0]]], dtype=np.uint8)
+            layers = {'glow': (0, data.copy()), 'blade': (1, np.zeros_like(data))}
+            count = reassign_line_art(layers, [{'from_piece': 'glow', 'to_piece': 'blade',
+                'mask': str(mask), 'mask_sha256': hashlib.sha256(mask.read_bytes()).hexdigest()}], data, root=root)
+            self.assertEqual(count, 1)
+            self.assertFalse(layers['glow'][1].any())
+            np.testing.assert_array_equal(layers['blade'][1], data)
+
+    def test_two_hands_baked_with_elbows_and_sword_held_together(self):
+        modules = [module('torso', 'torso', parent=None), module('arm_left', 'upper_arm', 'L'),
+                   module('arm_right', 'upper_arm', 'R'), module('primary', 'forearm', 'L', 'arm_left'),
+                   module('secondary', 'forearm', 'R', 'arm_right'), module('sword', 'weapon', parent='primary')]
+        positions = [(0, 0), (-35, 0), (36, 0), (13, -30), (-9, -23), (20, 3)]
+        skeleton = {'slots': [], 'skins': [{'name': 'default', 'attachments': {}}], 'bones': [{'name': row['bone'], 'x': x, 'y': y, **({'parent': row['parent']} if row['parent'] else {})}
+                              for row, (x, y) in zip(modules, positions)],
+                    'animations': {'idle': {'bones': {'primary': {'rotate': [{'time': 0., 'value': 0},
+                                         {'time': .5, 'value': 2.}, {'time': 1., 'value': 0.}]}}}}}
+        contacts = [{'type': role, 'a': {'module': hand}, 'b': {'module': 'sword'}}
+                    for role, hand in (('grip', 'primary'), ('secondary_grip', 'secondary'))]
+        self.assertEqual(len(inspect_contact_motion(skeleton, modules, 1., contacts=contacts)['grip_failures']), 1)
+        result = bake_two_hand_grip(skeleton, modules, ('primary', 'secondary', 'sword'), 1.)
+        self.assertIsNotNone(result)
+        self.assertEqual(inspect_contact_motion(result, modules, 1., contacts=contacts)['grip_failures'], [])
+
+    def test_incomplete_grip_contract_is_rejected_and_audit_fails_closed(self):
+        secondary = {'type': 'secondary_grip', 'a': {'module': 'offhand'}, 'b': {'module': 'blade'}}
+        with self.assertRaisesRegex(InvalidGripContract, '主握点'):
+            two_hand_grips([secondary])
+        with self.assertRaises(InvalidGripContract):
+            two_hand_grips([dict(secondary, a=None)])
+        with self.assertRaises(InvalidGripContract):
+            two_hand_grips([dict(secondary, type='grip'), secondary])
+        skeleton = {'slots': [], 'skins': [{'name': 'default', 'attachments': {}}],
+                    'bones': [{'name': 'root'}], 'animations': {'idle': {}}}
+        result = inspect_contact_motion(skeleton, [], 1., contacts=[secondary])
+        self.assertEqual(result['status'], 'fail')
+        self.assertIn('主握点', result['grip_contract_error'])
