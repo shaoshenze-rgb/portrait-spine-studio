@@ -170,7 +170,7 @@ def _rest_contacts(parts_dir, material, part_names, reference):
     return contacts, sweep
 
 
-def _exposure_regions(missing, contacts):
+def _exposure_regions(missing, contacts, *, include_mask=False):
     result = []
     for spans, area in _mask_spans(missing):
         if area < 4:
@@ -189,7 +189,10 @@ def _exposure_regions(missing, contacts):
             if score:
                 ranks.append((score, pair))
         layers = list(dict.fromkeys(name for _, pair in sorted(ranks, reverse=True)[:3] for name in pair))
-        result.append({'area_px':area, 'bbox':[left,top,right,bottom], 'layers':layers})
+        record = {'area_px':area, 'bbox':[left,top,right,bottom], 'layers':layers}
+        if include_mask:
+            record['mask'] = crop
+        result.append(record)
     return sorted(result,key=lambda item:item['area_px'],reverse=True)
 
 
@@ -463,11 +466,14 @@ def primary_pressure_status(report, *, optional=False):
     return report.get('status', 'missing')
 
 
-def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, threshold=None, gains=(1., 1.5)):
+def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, threshold=None, gains=(1., 1.5),
+                            observe_gap=None):
     """Measure missing opaque interior and open seams near material contacts at both gains."""
     roles = {m['id']:m.get('role') for m in modules}
     body = {part['name'] for part in material['parts'] if part.get('enabled', True)
             and roles.get(part.get('moduleId')) not in _EXCLUDED_STRESS_ROLES}
+    from src.pipeline.local_hidden_backing import hard_backing_edges, read_hidden_backing_masks, slot_canvas_motion
+    backings = read_hidden_backing_masks(parts_dir, material, modules)
     if not body:
         return {'status':'not_applicable', 'warnings':[], 'levels':{}}, None
     rest = renderer.frame(0., slot_names=body)
@@ -503,7 +509,7 @@ def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, th
             closed_pose = _morph_close(~transparent, close_radius)
             followed_holes = _followed_rest_holes(rest_hole_records, enclosed, spans, max_shift=max_hole_shift)
             missing = ((transparent & sweep & closed_pose) | (enclosed & interior)) & ~followed_holes
-            raw_regions = _exposure_regions(missing, contacts)
+            raw_regions = _exposure_regions(missing, contacts, include_mask=observe_gap is not None)
             regions = []
             for region in raw_regions:
                 if region['area_px'] > threshold and not _is_two_sided_exterior_notch(
@@ -511,7 +517,27 @@ def inspect_exposure_stress(renderer, parts_dir, material, modules, times, *, th
                 ):
                     continue
                 region['time'] = time
+                if observe_gap is not None:
+                    mask = region.pop('mask')
+                    if gain == 1.:
+                        observe_gap(region, mask, anchor_bone)
+                region['kind'] = 'transparent_gap'
                 regions.append(region)
+            if backings:
+                import cv2
+                visible = np.zeros(rest_alpha.shape, dtype=bool)
+                for bone, mask, higher in backings:
+                    transform = slot_canvas_motion(renderer, bone, time, gain)
+                    projected = cv2.warpAffine(mask.astype(np.uint8), transform[:2], rest_alpha.shape[::-1],
+                                               flags=cv2.INTER_NEAREST) > 0
+                    occluders = higher & body
+                    if projected.any() and occluders:
+                        projected &= renderer.frame(time, gain=gain, slot_names=occluders)[..., 3] < 220
+                    visible |= projected
+                hard = unwarp_fn(hard_backing_edges(pose, visible).astype(np.uint8) * 255, time, gain) >= 128
+                regions.extend({**region, 'time':time, 'kind':'hard_backing_edge'}
+                               for region in _exposure_regions(hard & ~transparent, contacts))
+                regions.sort(key=lambda region: region['area_px'], reverse=True)
             area = sum(region['area_px'] for region in regions)
             if gain == 1.5:
                 motion = int(((pose[...,3] >= 120) != (rest_alpha >= 120)).sum())

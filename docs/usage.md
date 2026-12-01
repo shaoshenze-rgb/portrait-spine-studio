@@ -1,6 +1,6 @@
 # Portrait Spine Studio 使用指南
 
-默认主链是启动 Studio → 准备透明原图 → 保留 PSD 原层、本机细拆与薄垫边 → 动作与接缝检查 → Studio 预览和人工审核。画布不参与默认流程。交付应包含任务页和预览证据；[验收状态](acceptance-summary.md)区分代表图通过与待验证内容。
+默认主链是启动 Studio → 准备透明原图 → 保留 PSD 原层、本机细拆 → 满幅检测后补遮挡背面 → 动作与接缝检查 → Studio 预览和人工审核。画布不参与默认流程。交付应包含任务页和预览证据；[验收状态](acceptance-summary.md)区分代表图通过与待验证内容。
 
 ## 启动和准备
 
@@ -53,7 +53,7 @@ python3 scripts/split_local_body.py --body <对齐人物.png> --spec <分层规�
 
 规格为 `version: 1`、`layers` 数组；每层声明 `id`、`kind`（rigid/soft）、`draw_order`，再二选一：`seed_mask`（相对规格文件路径，同画布二值 PNG，可设 `band_px`）；或 `contour`（`left_guides`、`right_guides`，各为等高、按 y 递增的像素点，可设 `radius`）。[分层模块](../src/pipeline/local_body_split.py) 用 GrabCut 或无 cv2 时的色差梯度贴边，轮廓分支用感知色差沿行寻边。剩余像素按八连通成块，按上下左右共边数最大者归属（并列取上层）；没有共边则归 `torso` 或 `body`。只复制原 RGBA。块面积超过可见主体的 0.5%，或无共边且没有躯干层，命令写 `split-stats.json` 并以状态码 2 退出，不输出可误用的层贴图。成功则输出 RGBA、可见归属掩码及 `split-stats.json`（含摘要和逐块归属）。
 
-前后衣摆和臂后围巾尾分别提供深度和软链。PSD 与本机细拆的薄垫边只允许在不透明遮挡内，限制为长边每 1080 px 垫 6 px、取整后 1–24 px；禁止跨越大片透明区造底。用原图坐标掩码在材质清单的 `line_art` 声明线稿转移（`from_piece`、`to_piece`、`mask`、`mask_sha256`），重组与原画不一致即拒收。双手使用原有 `grip` 和第二个 `secondary_grip` 接触点；武器附带光效必须刚性 `follow` 武器。
+前后衣摆和臂后围巾尾分别提供深度和软链。取层时的初始薄搭接不能当成完整底图；需要补底时用下面的满幅测量入口。用原图坐标掩码在材质清单的 `line_art` 声明线稿转移（`from_piece`、`to_piece`、`mask`、`mask_sha256`），转移不能改变静止合成。双手使用原有 `grip` 和第二个 `secondary_grip` 接触点；武器附带光效必须刚性 `follow` 武器。
 
 本机分件用 `local-direct-split`，记录源图和结果 SHA、方法和掩码；`image` 和 `sha256` 指向本机派生 RGBA。不要把未在入库报告中验过的派生贴图直接当作画布原层。已有标准 parts 可跳过物化；首次从清单物化：
 
@@ -65,6 +65,8 @@ materialize_canvas_layer_parts(manifest, ".studio-work/task/parts", evidence_roo
 ```
 
 ## 净化、补底和离线批处理备选
+
+已有满幅绑定时，运行 `.venv/bin/python scripts/complete_local_backing.py --parts-dir <parts> --rig-dir <rig> --rig-spec <rig-spec.json> --plan <plan.json> --out-dir <新目录> --evidence-root <证据根>`。只为可验证的刚性后层补色，不改变原贴图可见区域、不处理特效或软网格。`local-backing-report.json` 记录掩码及补前、补后的检查；退出码 2 表示未过自动检查，不得替换 Studio。退出码 0 仍须以生成的 `parts` 和原动作计划完成 Studio 预览自检，不再清理补底或降幅；这不是人工审核或导出授权。
 
 默认走下节 Studio 接入。仅在无界面批处理时用下列离线命令；输入和新输出目录必须在 evidence-root 内，不覆盖旧结果。
 
@@ -141,7 +143,7 @@ export_default_package(".studio-work/task/preview/rig", ".studio-work/task/final
 
 > **零残次品基础规范（永久生效 · 出品必可用）**：
 > 1. 同目录存在 `.psd` 的不透明立绘，一律优先关背景层提取原画无损透明底（无 PSD 时自动清理封闭洞内纯色底，禁止残留死灰洞/截断特效）。
-> 2. 不用大致的多边形批量代替逐张语义分层；细拆后可见原像素必须全部有唯一归属，单块超过可见主体的 0.5% 不自动分配。本机垫边不能替代大面积底图。
+> 2. 不用大致的多边形批量代替逐张语义分层；细拆后可见原像素必须全部有唯一归属，单块超过可见主体的 0.5% 不自动分配。补背面只使用满幅缺口及其少量余量。
 > 3. 拆层重组与绑定静帧均须通过原画逐像素比较：8 位预乘 RGBA 最大差 ≤2 且 `pixelsOver2 == 0`。100% 硬检露底和动态重影，150% 只用于定位；检查动作底线、独立组数和整圈预览。
 > 4. 每张跑一遍，失败附图入单独调整清单后继续；超过整批一半即停止。机检通过不代表人工审核。
 

@@ -1,5 +1,7 @@
+import hashlib
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -7,7 +9,101 @@ from src.gates.preview_diagnostics import (
     _followed_rest_holes, _hole_records, _interior_transparency,
     inspect_dynamic, inspect_exposure_stress,
 )
+from src.pipeline.local_hidden_backing import fill_opaque_backing, read_hidden_backing_masks
+
+
 class DynamicChecksTests(unittest.TestCase):
+    def test_backing_is_bounded_by_demand_and_opaque_occlusion_and_preserves_rest(self):
+        rear = np.zeros((80, 100, 4), np.uint8)
+        rear[10:70, 8:48] = (128, 100, 80, 255)
+        rear[10:70, 47] = (0, 0, 0, 255)
+        front = np.zeros_like(rear)
+        front[7:73, 45:80] = (80, 60, 45, 255)
+        front[27:30, 60:64, 3] = 128
+        demand = np.zeros(rear.shape[:2], dtype=bool)
+        demand[22:37, 48:91] = True
+        result, patch_mask = fill_opaque_backing(rear, front[..., 3] == 255, demand, 3)
+        self.assertTrue(patch_mask[23, 50])
+        self.assertFalse(patch_mask[28, 61])
+        self.assertFalse(patch_mask[:, 78:].any())
+        self.assertFalse(patch_mask[:19].any())
+        self.assertGreater(result[patch_mask, 0].min(), 100)
+        np.testing.assert_array_equal(result[~patch_mask], rear[~patch_mask])
+        np.testing.assert_array_equal(
+            np.array(Image.alpha_composite(Image.fromarray(rear), Image.fromarray(front))),
+            np.array(Image.alpha_composite(Image.fromarray(result), Image.fromarray(front))),
+        )
+
+    def test_filled_flat_backing_passes_but_transparent_gap_or_hard_edge_fails(self):
+        baseline = np.zeros((120, 120, 4), np.uint8)
+        baseline[10:110, 10:110] = (100, 90, 80, 255)
+        generated = np.zeros((120,120), dtype=bool)
+        generated[35:80, 53:67] = True
+        parts = [{'name':'left', 'moduleId':'left','bbox':[10,10,50,100],'image':'left.png','drawOrder':0},
+                 {'name':'right','moduleId':'right','bbox':[60,10,50,100],'image':'right.png','drawOrder':1}]
+        modules = [{'id':'left','role':'torso'}, {'id':'right','role':'upper_arm'}]
+
+        class Renderer:
+            def __init__(self, value):
+                self.frame_value = baseline.copy()
+                self.frame_value[generated] = value
+
+            def frame(self, time, gain=1., *, slot_names=None):
+                return self.frame_value if time else baseline
+
+        directory = Path(__file__).resolve().parents[2]/'.studio-work'
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            for part in parts:
+                Image.new('RGBA',(50,100),(100,90,80,255)).save(Path(tmp)/part['image'])
+            with patch('src.pipeline.local_hidden_backing.read_hidden_backing_masks', return_value=[('bone',generated,set())]), \
+                 patch('src.pipeline.local_hidden_backing.slot_canvas_motion', return_value=np.eye(3)):
+                for color, status, kind in [((100,90,80,255),'pass',None),
+                                            ((10,10,10,255),'fail','hard_backing_edge'),
+                                            ((0,0,0,0),'fail','transparent_gap')]:
+                    with self.subTest(kind=kind):
+                        report,_ = inspect_exposure_stress(Renderer(color), tmp, {'parts':parts}, modules,
+                                                           [0.,.5], threshold=20, gains=(1.,))
+                        self.assertEqual(report['status'],status)
+                        regions = [region['kind'] for frame in report['levels']['1.0x']['frames'] for region in frame['regions']]
+                        self.assertEqual(set(regions),{kind} if kind else set())
+
+    def test_backing_evidence_rejects_effects_and_changed_visible_art(self):
+        directory = Path(__file__).resolve().parents[2]/'.studio-work'
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            root = Path(tmp)
+
+            def save(name, array):
+                path = root/(name+'.png')
+                Image.fromarray(array).save(path)
+                return str(path), hashlib.sha256(path.read_bytes()).hexdigest()
+
+            native = np.zeros((80,100,4),np.uint8); native[8:70,8:53]=(60,80,100,255)
+            front = np.zeros_like(native); front[5:74,49:85]=(100,50,80,255)
+            demand = np.zeros(native.shape[:2],bool); demand[20:55,56:64]=True
+            result, mask = fill_opaque_backing(native, front[...,3] == 255, demand, 3)
+            baseline_file, baseline_sha = save('native', native)
+            mask_file, mask_sha = save('mask', mask.astype(np.uint8)*255)
+            demand_file, demand_sha = save('demand', demand.astype(np.uint8)*255)
+            front_path, front_sha = save('front',front)
+            result_path, result_sha = save('backed',result)
+            provenance = {'operation':'local-direct-split', 'local_derivation': {'hidden_backing': {
+                'mask':mask_file, 'sha256':mask_sha, 'demand':demand_file,'demand_sha256':demand_sha,
+                'baseline_image':baseline_file,'baseline_layer_sha256':baseline_sha,'margin_px':3}}}
+            layer = {'image':result_path, 'sha256':result_sha, 'provenance':provenance}
+            parts = {'canvas':[100,80], 'originalSource':baseline_file, 'parts':[
+                {'name':'rear','moduleId':'rear','drawOrder':0,'canvasLayer':layer},
+                {'name':'front','moduleId':'front','drawOrder':1,'canvasLayer':{'image':front_path,'sha256':front_sha}}]}
+            modules = [{'id':'rear','shape':'rigid','role':'torso','bone':'rear'}, {'id':'front','role':'upper_arm'}]
+            self.assertEqual(len(read_hidden_backing_masks(root,parts,modules)),1)
+            modules[0]['role']='effect_group'
+            with self.assertRaisesRegex(ValueError,'effects cannot be filled'):
+                read_hidden_backing_masks(root,parts,modules)
+            modules[0]['role']='torso'
+            result[10,10,0]=70
+            layer['image'],layer['sha256']=save('changed',result)
+            with self.assertRaisesRegex(ValueError,'mask does not match'):
+                read_hidden_backing_masks(root,parts,modules)
+
     def test_silhouette_motion_is_not_an_internal_hole(self):
         class Renderer:
             build_report={'moduleContract':{'modules':[]}}

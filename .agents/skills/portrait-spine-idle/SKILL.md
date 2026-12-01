@@ -15,11 +15,11 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
 
 ## 取层与拆补（R3、R4、R6）
 
-依序 **PSD 原层 → 本机细拆与薄垫边**，默认不调用画布。每张只跑一遍完整流程；流程内每步最多两次。
+依序 **PSD 原层 → 本机细拆 → 满幅缺口处补遮挡背面**，默认不调用画布。每张只跑一遍完整流程；流程内每步最多两次。
 
 1. **PSD**：用 `scripts/psd_split_parts.py inspect`、`split` 核对并保留独立手臂、武器、衣料、特效和已画底图；不把多层揉成整身。同构迁移须保留目标可见原像素并记录 `transfer-sibling-variant` 证据（前景差异 ≤15%）。
-2. **本机**：用 `scripts/split_local_body.py --body … --spec … --out-dir …` 沿真实边缘细拆。不透明遮挡内可垫薄边，最多每 1080 长边 6 px，按长边缩放取整（至少 1 px、最多 24 px）；不拉伸、不涂抹、不桥接大片缺底，不粗切头颈。分件写 `local-direct-split`、源与结果摘要、变换及 `local_derivation`，不需要画布回执。核对 `split-stats.json`：可见原像素只能归一层；剩余小块归共边最长的相邻层，无共边归躯干。单块超过可见主体的 0.5% 不自动归属，附图入单独调整清单；静止重组按 R7 与原画比较。
-3. **缺底与线稿**：缺底先按下文重叠同步规则处理；仍拉开或必需模块不能独立时，附问题图入单独调整清单，继续下一张。光效或其他层中的部件线稿用带摘要的原图坐标掩码划回该部件，随部件运动，不删原线。
+2. **本机**：用 `scripts/split_local_body.py --body … --spec … --out-dir …` 沿真实边缘细拆，不粗切头颈。分件写 `local-direct-split`、源与结果摘要、变换及 `local_derivation`，不需要画布回执。核对 `split-stats.json`：可见原像素只能归一层；剩余小块归共边最长的相邻层，无共边归躯干。单块超过可见主体的 0.5% 不自动归属，附图入单独调整清单；静止重组按 R7 与原画比较。
+3. **缺底与线稿**：绑定后用 `scripts/complete_local_backing.py` 只补满幅动作实际露出的后层缺口和少量余量，且该区静止时须被不透明前层完全遮住。补色与周围颜色、明暗接近，不带入描边或硬线；补完重查静帧、接缝和动作，不降幅、不合并必要部件。光效、特效不用本机补，原层不全就交原层给用户看。不能可靠补全才按下文尝试合法同步；仍不达标，附图入单独调整清单。光效或其他层中的部件线稿用带摘要的原图坐标掩码划回该部件，随部件运动，不删原线、不延画到补底里。
 
 ## 绑定与动作（R2、R4、R5）
 
@@ -31,7 +31,7 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
 ## 自动检查（R7）
 
 - 组装 `material.json`、`plan.json`，物化标准 parts；运行 `scripts/portrait_task.py apply-canvas --job … --parts-dir … --plan … --cleanup`，或离线使用 `scripts/canvas_to_spine.py`。验证文件、首尾无缝、静止合成及主体覆盖、刚体保形；看自动补缺、串层、软层断岛、层重影。6 px 静态距离仅提示。
-- 拆层重组与绑定后的静帧均和原画逐像素比较（8 位预乘 RGBA）：`original_material_composite_diff` 与 `original_rest_composite_diff` 各自须 `maxRGBA ≤ 2` 且 `pixelsOver2 == 0`。只容纳渲染舍入差，不授权改画；任何通道差大于 2 即拦截。同步后重算 `preview-diagnostics.json` 的独立组数和 `motion_floor`，按 [官网动作基准](../../../docs/contracts/torchlight-2d-motion-reference.json) 检查适用类别；不足不能靠同步换通过。原画没有的部位按 [原图摘要清单](../../../docs/contracts/motion-source-inventory.json) 登记，不从当前缺件推断。100% 硬检露底和动态重影，150% 仅定位。不通过附问题图进 `fix-list`，整批做完再集中处理；进清单超过总数一半就停下，请用户复查规则。
+- 拆层重组与绑定后的静帧均和原画逐像素比较（8 位预乘 RGBA）：`original_material_composite_diff` 与 `original_rest_composite_diff` 各自须 `maxRGBA ≤ 2` 且 `pixelsOver2 == 0`。只容纳渲染舍入差，不授权改画；任何通道差大于 2 即拦截。补底或同步后重算 `preview-diagnostics.json` 的独立组数和 `motion_floor`，按 [官网动作基准](../../../docs/contracts/torchlight-2d-motion-reference.json) 检查适用类别；不足不能靠同步换通过。原画没有的部位按 [原图摘要清单](../../../docs/contracts/motion-source-inventory.json) 登记，不从当前缺件推断。100% 只计实际透明空洞或补底上的明显硬接缝；已补平且风格接近的像素不计，4K 门槛仍为 621 px。动态重影硬门不变，150% 仅定位。不通过附问题图进 `fix-list`，整批做完再集中处理；进清单超过总数一半就停下，请用户复查规则。
 
 ## 用户审核（R7）
 

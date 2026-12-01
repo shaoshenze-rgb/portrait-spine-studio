@@ -2,6 +2,8 @@
 import copy
 import hashlib
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,6 +57,139 @@ class CanvasLayerRigTests(unittest.TestCase):
 
     def compile(self, plan=None):
         return compile_canvas_layer_bindings(self.parts, plan or self.plan, self.root/'binding', evidence_root=self.root)
+
+    def test_hidden_backing_cli_reads_real_binding_and_writes_post_checks(self):
+        parts_path = self.parts/'parts.json'
+        parts = json.loads(parts_path.read_bytes())
+        setup_path, original_path = Path(parts['source']), Path(parts['originalSource'])
+        original_path.write_bytes(setup_path.read_bytes())
+        source_sha = sha(original_path)
+        parts['originalSourceSHA256'] = source_sha
+        for part in parts['parts']:
+            provenance = part['canvasLayer']['provenance']
+            provenance['source_asset_sha256'] = source_sha
+            provenance['local_derivation']['source_sha256'] = source_sha
+        with Image.open(setup_path) as image:
+            setup = np.array(image)
+        setup[30, 30, 0] += 1
+        Image.fromarray(setup).save(setup_path)
+        parts['sourceSHA256'] = sha(setup_path)
+        parts_path.write_text(json.dumps(parts))
+        spec = self.compile()
+        build_rig(self.parts, spec, self.root/'rig')
+        plan_path = self.root/'plan.json'
+        plan_path.write_text(json.dumps(self.plan))
+        output = self.root/'backing'
+        process = subprocess.run([sys.executable, '-B', str(ROOT/'scripts/complete_local_backing.py'),
+            '--parts-dir', str(self.parts), '--rig-dir', str(self.root/'rig'),
+            '--rig-spec', str(self.root/'binding/rig-spec.json'), '--plan', str(plan_path),
+            '--out-dir', str(output), '--evidence-root', str(self.root)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(json.loads(process.stdout)['parts_dir'])
+        report = json.loads((output/'local-backing-report.json').read_text())
+        self.assertEqual(report['status'], 'failed_automatic_checks')
+        self.assertIsNone(report['parts_dir'])
+        self.assertIsNone(report['rig_dir'])
+        self.assertFalse(report['production_approved'])
+        self.assertEqual(report['rest_change']['maxRGBA'], 1)
+        self.assertTrue(report['after']['checks']['original_rest'])
+        self.assertFalse(report['after']['checks']['motion_floor'])
+        wrong_spec = self.root/'wrong-spec.json'
+        wrong_spec.write_text(json.dumps(dict(spec, duration=4.0)))
+        wrong_out = self.root/'wrong-binding'
+        command = process.args.copy()
+        command[command.index('--rig-spec')+1] = str(wrong_spec)
+        command[command.index('--out-dir')+1] = str(wrong_out)
+        rejected = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        wrong = json.loads((wrong_out/'local-backing-report.json').read_text())
+        self.assertEqual(wrong['stage'], 'input_binding')
+        self.assertIsNone(wrong['parts_dir'])
+        self.assertFalse(wrong['after']['passed'])
+
+        setup[30, 30, 0] += 2
+        Image.fromarray(setup).save(setup_path)
+        parts['sourceSHA256'] = sha(setup_path)
+        parts_path.write_text(json.dumps(parts))
+        bad_spec = self.root/'bad-rest-spec'
+        bad_rig = self.root/'bad-rest-rig'
+        build_rig(self.parts, compile_canvas_layer_bindings(self.parts,self.plan,bad_spec,evidence_root=self.root),bad_rig)
+        bad_out = self.root/'bad-rest'
+        command[command.index('--rig-spec')+1] = str(bad_spec/'rig-spec.json')
+        command[command.index('--rig-dir')+1] = str(bad_rig)
+        command[command.index('--out-dir')+1] = str(bad_out)
+        rejected = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        failed = json.loads((bad_out/'local-backing-report.json').read_text())
+        self.assertEqual(failed['stage'], 'baseline_rest')
+        self.assertEqual(failed['baseline_rest']['maxRGBA'], 3)
+        self.assertEqual(failed['baseline_rest']['pixelsOver2'], 1)
+        self.assertFalse(failed['after']['checks']['original_rest'])
+        self.assertFalse(failed['production_approved'])
+        self.assertFalse((bad_out/'parts').exists())
+
+    def test_hidden_backing_rebinds_with_the_same_motion_and_validates_afterwards(self):
+        from scripts.complete_local_backing import complete_local_backing
+        from src.gates.preview_diagnostics import inspect_exposure_stress
+
+        parts_path = self.parts/'parts.json'
+        parts = json.loads(parts_path.read_bytes())
+        original = Path(parts['originalSource'])
+        original.write_bytes(Path(parts['source']).read_bytes())
+        source_sha = sha(original)
+        parts['originalSourceSHA256'] = source_sha
+        for part in parts['parts']:
+            provenance = part['canvasLayer']['provenance']
+            provenance['source_asset_sha256'] = source_sha
+            provenance['local_derivation']['source_sha256'] = source_sha
+        parts_path.write_text(json.dumps(parts))
+        spec = self.compile()
+        build_rig(self.parts, spec, self.root/'rig')
+        plan = self.root/'plan.json'
+        plan.write_text(json.dumps(self.plan))
+
+        def sample(*args, **kwargs):
+            observe = kwargs.pop('observe_gap', None)
+            if observe:
+                observe({'bbox': [28, 3, 35, 8], 'layers': ['body','head'], 'time': .5},
+                        np.ones((5, 7), bool), 'module_body')
+            return inspect_exposure_stress(*args, **kwargs)
+
+        output = self.root/'backing'
+        with patch('scripts.complete_local_backing.inspect_exposure_stress', side_effect=sample):
+            result = complete_local_backing(self.parts, self.root/'rig', self.root/'binding/rig-spec.json',
+                                            plan, output, evidence_root=self.root)
+        self.assertEqual([item['layer'] for item in result['patches']], ['body'])
+        self.assertTrue((output/'rig/rig-build-report.json').is_file())
+        self.assertEqual(result['status'], 'failed_automatic_checks')
+        self.assertFalse(result['after']['passed'])
+        self.assertIsNone(result['parts_dir'])
+        self.assertIsNone(result['rig_dir'])
+        self.assertEqual(json.loads((output/'local-backing-report.json').read_text()), result)
+        self.assertFalse(result['production_approved'])
+        self.assertTrue(result['after']['checks']['original_rest'])
+        self.assertIn('levels', result['after']['exposure_stress'])
+        no_backing = self.root/'no-backing'
+        with patch('scripts.complete_local_backing.inspect_exposure_stress',
+                   side_effect=lambda *args, **settings: inspect_exposure_stress(
+                       *args, **{key: value for key, value in settings.items() if key != 'observe_gap'})):
+            unchanged = complete_local_backing(self.parts, self.root/'rig', self.root/'binding/rig-spec.json',
+                                               plan, no_backing, evidence_root=self.root)
+        self.assertFalse(unchanged['patches'])
+        self.assertEqual(unchanged['status'], 'failed_automatic_checks')
+        self.assertFalse(unchanged['after']['passed'])
+        self.assertIsNone(unchanged['parts_dir'])
+        self.assertIsNone(unchanged['rig_dir'])
+        rejected = self.root/'failed-rebind'
+        with patch('scripts.complete_local_backing.inspect_exposure_stress', side_effect=sample), \
+             patch('scripts.complete_local_backing.compile_canvas_layer_bindings', side_effect=ValueError('invalid joint')):
+            result = complete_local_backing(self.parts, self.root/'rig', self.root/'binding/rig-spec.json',
+                                            plan, rejected, evidence_root=self.root)
+        self.assertEqual(result['stage'], 'rebind')
+        self.assertEqual(result['error']['message'], 'invalid joint')
+        self.assertFalse(result['after']['passed'])
+        self.assertIsNone(result['parts_dir'])
+        self.assertEqual(json.loads((rejected/'local-backing-report.json').read_text()),result)
 
     def test_typed_rigid_soft_binding_real_renderer_and_export_block(self):
         spec = self.compile()

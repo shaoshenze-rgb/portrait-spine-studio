@@ -303,7 +303,7 @@ class StudioJobManager:
                 "vision_provider": self.vision_provider.source,
                 "analysis_contract_version": getattr(self.vision_provider, "required_contract_version", 2),
                 "module_qc_rules_version": RULES_VERSION,
-                "portrait_review_rules": "structured-motion-100-rest-2-contact-groups-local-first-ownership",
+                "portrait_review_rules": "structured-motion-100-rest-2-local-hidden-backing",
                 "legacy_diagnostic_mode": bool(getattr(self.vision_provider, "diagnostic_mode", False)),
             }
 
