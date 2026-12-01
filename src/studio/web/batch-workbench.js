@@ -1,6 +1,6 @@
 /** Batch review, hard-lock approval, fix-note rejection, and 4K unified export workbench. */
 
-import { motionFloorLines } from './motion-floor.js';
+import { batchStopLabels, motionFloorLines } from './motion-floor.js';
 
 export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedPreview = () => null }) {
   const $ = (id) => document.getElementById(id);
@@ -38,7 +38,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     if (item.locked || item.status === 'approved_locked') return '已锁定 🔒';
     if (item.status === 'needs_fix') return '待修改';
     if (item.status === 'failed') return '失败';
-    if (item.status === 'preview_ready') return '待过目';
+    if (item.status === 'preview_ready') return item.human_preview?.passed ? item.human_preview.label : '待过目';
     if (item.status === 'prepared' || item.status === 'matted') return '待分层';
     return '待处理';
   }
@@ -48,7 +48,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     if (filterKey === 'unreviewed') return !item.locked && item.status !== 'needs_fix' && item.status !== 'failed';
     if (filterKey === 'locked') return !!item.locked;
     if (filterKey === 'needs_fix') return item.status === 'needs_fix';
-    if (filterKey === 'issues') return item.traffic_light === 'red' || item.traffic_light === 'yellow';
+    if (filterKey === 'issues') return item.traffic_light === 'red' || item.traffic_light === 'yellow' || !!item.human_preview?.warnings?.length;
     return true;
   }
 
@@ -146,6 +146,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     if (!batch) return;
     const c = batch.counts || {};
     const needsFix = batch.single_adjustment?.count ?? (batch.items || []).filter(item => item.status === 'needs_fix').length;
+    const stop = batchStopLabels(batch.single_adjustment);
     $('bwBatchTitle').textContent = batch.name || batch.batch_id;
     $('bwBatchIdBadge').textContent = batch.batch_id;
     $('bwSourceDir').textContent = batch.source_dir || '';
@@ -153,7 +154,8 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
       `<span class="bw-stat-pill">共 ${c.total || 0} 张</span>`,
       `<span class="bw-stat-pill is-locked">已锁定 ${c.locked || 0}</span>`,
       `<span class="bw-stat-pill is-fix">单独调整 ${needsFix}</span>`,
-      batch.single_adjustment?.halt_standard_pass ? '<span class="bw-stat-pill is-err">超过半数，标准流程暂停</span>' : '',
+      stop.count ? '<span class="bw-stat-pill">' + esc(stop.count) + '</span>' : '',
+      stop.pause ? '<span class="bw-stat-pill is-err">' + esc(stop.pause) + '</span>' : '',
       c.exported ? `<span class="bw-stat-pill">已导出 ${c.exported}</span>` : '',
       c.failed ? `<span class="bw-stat-pill is-err">失败 ${c.failed}</span>` : '',
     ].join('');
@@ -201,6 +203,12 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
             ${sizeStr ? `<span>${esc(sizeStr)}</span>` : ''}
           </div>
         </div>`;
+      const warnings = item.human_preview?.warnings || [];
+      if (warnings.length) {
+        const note = document.createElement('span');
+        note.textContent = '提示：' + warnings.join('；');
+        btn.querySelector('.bw-item-meta').appendChild(note);
+      }
       btn.onclick = () => selectItem(item.item_id);
       list.appendChild(btn);
     }
@@ -211,7 +219,8 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     $('bwBtnLock').disabled = !item || busyAction || !item.job_id || item.traffic_light === 'pending' ||
       (item.canvas_revision && previewVersion(item) == null) ||
       !$('bwReviewWatched').checked || !$('bwReviewer').value.trim() ||
-      (item.motion_floor_required && (item.motion_floor?.status !== 'pass' || !item.reference_comparison_url || !$('bwReferenceWatched').checked));
+      (item.motion_floor_required && ((item.human_preview ? !item.human_preview.passed : item.motion_floor?.status !== 'pass') ||
+        !item.reference_comparison_url || !$('bwReferenceWatched').checked));
   }
 
   function renderReviewBar() {
@@ -242,7 +251,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     const ghost = item.dynamic_silhouette_ghost?.levels?.['1.5x']?.largest_region_px;
     const advisory = [pressure == null ? null : '150% 露底 '+pressure+' px（仅提示）',
       ghost == null ? null : '150% 动态重影 '+ghost+' px（仅提示）'].filter(Boolean);
-    motion.replaceChildren(...[...motionFloorLines(item.motion_floor), ...advisory].map(line => {
+    motion.replaceChildren(...[...motionFloorLines(item.motion_floor, item.human_preview), ...advisory].map(line => {
       const entry = document.createElement('li');
       entry.textContent = line;
       return entry;
@@ -270,6 +279,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     Object.assign(item, {
       rig_build_count: job.rig_build_count, canvas_revision: job.canvas_revision,
       motion_floor_required: job.motion_floor_required,
+      human_preview: job.human_preview,
       reference_comparison_url: job.reference_comparison_url,
       exposure_stress: job.canvas_diagnostics?.exposure_stress,
       dynamic_silhouette_ghost: job.canvas_diagnostics?.dynamic_silhouette_ghost,

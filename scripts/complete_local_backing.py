@@ -13,6 +13,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.gates.contact_motion import compare_premultiplied_rgba, original_rest_pass, premultiply_rgba, rest_difference_pass
+from src.gates.human_preview import review_gates, review_warnings
 from src.gates.motion_floor import inspect_motion_floor
 from src.gates.preview_diagnostics import inspect_dynamic_silhouette_ghost, inspect_exposure_stress, primary_pressure_status
 from src.gates.review_binding import read_evidence_rgba, resolve_evidence_path
@@ -54,7 +55,9 @@ def inspect_backing_candidate(renderer, parts_dir, spec, plan, root, expected, p
               'material_warnings': not warnings & {'canvas_original_rgb_drift', 'duplicate_layer_silhouette',
                                                    'local_layer_pixel_bleed', 'separated_soft_islands',
                                                    'unapproved_per_character_override'}}
-    return {**report, 'checks': checks, 'passed': all(checks.values())}
+    gates = review_gates(report)
+    return {**report, 'checks': checks, 'review_gates': gates, 'review_warnings': review_warnings(report),
+            'passed': all(gates.values()) and checks['material_source']}
 
 
 def complete_local_backing(parts_dir, rig_dir, spec_path, plan_path, out, *, evidence_root):

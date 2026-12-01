@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from src.gates.contact_motion import WEAPON_ROLES
 from src.gates.review_binding import resolve_evidence_path
 from src.render.spine_runtime import Skeleton
 from src.studio.module_contract import HEAD_ROLES
@@ -19,7 +20,7 @@ INVENTORY = CONTRACTS / 'motion-source-inventory.json'
 ROLES = {
     'limbs': {'upper_arm', 'forearm', 'arm', 'hand', 'upper_leg', 'lower_leg', 'leg', 'foot', 'lower_body', 'fish_tail'},
     'soft': {'hair', 'cloth', 'cape', 'soft_accessory', 'tail', 'fin'},
-    'weapon': {'weapon', 'prop', 'pet'},
+    'weapon': WEAPON_ROLES,
     'effects': {'effect_group'},
 }
 LABELS = {'limbs': '四肢／鱼尾', 'soft': '头发／衣摆／飘带／披风', 'weapon': '武器／道具', 'effects': '特效'}

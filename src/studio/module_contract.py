@@ -192,7 +192,9 @@ def validate_hidden_attachment_region(parent_mask, targets, point):
 
 
 def validate_module_contract(payload: Any, *, input_sha256: str,
-                             image_size: Sequence[int], material_mode: str = 'source_sliced') -> Dict[str, Any]:
+                             image_size: Sequence[int], material_mode: str = 'source_sliced',
+                             allow_partial_preview: bool = False) -> Dict[str, Any]:
+    allow_partial_preview = allow_partial_preview and material_mode == 'canvas_layers'
     if material_mode not in ('source_sliced', 'canvas_layers'):
         raise VisionValidationError('未知内部材质验证模式。')
     if not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] != 2:
@@ -410,13 +412,13 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
     active_hard = [m for m in modules if m["motion_type"] == "rigid"
                    and m["role"] in BODY_ROLES and m["motion"] in ("breath", "sway")]
     has_lower = bool({"lower_body", "upper_leg", "lower_leg", "leg"} & roles)
-    if not (HEAD_ROLES & roles) or not ({"torso", "body"} & roles):
+    if not ({"torso", "body"} & roles) or (not (HEAD_ROLES & roles) and not allow_partial_preview):
         raise VisionReviewRequired("人物需要实际头部与躯干模块。")
-    if result["anatomy"] == "humanoid_full" and not has_lower:
+    if result["anatomy"] == "humanoid_full" and not has_lower and not allow_partial_preview:
         raise VisionReviewRequired("全身人物没有真实下身模块，不能删除后放行。")
-    if result["anatomy"] == "merfolk" and "fish_tail" not in roles:
+    if result["anatomy"] == "merfolk" and "fish_tail" not in roles and not allow_partial_preview:
         raise VisionReviewRequired("人鱼需要主鱼尾模块，不能强造双腿。")
-    if len(active_hard) < 2:
+    if len(active_hard) < 2 and not allow_partial_preview:
         raise VisionReviewRequired("需要多个硬身体模块的相对轻摆，不能整图同骨或仅靠软附件运动。")
     connections = result.get("connections")
     if not isinstance(connections, list) or len(connections) > 128:
@@ -498,7 +500,7 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
         if m["motion_type"] == "static" and m["role"] == "lower_body" and mid not in grounded_lower_anchors:
             raise VisionReviewRequired("静态贴地 lower_body 必须挂有活动上半身 torso/body，不能整身静止。")
     if (result["pose_type"] == "grounded" and result["anatomy"] == "humanoid_full"
-            and not foot_modules and not grounded_lower_anchors):
+            and not foot_modules and not grounded_lower_anchors and not allow_partial_preview):
         raise VisionReviewRequired("站立全身必须明确刚体足部锚定或静态贴地下半身锚定；不能静默丢掉接地。")
     occlusions = result.get("occlusions")
     if not isinstance(occlusions, list) or len(occlusions) > 128:

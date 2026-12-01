@@ -1,4 +1,8 @@
-export function motionFloorLines(report) {
+export function motionFloorLines(report, humanPreview) {
+  if (humanPreview) {
+    const details = report ? motionFloorLines(report).slice(1) : [];
+    return [...new Set([...(humanPreview.warnings || []), ...details])].map(line => '提示：' + line);
+  }
   if (!report) return ['本版尚无动作底线体检记录'];
   const lines = [report.status === 'pass' ? '动作底线通过，待用户审核' : '动作底线未通过'];
   if (report.independent_motion_groups) {
@@ -26,4 +30,14 @@ export function motionFloorLines(report) {
     if (issue.code === 'invalid_grip_contract') lines.push(issue.detail);
   }
   return lines;
+}
+
+export function batchStopLabels(summary) {
+  if (!summary) return { count: '', pause: '' };
+  const { hard_gate_failure_count: count, hard_gate_failure_limit: limit } = summary;
+  if (Number.isInteger(count) && Number.isInteger(limit)) {
+    return { count: '硬门失败 ' + count + ' 张（上限 ' + limit + ' 张）',
+      pause: summary.halt_standard_pass ? '硬门失败超过 ' + limit + ' 张，流程暂停' : '' };
+  }
+  return { count: '', pause: summary.halt_standard_pass ? '超过半数，标准流程暂停' : '' };
 }

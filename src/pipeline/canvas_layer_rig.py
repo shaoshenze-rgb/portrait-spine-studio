@@ -110,7 +110,8 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         'plan_mode': plan.get('plan_mode', 'standard'),
         'modules': modules, 'connections': copy.deepcopy(plan.get('connections', [])),
         'occlusions': declared_occlusions, 'uncertainties': plan.get('uncertainties', []),
-    }, input_sha256=material['sourceSHA256'], image_size=(w, h), material_mode='canvas_layers')
+    }, input_sha256=material['sourceSHA256'], image_size=(w, h), material_mode='canvas_layers',
+        allow_partial_preview=motion_floor_required and not strict_placement)
     modules = _topological(contract['modules'])
     body = np.zeros((h, w), bool)
     for m in modules:
@@ -252,7 +253,7 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         active = {part['name'] for part in material['parts'] if part.get('enabled', True)}
         issues = motion_structure_issues(rig, [module for module in projection if active.intersection(module['pieces'])],
                                         _source_inventory(material['originalSourceSHA256']))
-        if issues:
+        if issues and strict_placement:
             raise VisionReviewRequired('必需动作结构未齐：' + '、'.join(issue['part'] for issue in issues))
         projected['motionFloorVersion'] = 'structured-screen-motion-v1'
     (out/'rig-spec.json').write_text(json.dumps(rig, ensure_ascii=False, indent=2))

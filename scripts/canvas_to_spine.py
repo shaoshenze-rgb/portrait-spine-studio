@@ -356,6 +356,7 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         'files': {str(p.relative_to(out)): p.stat().st_size for p in paths},
     }
     if motion_floor is not None:
+        from src.gates.human_preview import REVIEW_POLICY, review_gates, review_warnings
         sync_path = out / 'contact-sync.json'
         if sync_path.is_file():
             diagnostics['contact_sync'] = json.loads(sync_path.read_text())
@@ -366,6 +367,9 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
                     motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **diagnostics[key]})
         diagnostics['source_sha256'] = material['originalSourceSHA256']
         diagnostics['motion_floor'] = motion_floor
+        diagnostics['review_policy'] = REVIEW_POLICY
+        diagnostics['review_gates'] = review_gates(diagnostics)
+        diagnostics['review_warnings'] = review_warnings(diagnostics)
         evidence_files = {'plan': out/'motion-plan.json', 'parts': parts_dir/'parts.json',
                           'spec': out/'rig-spec/rig-spec.json', 'build': rig_dir/'rig-build-report.json',
                           'stress_150': out/'stress-150-frame.jpg', 'seam': out/'seam-worst-crops.jpg',

@@ -60,6 +60,43 @@ class ContactMotionTests(unittest.TestCase):
         welded = independent_motion_groups({name: track(3.) for name in tracks}, modules, required)
         self.assertEqual(welded['status'], 'fail')
         self.assertEqual(welded['count'], 1)
+        self.assertEqual(welded['review_moving_count'], 1)
+
+    def test_review_motion_does_not_count_legs_effects_or_constant_offsets(self):
+        modules = [module('head', 'head'), module('cloth', 'cape'), module('legs', 'leg'),
+                   module('glow', 'effect_group'), module('arm', 'upper_arm', 'L')]
+        constant = track(0.)
+        constant[..., 0, 2] = 5.
+        tracks = {'head': track(2.), 'cloth': track(2.), 'legs': track(4.), 'glow': track(6.), 'arm': constant}
+        self.assertEqual(independent_motion_groups(tracks, modules, ())['review_moving_count'], 1)
+        tracks['cloth'] = track(8.)
+        self.assertEqual(independent_motion_groups(tracks, modules, ())['review_moving_count'], 2)
+
+    def test_review_gates_ignore_advisory_failure_but_reject_static_or_rest_drift(self):
+        from src.gates.human_preview import review_gates, review_warnings
+
+        rest = {'maxRGBA': 2, 'pixelsOver2': 0}
+        diagnostics = {'original_material_composite_diff': rest, 'original_rest_composite_diff': rest,
+                       'motion_floor': {'status': 'fail', 'independent_motion_groups': {'review_moving_count': 2},
+                                        'categories': {'soft': {'status': 'fail'}}},
+                       'cleanup': {'warnings': [{'code': 'separated_soft_islands'}]}}
+        self.assertTrue(all(review_gates(diagnostics).values()))
+        self.assertIn('软层断岛', review_warnings(diagnostics))
+        diagnostics['motion_floor']['independent_motion_groups']['review_moving_count'] = 1
+        self.assertFalse(review_gates(diagnostics)['independent_motion'])
+        diagnostics['original_rest_composite_diff'] = {'maxRGBA': 3, 'pixelsOver2': 1}
+        self.assertFalse(review_gates(diagnostics)['original_rest'])
+
+    def test_review_counts_independent_moving_weapon_prop_and_pet(self):
+        for role in ('weapon', 'prop', 'pet'):
+            with self.subTest(role=role):
+                modules = [module('head', 'head'), module('item', role)]
+                moving = independent_motion_groups({'head': track(2.), 'item': track(6.)}, modules, {'head', 'weapon'})
+                self.assertEqual(moving['review_moving_count'], 2)
+                self.assertEqual(moving['status'], 'pass')
+                for item_track in (track(0.), track(2.)):
+                    result = independent_motion_groups({'head': track(2.), 'item': item_track}, modules, ())
+                    self.assertEqual(result['review_moving_count'], 1)
 
     def test_sync_rejects_an_apparent_fix_by_reducing_displacement(self):
         self.assertFalse(synchronization_preserves_amplitude(track(10.), track(6.), (0, 0)))

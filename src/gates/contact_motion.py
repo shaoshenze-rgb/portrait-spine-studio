@@ -11,6 +11,9 @@ TORSO_ROLES = {'torso', 'body', 'pelvis', 'lower_body'}
 ARM_ROLES = {'upper_arm', 'forearm', 'arm', 'hand'}
 LEG_ROLES = {'upper_leg', 'lower_leg', 'leg', 'foot', 'fish_tail'}
 SOFT_ROLES = {'hair', 'cape', 'cloth', 'tail', 'fin', 'soft_accessory'}
+WEAPON_ROLES = frozenset({'weapon', 'prop', 'pet'})
+REVIEW_MOTION_GROUPS = {'head', 'arm_L', 'arm_R', 'arm_unspecified', 'soft', 'weapon'}
+MIN_REVIEW_MOTION_GROUPS = 2
 
 
 def premultiply_rgba(rgba):
@@ -46,7 +49,7 @@ def required_group(module):
         return 'arm_' + (module.get('side') or 'unspecified')
     if role in LEG_ROLES:
         return 'legs'
-    if role == 'weapon':
+    if role in WEAPON_ROLES:
         return 'weapon'
     if role in SOFT_ROLES:
         return 'soft'
@@ -133,8 +136,14 @@ def independent_motion_groups(tracks, modules, required):
         return False
 
     missing = [label for label in sorted(required) if not assign(label, set())]
+    review_count = sum(any(required_group(module) in REVIEW_MOTION_GROUPS
+                           and module.get('motion') != 'static' and module.get('motionProfile') != 'static'
+                           and not _equivalent(tracks[module['id']], np.broadcast_to(tracks[module['id']][:, :1],
+                                                                                   tracks[module['id']].shape))
+                           for module in row) for row in groups)
     return {'count': len(groups), 'required_count': len(required), 'credited_count': len(matched),
             'groups': [[module['id'] for module in row] for row in groups], 'missing': missing,
+            'review_moving_count': review_count,
             'status': 'fail' if missing else 'pass'}
 
 

@@ -1,6 +1,24 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createBatchWorkbench} from '../../src/studio/web/batch-workbench.js';
+import {batchStopLabels, motionFloorLines} from '../../src/studio/web/motion-floor.js';
+
+test('human review shows motion and structure failures only as advisories', () => {
+  const report = {status: 'fail', independent_motion_groups: {count: 2, credited_count: 2, required_count: 5},
+    issues: [{code: 'required_motion_structure_missing', part: 'arm_L'}]};
+  assert.equal(motionFloorLines(report)[0], '动作底线未通过');
+  const human = motionFloorLines(report, {passed: true, warnings: ['软层断岛']});
+  assert.deepEqual(human, ['提示：软层断岛', '提示：独立运动组 2，必要模块独立覆盖 2/5', '提示：必需动作结构未齐：arm_L']);
+});
+
+test('P4 stop display distinguishes 11 from 12 actual hard failures', () => {
+  const summary = {count: 20, hard_gate_failure_limit: 11};
+  assert.deepEqual(batchStopLabels({...summary, hard_gate_failure_count: 11, halt_standard_pass: false}),
+    {count: '硬门失败 11 张（上限 11 张）', pause: ''});
+  assert.deepEqual(batchStopLabels({...summary, hard_gate_failure_count: 12, halt_standard_pass: true}),
+    {count: '硬门失败 12 张（上限 11 张）', pause: '硬门失败超过 11 张，流程暂停'});
+  assert.equal(batchStopLabels({halt_standard_pass: true}).pause, '超过半数，标准流程暂停');
+});
 
 test('late preview replies cannot overwrite the current batch selection', async () => {
   const elements = new Map();

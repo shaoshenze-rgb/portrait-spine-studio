@@ -56,7 +56,8 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     get('btnCanvasTweaks').disabled = locked || !dirty;
     get('btnCanvasTweaks').classList.toggle('cw-dirty', dirty && !locked);
     const motion = job?.canvas_diagnostics?.motion_floor;
-    const motionFailed = job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
+    const motionFailed = job?.human_preview ? !job.human_preview.passed
+      : job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
     const comparisonMissing = job?.motion_floor_required && (!job.reference_comparison_url || dirty);
     get('btnCanvasSignoff').disabled = locked || dirty || motionFailed || comparisonMissing || !get('canvasWatched').checked ||
       !get('canvasReviewer').value.trim() || (job?.motion_floor_required && !get('canvasReferenceWatched').checked);
@@ -67,7 +68,8 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     for (const control of get('canvasControlScroll').querySelectorAll('[data-local-control]')) {
       control.disabled = locked || control.dataset.inactive === 'true';
     }
-    get('canvasLiveBadge').textContent = job?.locked ? '已锁定 🔒' : busy || job?.status === 'running' ? '保存烘焙中' : ready ? '实时预览' : '载入中';
+    get('canvasLiveBadge').textContent = job?.locked ? '已锁定 🔒' : busy || job?.status === 'running' ? '保存烘焙中'
+      : ready ? (job?.human_preview?.label || '实时预览') : '载入中';
     if (job?.locked && !editingMessage) get('canvasWorkbenchMessage').textContent = '该角色已确认锁定防误改；如需继续调参请先点上方「解锁」。';
     onStatus({ busy: busy || job?.status === 'running', ready });
   }
@@ -203,10 +205,13 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     if (job.reference_comparison_url) comparison.href = job.reference_comparison_url;
     const motion = job.canvas_diagnostics?.motion_floor;
     get('canvasMotionFloor').hidden = !job.motion_floor_required && !motion;
-    get('canvasMotionFloor').replaceChildren(...motionFloorLines(motion).map(line => element('li', '', line)));
+    get('canvasMotionFloor').replaceChildren(...motionFloorLines(motion, job.human_preview)
+      .map(line => element('li', '', line)));
+    const reviewChecks = job.human_preview ? { original_rest: '静帧保留原画', independent_motion: '至少两个独立运动组' } : stageChecks;
+    const results = job.human_preview?.gates || job.canvas_checks;
     for (const listId of ['canvasHardChecks', 'canvasReviewChecks']) {
-      get(listId).replaceChildren(...Object.entries(stageChecks).map(([key, text]) => {
-        const pass = job.canvas_checks?.[key];
+      get(listId).replaceChildren(...Object.entries(reviewChecks).map(([key, text]) => {
+        const pass = results?.[key];
         return element('li', pass ? '' : 'cw-check-fail', (pass ? '✓ ' : '！') + text);
       }));
     }
@@ -217,12 +222,12 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
       const [base,high] = ['1.0x','1.5x'].map(key=>pressure.levels[key].peak_exposure_px);
       const primaryFailed = pressure.levels['1.0x'].largest_region_px > pressure.threshold_px;
       const ghost = job.canvas_diagnostics?.dynamic_silhouette_ghost?.levels?.['1.5x']?.largest_region_px;
-      result.textContent = '全身露底压力：100% '+base+' px'+(primaryFailed?' · 待修':' · 通过')+
+      result.textContent = '全身露底压力：100% '+base+' px'+(job.human_preview?'（提示）':primaryFailed?' · 待修':' · 通过')+
         '；150% '+high+' px（仅提示）'+(ghost == null ? '' : '；150% 重影 '+ghost+' px（仅提示）');
     } else { result.textContent = '当前版本未生成压力体检，请重新保存预览。'; }
     const labels = new Map(rows.map(row => [row.name, row.label]));
     const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length && motion?.status !== 'fail';
-    banner.textContent = [motion?.status === 'fail' ? '动作底线未过 · 查看「检查与导出」' : '',
+    banner.textContent = [motion?.status === 'fail' ? (job.human_preview ? '动作提示 · 查看「检查与导出」' : '动作底线未过 · 查看「检查与导出」') : '',
       warnings.length ? warnings.length + ' 条分层提醒 · 建议查看接缝特写' : ''].filter(Boolean).join('；');
     get('canvasLayerWarnings').replaceChildren(...warnings.map(warning => {
       const name = labels.get(warning.layer) ?? '局部';

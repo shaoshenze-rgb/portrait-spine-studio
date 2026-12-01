@@ -208,24 +208,35 @@ class CanvasStudioFlowTests(unittest.TestCase):
             self.server.job_manager.lock_job(job['job_id'])
         status, detail = self.post(path + '/apply-canvas-layers', config)
         self.assertEqual(status, 400, detail)
-        self.assertIn('必需动作结构', detail['message'])
+        self.assertEqual(detail['errorCode'], 'PREVIEW_QUALITY_GATE')
+        self.assertIn('不足两个独立运动组', detail['message'])
+        self.assertEqual(self.server.job_manager.get_job(job['job_id'])['rig_version'], job['rig_version'])
+        self.assertEqual(self.server.job_manager.get_batch_fix_list(batch_id)['hard_gate_failure_count'], 1)
 
-    def test_more_than_half_needing_adjustment_blocks_standard_pass_without_rewriting_batch(self):
+    def test_advisories_do_not_block_review_or_count_towards_batch_stop(self):
         from src.gates.motion_floor import motion_floor_batch_id
         path, config, job = self.preview_fixture()
         external, batch_id, item = self.make_external_batch(job, motion_floor_batch_id())
         manager = self.server.job_manager
         internal = manager._jobs[job['job_id']]
-        internal['canvas_diagnostics']['contact_sync'] = {'synced_pairs': [], 'rejected_pairs': []}
-        internal['canvas_diagnostics']['motion_floor'] = {'status':'fail'}
         result = manager.get_batch_fix_list(batch_id)
-        self.assertEqual(result['count'], 1)
-        self.assertTrue(result['halt_standard_pass'])
-        self.assertTrue(result['items'][0]['problem_image_url'].endswith('/seam-worst-crops.jpg'))
-        status, detail = self.post(path + '/apply-canvas-layers', {**config, 'expected_rig_version': job['rig_version']})
-        self.assertEqual(status, 409, detail)
-        self.assertIn('超过半数', detail['message'])
+        self.assertEqual(result['hard_gate_failure_count'], 0)
+        self.assertFalse(result['halt_standard_pass'])
+        scarf = next(module for module in self.plan['modules'] if module['id'] == 'flame')
+        scarf['role'] = 'cloth'
+        scarf.pop('locked_root')
+        self.planpath.write_text(json.dumps(self.plan))
+        status, detail = self.post(path + '/apply-canvas-layers', {**config, 'cleanup': False})
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(detail['batch_preview_status']['traffic_summary'], '已跑完，待用户审核')
+        self.assertEqual(detail['canvas_diagnostics']['motion_floor']['status'], 'fail')
+        self.assertTrue(detail['human_preview']['passed'])
+        self.assertTrue(any('R2 结构缺项' in message for message in detail['human_preview']['warnings']))
         self.assertEqual(external.get_item(batch_id, item)['status'], 'preview_ready')
+        self.assertEqual(manager.get_batch_fix_list(batch_id)['count'], 0)
+        failures = [{'hard_gate_failed': True} for _ in range(11)]
+        self.assertFalse(manager._adjustment_summary(batch_id, failures + [{}], 31)['halt_standard_pass'])
+        self.assertTrue(manager._adjustment_summary(batch_id, failures + failures[:1], 31)['halt_standard_pass'])
 
     def test_direct_preview_does_not_publish_after_persistent_batch_lock(self):
         from scripts.canvas_to_spine import run_preview
