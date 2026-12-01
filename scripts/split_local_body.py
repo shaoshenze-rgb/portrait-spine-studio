@@ -55,10 +55,11 @@ def main(argv=None):
         definitions.append(BodyLayer(name, mask, order, layer['kind'] == 'soft'))
     split = split_local_body(body, definitions, padding_px=spec.get('padding_px'),
                              min_island_px=spec.get('min_island_px', 12))
-    if any(not owned.any() for owned in split.ownership.values()):
+    blocked = split.stats['remaining_ownership']['status'] == 'single_adjustment'
+    if not blocked and any(not owned.any() for owned in split.ownership.values()):
         parser.error('At least one layer has no visible pixels; review its seed and depth')
     args.out_dir.mkdir(parents=True, exist_ok=False)
-    for layer in definitions:
+    for layer in [] if blocked else definitions:
         name = layer.name
         image = args.out_dir / f'{name}.png'
         ownership = args.out_dir / f'{name}-ownership.png'
@@ -68,6 +69,8 @@ def main(argv=None):
             method=methods[name], owner_mask=ownership.name, owner_mask_sha256=_digest(ownership))
     split.stats.update(version=1, parent_aligned_sha256=_digest(args.body), image_size=list(body.shape[:2][::-1]))
     (args.out_dir / 'split-stats.json').write_text(json.dumps(split.stats, ensure_ascii=False, indent=2), encoding='utf-8')
+    if blocked:
+        parser.exit(2, 'Unassigned original pixels require individual adjustment; see split-stats.json\n')
     return 0
 
 

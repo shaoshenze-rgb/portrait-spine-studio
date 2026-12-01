@@ -9,6 +9,9 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 
+MAX_REMAINING_COMPONENT_PERCENT = 0.5
+
+
 def thin_underlap_limit(shape):
     return max(1, min(24, round(max(shape[:2]) * 6 / 1080)))
 
@@ -215,6 +218,60 @@ def _bounds(spans):
     return min(s[1] for s in spans), spans[0][0], max(s[2] for s in spans), spans[-1][0] + 1
 
 
+def _oversized_gap(area, subject_px):
+    return area * 100 > subject_px * MAX_REMAINING_COMPONENT_PERCENT
+
+
+def assign_remaining_visible(owner, subject, layer_names):
+    """Fill small 8-connected ownership gaps using only original ownership evidence."""
+    if (owner.shape != subject.shape or owner.ndim != 2 or not owner.size or not layer_names
+            or subject.dtype != np.bool_
+            or not np.issubdtype(owner.dtype, np.signedinteger)
+            or owner.min() < -1 or owner.max() >= len(layer_names)
+            or ((owner >= 0) & ~subject).any()):
+        raise ValueError('Invalid visible ownership map')
+    initial_gap = subject & (owner < 0)
+    subject_px = int(subject.sum())
+    height, width = owner.shape
+    torso = next((layer_names.index(name) for name in ('torso', 'body') if name in layer_names), None)
+    assigned, rejected, pending = [], [], []
+    by_layer = {name: 0 for name in layer_names}
+    for spans, area in _components(initial_gap):
+        component = {'bbox': list(_bounds(spans)), 'pixels': area}
+        if _oversized_gap(area, subject_px):
+            rejected.append({**component, 'reason': 'component_over_limit'})
+            continue
+        contacts = np.zeros(len(layer_names), dtype=np.int64)
+        for row, left, right in spans:
+            for neighbor in (row - 1, row + 1):
+                if 0 <= neighbor < height:
+                    boundary = owner[neighbor, left:right]
+                    contacts += np.bincount(boundary[boundary >= 0], minlength=len(layer_names))
+            for column in (left - 1, right):
+                if 0 <= column < width and owner[row, column] >= 0:
+                    contacts[owner[row, column]] += 1
+        if contacts.any():
+            target = max(range(len(layer_names)), key=lambda index: (contacts[index], index))
+            reason = 'longest_shared_edge'
+        else:
+            target, reason = torso, 'torso_fallback'
+        if target is None:
+            rejected.append({**component, 'reason': 'missing_torso'})
+            continue
+        pending.append((spans, target))
+        by_layer[layer_names[target]] += area
+        assigned.append({**component, 'layer': layer_names[target], 'reason': reason,
+                         'shared_edge_px': int(contacts[target])})
+    for spans, target in pending:
+        _set_spans(owner, spans, target)
+    assigned_px = sum(by_layer.values())
+    return {'status': 'single_adjustment' if rejected else 'complete',
+            'max_component_percent': MAX_REMAINING_COMPONENT_PERCENT, 'subject_px': subject_px,
+            'unclaimed_before_px': assigned_px + sum(item['pixels'] for item in rejected),
+            'assigned_px': assigned_px, 'by_layer': by_layer, 'assigned_components': assigned,
+            'rejected_components': rejected}
+
+
 def _discard_islands(mask, minimum):
     result = mask.copy()
     removed = 0
@@ -360,7 +417,8 @@ def split_local_body(rgba, layers, *, padding_px=None, min_island_px=12,
 
     Padding advances only through pixels owned by a higher, opaque visible
     layer. RGB propagates from immutable same-layer cores; it never samples the
-    source under the actor doing the occluding. Unclaimed pixels are reported.
+    source under the actor doing the occluding. Small remaining components
+    keep their original pixels; oversized gaps are left for individual review.
     """
     source = _rgba_array(rgba)
     if padding_px is None:
@@ -382,10 +440,15 @@ def split_local_body(rgba, layers, *, padding_px=None, min_island_px=12,
             raise ValueError(f'{layer.name}: mask dimensions do not match the body')
         proposals.append(mask & subject)
     count = np.sum(proposals, axis=0, dtype=np.int32)
+    subject_px = int(subject.sum())
+    smoothable = subject & (count == 0)
+    for spans, area in _components(smoothable):
+        if _oversized_gap(area, subject_px):
+            _set_spans(smoothable, spans, False)
     owner = np.full(subject.shape, -1, dtype=np.int32)
     cleaned, removed = [], []
     for index, proposal in enumerate(proposals):
-        smooth = _smooth(proposal, subject & (count == 0), max_hole_px)
+        smooth = _smooth(proposal, smoothable, max_hole_px)
         keep, discarded = _discard_islands(smooth, min_island_px)
         cleaned.append(keep)
         removed.append(discarded)
@@ -400,13 +463,19 @@ def split_local_body(rgba, layers, *, padding_px=None, min_island_px=12,
             for behind in range(index):
                 owner[released & cleaned[behind]] = behind
 
+    initial_gap = subject & (owner < 0)
+    remaining = assign_remaining_visible(owner, subject, [layer.name for layer in definitions])
     images, ownership, padding, stats = {}, {}, {}, {}
-    warnings = []
+    warnings = [{'layer': '_body', 'code': 'remaining_visible_pixels_unassigned', **item}
+                for item in remaining['rejected_components']]
     for index, layer in enumerate(definitions):
         core = owner == index
-        occluded = (owner > index) & (source[..., 3] == 255)
-        distance, _, _ = _nearest(core) if core.any() and padding_px else (np.full(core.shape, np.inf), None, None)
-        image, underlap, bridge = _pad(source, core, occluded & (distance <= padding_px), padding_px)
+        original_core = core & ~initial_gap
+        occluded = (owner > index) & (source[..., 3] == 255) & ~initial_gap
+        distance, _, _ = _nearest(original_core) if original_core.any() and padding_px else (np.full(core.shape, np.inf), None, None)
+        image, underlap, bridge = _pad(source, original_core, occluded & (distance <= padding_px), padding_px)
+        recovered = core & initial_gap
+        image[recovered] = source[recovered]
         images[layer.name], ownership[layer.name], padding[layer.name] = image, core, underlap
         islands = separated_soft_islands(image[..., 3] >= 120, min_area=soft_island_px, min_gap=soft_island_gap_px) if layer.soft else []
         if islands:
@@ -421,7 +490,7 @@ def split_local_body(rgba, layers, *, padding_px=None, min_island_px=12,
                              'padding_under': {front.name: int((underlap & (owner == front_id)).sum())
                                                for front_id, front in enumerate(definitions)
                                                if front_id > index and (underlap & (owner == front_id)).any()}}
-    subject_px = int(subject.sum())
+    subject_px = remaining['subject_px']
     unclaimed_px = int((subject & (owner < 0)).sum())
     unclaimed_ratio = float(unclaimed_px / max(1, subject_px))
     if unclaimed_ratio > 0.015 and unclaimed_px >= 2000:
@@ -430,9 +499,10 @@ def split_local_body(rgba, layers, *, padding_px=None, min_island_px=12,
             'code': 'high_unclaimed_pixels',
             'unclaimed_px': unclaimed_px,
             'unclaimed_ratio': round(unclaimed_ratio, 4),
-            'action': 'Refine semantic layer masks to cover the full subject (<1.5% unclaimed) so cleanup does not glue broken fragments onto wrong parts',
+            'action': 'Review semantic layer masks; unassigned original pixels prevent an exact rest composite',
         })
     return BodySplit(images, ownership, padding,
                      {'layers': stats, 'subject_px': subject_px,
                       'unclaimed_px': unclaimed_px, 'unclaimed_ratio': round(unclaimed_ratio, 4),
+                      'remaining_ownership': remaining,
                       'proposed_overlap_px': int((count > 1).sum()), 'warnings': warnings})

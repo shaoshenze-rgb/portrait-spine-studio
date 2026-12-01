@@ -51,16 +51,63 @@ class LocalBodySplitTests(unittest.TestCase):
     def test_noise_removed_and_hole_filled_without_taking_other_claim(self):
         self.image[1, 1] = (1, 2, 3, 255)
         self.front[1, 1] = True
-        self.front[12:14, 30:32] = False
+        self.front[12:14, 30] = False
         self.front[14:16, 33:35] = False
         self.back[13:16, 32:35] = True
         split = self.split(min_island_px=4, max_hole_px=8)
         self.assertFalse(split.ownership['front'][1, 1])
         self.assertFalse(split.rgba['front'][1, 1].any())
-        self.assertTrue(split.ownership['front'][12:14, 30:32].all())
+        self.assertTrue(split.ownership['front'][12:14, 30].all())
         self.assertTrue(split.ownership['back'][14, 33])
         self.assertEqual(split.stats['layers']['front']['discarded_island_px'], 1)
         self.assertEqual(split.stats['unclaimed_px'], 1)
+        self.assertEqual(split.stats['remaining_ownership']['rejected_components'][0]['reason'], 'missing_torso')
+
+    def test_remaining_pixels_use_longest_edge_or_torso_and_preserve_exact_rgba(self):
+        self.image[1, 1] = (1, 2, 3, 128)
+        self.image[4, 19:22] = (187, 55, 79, 180)
+        torso = self.back.copy()
+        torso[:, 20:] = False
+        front = self.front.copy()
+        split = split_local_body(self.image, [BodyLayer('torso', torso, 10), BodyLayer('front', front, 20)],
+                                 max_hole_px=0, padding_px=6)
+        report = split.stats['remaining_ownership']
+        self.assertEqual(report['status'], 'complete')
+        self.assertEqual(report['by_layer'], {'torso': 1, 'front': 3})
+        self.assertEqual(report['assigned_components'][0]['reason'], 'torso_fallback')
+        self.assertEqual(report['assigned_components'][1]['shared_edge_px'], 2)
+        np.testing.assert_array_equal(split.ownership['torso'].astype(int) + split.ownership['front'],
+                                      self.image[..., 3] > 0)
+        np.testing.assert_array_equal(np.asarray(Image.alpha_composite(Image.fromarray(split.rgba['torso']),
+                                                                       Image.fromarray(split.rgba['front']))), self.image)
+        self.assertEqual(split.stats['unclaimed_px'], 0)
+
+    def test_component_limit_is_per_gap_and_includes_exact_half_percent(self):
+        image = np.zeros((20, 24, 4), np.uint8)
+        image[:10, :20] = 255
+        image[9, 17:20] = 0
+        mask = image[..., 3] > 0
+        image[13, 2] = 255
+        image[16, 5:7] = 255
+        split = split_local_body(image, [BodyLayer('torso', mask, 1)], max_hole_px=0, padding_px=0)
+        report = split.stats['remaining_ownership']
+        self.assertEqual(report['assigned_px'], 1)
+        self.assertEqual(report['status'], 'single_adjustment')
+        self.assertEqual(report['rejected_components'], [
+            {'bbox': [5, 16, 7, 17], 'pixels': 2, 'reason': 'component_over_limit'},
+        ])
+        self.assertTrue(split.ownership['torso'][13, 2])
+        self.assertFalse(split.rgba['torso'][16, 5:7].any())
+        self.assertEqual(split.stats['unclaimed_px'], 2)
+
+    def test_oversized_interior_hole_is_not_filled_during_mask_smoothing(self):
+        image = np.full((20, 20, 4), 255, np.uint8)
+        mask = np.ones(image.shape[:2], dtype=bool)
+        mask[8:10, 9:11] = False
+        split = split_local_body(image, [BodyLayer('torso', mask, 1)], padding_px=0)
+        self.assertEqual(split.stats['unclaimed_px'], 4)
+        self.assertEqual(split.stats['remaining_ownership']['status'], 'single_adjustment')
+        self.assertFalse(split.ownership['torso'][8:10, 9:11].any())
 
     def test_reports_distant_soft_islands_and_exact_overlap_counts(self):
         mask = np.zeros((32, 40), dtype=bool)
@@ -139,8 +186,20 @@ class EdgeRefinementTests(unittest.TestCase):
             spec = {'version': 1, 'layers': [{'id': 'flap', 'kind': 'soft', 'draw_order': 5,
                     'seed_mask': 'seed.png', 'band_px': 9}]}
             (root / 'spec.json').write_text(json.dumps(spec))
-            result = subprocess.run([sys.executable, str(repo / 'scripts/split_local_body.py'), '--body', str(root / 'body.png'),
-                                     '--spec', str(root / 'spec.json'), '--out-dir', str(root / 'out')],
+            command = [sys.executable, str(repo / 'scripts/split_local_body.py'), '--body', str(root / 'body.png'),
+                       '--spec', str(root / 'spec.json'), '--out-dir']
+            blocked = subprocess.run([*command, str(root / 'blocked')], capture_output=True, text=True)
+            self.assertEqual(blocked.returncode, 2, blocked.stderr)
+            self.assertEqual([path.name for path in (root / 'blocked').iterdir()], ['split-stats.json'])
+            report = json.loads((root / 'blocked/split-stats.json').read_text())
+            self.assertEqual(report['remaining_ownership']['status'], 'single_adjustment')
+            opaque = self.image.copy()
+            opaque[:3] = (31, 37, 55, 255)
+            Image.fromarray(opaque).save(root / 'body.png')
+            Image.new('L', (opaque.shape[1], opaque.shape[0]), 255).save(root / 'torso.png')
+            spec['layers'].append({'id': 'torso', 'kind': 'rigid', 'draw_order': 0, 'seed_mask': 'torso.png'})
+            (root / 'spec.json').write_text(json.dumps(spec))
+            result = subprocess.run([*command, str(root / 'out')],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads((root / 'out/split-stats.json').read_text())
@@ -150,6 +209,7 @@ class EdgeRefinementTests(unittest.TestCase):
             ownership = (root / 'out' / layer['owner_mask']).read_bytes()
             self.assertEqual(layer['owner_mask_sha256'], hashlib.sha256(ownership).hexdigest())
             self.assertEqual(report['parent_aligned_sha256'], hashlib.sha256((root / 'body.png').read_bytes()).hexdigest())
+            self.assertEqual(report['unclaimed_px'], 0)
 
 
 if __name__ == '__main__':

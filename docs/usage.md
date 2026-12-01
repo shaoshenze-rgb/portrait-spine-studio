@@ -50,7 +50,7 @@ python3 scripts/canvas_handoff.py import-layers --receipt <回执.json> --source
 python3 scripts/split_local_body.py --body <对齐人物.png> --spec <分层规格.json> --out-dir <新目录>
 ```
 
-规格为 `version: 1`、`layers` 数组；每层声明 `id`、`kind`（rigid/soft）、`draw_order`，再二选一：`seed_mask`（相对规格文件路径，同画布二值 PNG，可设 `band_px`）；或 `contour`（`left_guides`、`right_guides`，各为等高、按 y 递增的像素点，可设 `radius`）。[分层模块](../src/pipeline/local_body_split.py) 用 GrabCut 或无 cv2 时的色差梯度贴边，轮廓分支用感知色差沿行寻边。命令输出 RGBA、可见归属掩码及 `split-stats.json`（含摘要、重叠与告警）；不自动决定语义。
+规格为 `version: 1`、`layers` 数组；每层声明 `id`、`kind`（rigid/soft）、`draw_order`，再二选一：`seed_mask`（相对规格文件路径，同画布二值 PNG，可设 `band_px`）；或 `contour`（`left_guides`、`right_guides`，各为等高、按 y 递增的像素点，可设 `radius`）。[分层模块](../src/pipeline/local_body_split.py) 用 GrabCut 或无 cv2 时的色差梯度贴边，轮廓分支用感知色差沿行寻边。剩余像素按八连通成块，按上下左右共边数最大者归属（并列取上层）；没有共边则归 `torso` 或 `body`。只复制原 RGBA。块面积超过可见主体的 0.5%，或无共边且没有躯干层，命令写 `split-stats.json` 并以状态码 2 退出，不输出可误用的层贴图。成功则输出 RGBA、可见归属掩码及 `split-stats.json`（含摘要和逐块归属）。
 
 前后衣摆和臂后围巾尾分别提供深度和软链。PSD 与本机细拆的薄垫边只允许在不透明遮挡内，限制为长边每 1080 px 垫 6 px、取整后 1–24 px；禁止跨越大片透明区造底。用原图坐标掩码在材质清单的 `line_art` 声明线稿转移（`from_piece`、`to_piece`、`mask`、`mask_sha256`），重组与原画不一致即拒收。双手使用原有 `grip` 和第二个 `secondary_grip` 接触点；武器附带光效必须刚性 `follow` 武器。
 
@@ -140,7 +140,7 @@ export_default_package(".studio-work/task/preview/rig", ".studio-work/task/final
 
 > **零残次品基础规范（永久生效 · 出品必可用）**：
 > 1. 同目录存在 `.psd` 的不透明立绘，一律优先关背景层提取原画无损透明底（无 PSD 时自动清理封闭洞内纯色底，禁止残留死灰洞/截断特效）。
-> 2. 严禁一口气盲写几十份粗多边形跑批；每张拆层漏认率须 `< 1.5%`、禁止大块自动补缺错粘到错位部位（超过 `12000px` 或 `12` 块直接亮红灯拦截）。
+> 2. 不用大致的多边形批量代替逐张语义分层；细拆后可见原像素必须全部有唯一归属，单块超过可见主体的 0.5% 不自动分配。本机垫边不能替代大面积底图。
 > 3. 静帧必须与原画一致。100% 硬检露底和动态重影，150% 只用于定位；检查动作底线、独立组数和整圈预览。
 > 4. 每张跑一遍，失败附图入单独调整清单后继续；超过整批一半即停止。机检通过不代表人工审核。
 
