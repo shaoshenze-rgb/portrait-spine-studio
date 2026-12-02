@@ -26,6 +26,8 @@ class CanvasOwnershipTests(unittest.TestCase):
         cls.source.write_bytes((Path(__file__).resolve().parents[1] /
                                 'fixtures/canvas-ownership/source.png').read_bytes())
         cls.original = np.array(Image.open(cls.source))
+        cls.original[90, 220, 3] = 249
+        Image.fromarray(cls.original).save(cls.source)
         parent_pixels = cls.original.copy()
         parent_pixels[:, :101] = 0
         other = cls.original.copy()
@@ -113,9 +115,12 @@ class CanvasOwnershipTests(unittest.TestCase):
                                     evidence_root=self.root)
 
     def test_valid_canvas_parent_and_children(self):
-        _, _, report = self.prepare()
+        parts, _, report = self.prepare()
         self.assertTrue(report['material_source_policy']['passed'])
         self.assertEqual(report['material_source_policy']['canvas_layers'], ['other', 'left', 'right'])
+        self.assertEqual(report['solid_alpha_normalization']['normalized_pixels'], 1)
+        comparison = json.loads((parts / 'source_comparison.json').read_text())
+        self.assertEqual(comparison['maxRGBA'], 0)
 
     def test_verified_canvas_backing_under_opaque_front(self):
         def add_underlap(layers):
@@ -150,9 +155,12 @@ class CanvasOwnershipTests(unittest.TestCase):
         manifest = json.loads((revised / 'parts.json').read_text())
         entries = manifest['parts']
 
+        from src.pipeline.canvas_layer_cleanup import read_canvas_source
+        normalized = read_canvas_source(manifest, self.root)
+
         def recheck(material):
             return check_material_source_policy(material, sha(self.source),
-                original=self.original, evidence_root=self.root)
+                original=self.original, visible_source=normalized, evidence_root=self.root)
 
         policy = recheck(entries)
         self.assertTrue(policy['passed'], policy['invalid_layers'])

@@ -452,6 +452,9 @@ def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
         build = json.loads((rdir / "rig-build-report.json").read_text(encoding="utf-8"))
         preview_path = rdir.parent / 'preview-diagnostics.json'
         preview = json.loads(preview_path.read_bytes()) if preview_path.is_file() else {}
+        if ((build.get('moduleContract') or {}).get('generalRig')
+                and (preview.get('motion_floor') or {}).get('status') != 'pass'):
+            raise ExportApprovalError('通用拆绑动作幅度未达参考底线。')
         if ((build.get('moduleContract') or {}).get('motionFloorVersion')
                 or preview.get('motion_floor') is not None):
             movie = verify_reference_comparison(rdir.parent)

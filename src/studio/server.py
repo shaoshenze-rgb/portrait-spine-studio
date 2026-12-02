@@ -1504,7 +1504,8 @@ class StudioJobManager:
     def apply_canvas_layers_job(self, job_id, payload, *, tweak_binding=None):
         """Local aligned layers go directly to a preview; no model/service calls."""
         from scripts.canvas_to_spine import run_preview
-        from src.pipeline.canvas_layer_cleanup import InvalidMaterialSourceError, read_preview_material
+        from src.pipeline.canvas_layer_cleanup import (InvalidMaterialSourceError, read_canvas_source,
+                                                      read_preview_material)
         from PIL import Image
         if not isinstance(payload, dict) or any(not isinstance(payload.get(key), str) or not payload[key].strip()
                                                 for key in ('parts_dir', 'plan')):
@@ -1540,6 +1541,8 @@ class StudioJobManager:
             parts = Path(config['parts_dir']).resolve()
             root = Path(os.path.commonpath([str(parts), str(plan_path.parent), job['job_dir']]))
             material, original = read_preview_material(parts, evidence_root=root)
+            if 'solidAlphaNormalization' in material:
+                original = read_canvas_source(material, root, raw=True)
             if not (Path(job['job_dir'])/'matted.png').is_file():
                 raise ValueError('请先完成当前原图预处理。')
             with Image.open(Path(job['job_dir'])/'matted.png') as current:
@@ -2164,6 +2167,8 @@ class StudioJobManager:
         diagnostics = (job or {}).get('canvas_diagnostics') or {}
         if 'general_rig_gates' in diagnostics:
             gates = dict(diagnostics['general_rig_gates'])
+            if (diagnostics.get('motion_floor') or {}).get('status') != 'pass':
+                gates['independent_motion'] = False
             if has_contour_backing_limit(diagnostics):
                 gates['no_gaps'] = False
             manual = (job or {}).get('general_rig_selfcheck') or {}

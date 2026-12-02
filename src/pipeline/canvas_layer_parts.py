@@ -300,6 +300,10 @@ def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
         if image.size != tuple(size):
             raise ValueError('Original source size mismatch')
         original = np.asarray(image.convert('RGBA')).copy()
+    normalization = manifest.get('solidAlphaNormalization')
+    if 'solidAlphaNormalization' in manifest:
+        from .solid_alpha import verify_solid_alpha
+        original = verify_solid_alpha(original, manifest['source_sha256'], normalization, root=root)
     pieces = manifest.get('pieces')
     if not isinstance(pieces, list) or not 2 <= len(pieces) <= 128:
         raise ValueError('Expected multiple declared layer pieces')
@@ -383,6 +387,8 @@ def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
               'originalSource': str(source), 'originalSourceSHA256': _sha(source),
               'parts': metadata, 'opaqueThreshold': 256, 'preserveSourceRGBA': False,
               'layerReview': 'pending', 'productionIntakeReady': False, 'exportAllowed': False}
+    if normalization is not None:
+        result['solidAlphaNormalization'] = normalization
     if manifest.get('per_character_override') is not None:
         result['per_character_override'] = manifest['per_character_override']
     (out / 'parts.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))

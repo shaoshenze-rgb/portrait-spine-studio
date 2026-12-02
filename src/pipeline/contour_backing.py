@@ -52,6 +52,8 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root):
     manifest = {'version': 1, 'material_mode': 'canvas_layers', 'image_size': size,
                 'source_image': material['originalSource'], 'source_sha256': material['originalSourceSHA256'],
                 'pieces': []}
+    if 'solidAlphaNormalization' in material:
+        manifest['solidAlphaNormalization'] = material['solidAlphaNormalization']
     if 'per_character_override' in material:
         manifest['per_character_override'] = material['per_character_override']
     parts = sorted(material['parts'], key=lambda part: part['drawOrder'])

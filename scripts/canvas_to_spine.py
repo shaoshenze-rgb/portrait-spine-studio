@@ -362,7 +362,11 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     snapshots = out / 'keyframes'; snapshots.mkdir()
     for t, frame in frames_at.items():
         Image.fromarray(over_bg(frame, (130, 130, 130))).save(snapshots / f't-{t:.1f}.png')
-    source = Image.open(material.get('originalSource', material['source'])).convert('RGBA')
+    if 'solidAlphaNormalization' in material:
+        from src.pipeline.canvas_layer_cleanup import read_canvas_source
+        source = Image.fromarray(read_canvas_source(material, evidence_root))
+    else:
+        source = Image.open(material.get('originalSource', material['source'])).convert('RGBA')
     panels = [('Original', over_bg(_pm(source), (130, 130, 130)))]
     panels += [(f't={t:.1f}s', over_bg(frame, (130, 130, 130))) for t, frame in frames_at.items()]
     tile_w, tile_h = 500, 690

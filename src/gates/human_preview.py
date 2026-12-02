@@ -22,7 +22,7 @@ def has_contour_backing_limit(diagnostics):
 
 def general_rig_review_gates(diagnostics, *, grip_failures):
     gates = review_gates(diagnostics)
-    if grip_failures:
+    if grip_failures or (diagnostics.get('motion_floor') or {}).get('status') != 'pass':
         gates['independent_motion'] = False
     dynamic = diagnostics['dynamic_checks']
     pressure = primary_pressure_status(diagnostics.get('exposure_stress'))

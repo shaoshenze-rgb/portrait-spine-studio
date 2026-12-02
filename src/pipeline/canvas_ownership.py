@@ -170,8 +170,9 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
     return masks, alpha, child_path.parent
 
 
-def verify_canvas_ownership(entries, *, source_sha256, original, root, cache, hashes):
+def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=None, root, cache, hashes):
     """Require byte-identical visible source pixels and verified, opaque underlap."""
+    visible = original if visible_source is None else visible_source
     first = entries[0]['canvasLayer']['provenance']
     binding = first['ownership']
     path = resolve_evidence_path(binding['file'], root=root)
@@ -198,7 +199,7 @@ def verify_canvas_ownership(entries, *, source_sha256, original, root, cache, ha
         mask = masks[name]
         texture_path, texture_sha, rgba = read_evidence_rgba(
             part['image'], part['sha256'], original.shape[1::-1], root=root)
-        if not mask.any() or (replay[mask] != 0).any() or not np.array_equal(rgba[mask], original[mask]):
+        if not mask.any() or (replay[mask] != 0).any() or not np.array_equal(rgba[mask], visible[mask]):
             raise ValueError('Canvas ownership overlaps or changes visible source pixels')
         extra = (rgba[..., 3] != 0) & ~mask
         if np.any(extra):
@@ -210,7 +211,7 @@ def verify_canvas_ownership(entries, *, source_sha256, original, root, cache, ha
             if (extra & ~(front & supported)).any():
                 raise ValueError('Canvas pixels are not verified stationary underlap')
         replay[mask] = label
-        front |= mask & (original[..., 3] == 255)
+        front |= mask & (visible[..., 3] == 255)
         hashes[str(texture_path)] = texture_sha
     with Image.open(owner_path) as im:
         if im.mode != 'L' or not np.array_equal(np.array(im), replay):

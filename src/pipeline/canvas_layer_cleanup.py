@@ -629,7 +629,7 @@ def recover_missing_body_from_original(layers, original_rgba, *, ignore_mask=Non
     return result,report,after
 
 
-def _read_canvas_source(parts, root):
+def read_canvas_source(parts, root, *, raw=False):
     path = resolve_evidence_path(parts['originalSource'], root=root)
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != parts['originalSourceSHA256']:
@@ -637,7 +637,12 @@ def _read_canvas_source(parts, root):
     with Image.open(io.BytesIO(data)) as image:
         if image.size != tuple(parts['canvas']):
             raise ValueError('Original source size mismatch')
-        return np.array(image.convert('RGBA'))
+        original = np.array(image.convert('RGBA'))
+    if not raw and 'solidAlphaNormalization' in parts:
+        from .solid_alpha import verify_solid_alpha
+        return verify_solid_alpha(original, parts['originalSourceSHA256'],
+                                  parts['solidAlphaNormalization'], root=root)
+    return original
 
 
 def _read_cleanup_layer(part, size, root):
@@ -814,7 +819,7 @@ def read_preview_material(parts_dir, *, evidence_root):
                 raise ValueError('invalid material part')
         validate_material_layout(((part['name'], part['moduleId'], part.get('drawOrder'), part['kind'],
                                    part['parent'], part.get('pivot')) for part in parts['parts']), parts['canvas'])
-        original = _read_canvas_source(parts, evidence_root)
+        original = read_canvas_source(parts, evidence_root)
         read_evidence_rgba(parts.get('source'), parts['sourceSHA256'], parts['canvas'], root=evidence_root)
         for part in parts['parts']:
             layer = part['canvasLayer']
@@ -825,7 +830,7 @@ def read_preview_material(parts_dir, *, evidence_root):
         raise InvalidMaterialSourceError('分层来源清单无效，或原图、贴图摘要缺失。') from exc
 
 
-def check_material_source_policy(parts_entries, source_sha256, *, original=None, evidence_root=None):
+def check_material_source_policy(parts_entries, source_sha256, *, original=None, visible_source=None, evidence_root=None):
     from .canvas_layer_parts import validate_material_provenance, verify_canvas_intake
 
     canvas_layers, psd_layers, sibling_transfer_layers, local_layers, invalid = [], [], [], [], []
@@ -886,6 +891,7 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
             if invalid or len(attributed) != len(parts_entries) or original is None or evidence_root is None:
                 raise ValueError('Canvas attribution must verify the complete material')
             verify_canvas_ownership(attributed, source_sha256=source_sha256, original=original,
+                                    visible_source=visible_source,
                                     root=evidence_root, cache=cache, hashes=evidence)
         except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError,
                 Image.DecompressionBombError, np.linalg.LinAlgError):
@@ -898,8 +904,9 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
 
 
 def _checked_material_source(parts, original, root):
+    raw = read_canvas_source(parts, root, raw=True) if 'solidAlphaNormalization' in parts else original
     policy = check_material_source_policy(parts['parts'], parts['originalSourceSHA256'],
-                                         original=original, evidence_root=root)
+                                         original=raw, visible_source=original, evidence_root=root)
     if not policy['passed']:
         raise InvalidMaterialSourceError('分层来源或原图、贴图摘要不符：' + '、'.join(policy['invalid_layers']))
     return policy
@@ -956,6 +963,22 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
     if general and (source_policy['local_layers'] or source_policy['sibling_transfer_layers']):
         raise InvalidMaterialSourceError('通用拆绑只接受 PSD 原层或具有真实回执的画布图层。')
     corrections = apply_object_masks(layers, masks, evidence_root=evidence_root) if masks else []
+    normalization = parts.get('solidAlphaNormalization')
+    if general and normalization is None:
+        from .solid_alpha import normalize_solid_interior_alpha
+        raw_original = original
+        original = normalize_solid_interior_alpha(raw_original)
+        changed = original[..., 3] != raw_original[..., 3]
+        if changed.any():
+            # Promote matching source pixels only. Preserve alpha of overlapping or repainted material.
+            active = [layer for layer in layers if layer['enabled'] and layer['effect_mode'] == 'keep']
+            pixels = raw_original[changed]
+            matches = [np.all(layer['rgba'][changed] == pixels, axis=1) for layer in active]
+            if matches:
+                unique = np.count_nonzero(matches, axis=0) == 1
+                for layer, match in zip(active, matches):
+                    alpha = layer['rgba'][..., 3]
+                    alpha[changed] = np.where(unique & match, 255, alpha[changed])
     if cleanup:layers,report,composite=cleanup_layers(layers,original,preserve_source_pixels=general)
     else:
         for layer in layers:layer['enabled'] &= layer['effect_mode']!='omit'
@@ -970,8 +993,15 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
         layers,recovery,composite=recover_missing_body_from_original(layers,original)
         recovery_ignore=recovery.pop('_ignore_mask');report.update(recovery)
     out=Path(out_dir).resolve();out.relative_to(Path(evidence_root).resolve());out.mkdir(parents=True,exist_ok=False)
+    if general and normalization is None:
+        from .solid_alpha import write_normalization
+        normalization = write_normalization(raw_original, original, parts['originalSourceSHA256'],
+                                            out/'normalized-source.png')
     assets=out/'layers';assets.mkdir();manifest={'version':1,'material_mode':'canvas_layers',
         'source_image':parts['originalSource'],'source_sha256':parts['originalSourceSHA256'],'image_size':parts['canvas'],'pieces':[]}
+    if normalization is not None:
+        manifest['solidAlphaNormalization'] = normalization
+        report['solid_alpha_normalization'] = normalization
     for order,layer in enumerate(sorted(layers,key=lambda v:v['draw_order'])):
         part=entries[layer['id']];image=assets/(layer['id']+'.png');rgba=layer['rgba']
         # A fully removed background layer is disabled; its original support is

@@ -51,7 +51,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         from src.gates.human_preview import general_rig_review_gates
 
         diagnostics = job['canvas_diagnostics']
-        diagnostics['motion_floor'] = {'independent_motion_groups': {'review_moving_count': 2}}
+        diagnostics['motion_floor'] = {'status': 'pass', 'independent_motion_groups': {'review_moving_count': 2}}
         diagnostics['dynamic_checks']['new_gap']['area_px'] = 0
         diagnostics['dynamic_checks']['rigid_max_singular_deviation'] = 0.
         diagnostics['exposure_stress'] = {'status': 'pass'}
@@ -202,7 +202,9 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 if gate == 'original_rest':
                     d['original_rest_composite_diff']['maxRGBA'] = 20
                 elif gate == 'independent_motion':
-                    d['motion_floor']['independent_motion_groups']['review_moving_count'] = 1
+                    # Two detectable groups still fail when actual amplitude is below the reference.
+                    d['motion_floor'].update(status='fail', bake_gain=.115,
+                        issues=[{'code': 'scale_below_floor', 'module': 'scarf'}])
                 elif gate == 'no_gaps':
                     d['dynamic_checks']['new_gap']['area_px'] = 7
                 elif gate == 'no_deformation':
