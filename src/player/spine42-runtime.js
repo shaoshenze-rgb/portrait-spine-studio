@@ -387,6 +387,7 @@ export class Spine42Skeleton {
     }
     this.deform.clear();
     this.slotAlpha = new Map();
+    this.slotRgb = new Map();
   }
 
   /**
@@ -415,6 +416,11 @@ export class Spine42Skeleton {
           const lastT = keys[keys.length - 1].time ?? 0.0;
           if (lastT > maxT) maxT = lastT;
         }
+      }
+    }
+    for (const timelines of Object.values(anim.slots ?? {})) {
+      for (const keys of Object.values(timelines)) {
+        if (keys.length) maxT = Math.max(maxT, keys[keys.length - 1].time ?? 0);
       }
     }
     const atts = anim.attachments ?? {};
@@ -498,6 +504,16 @@ export class Spine42Skeleton {
     for (const [slot, timelines] of Object.entries(anim.slots ?? {})) {
       if (timelines.alpha?.length) {
         this.slotAlpha.set(slot, sampleTimeline(timelines.alpha, evalT, ['value'], [1])[0]);
+      }
+      if (timelines.rgb?.length) {
+        const keys = timelines.rgb.map(key => ({
+          ...key,
+          r: parseInt(key.color.slice(0, 2), 16) / 255,
+          g: parseInt(key.color.slice(2, 4), 16) / 255,
+          b: parseInt(key.color.slice(4, 6), 16) / 255,
+        }));
+        const rgb = sampleTimeline(keys, evalT, ['r', 'g', 'b'], [1, 1, 1]);
+        this.slotRgb.set(slot, rgb);
       }
     }
     const animAtts = anim.attachments ?? {};
@@ -850,6 +866,7 @@ export class Spine42Skeleton {
     return {
       slotName: slot.name,
       opacity: this.slotAlpha.get(slot.name) ?? 1,
+      rgb: this.slotRgb.get(slot.name),
       boneName: slot.bone,
       attachmentName: geom.attachmentName,
       attachment: geom.attachment,

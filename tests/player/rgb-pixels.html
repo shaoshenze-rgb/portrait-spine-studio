@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<output id="result">RUNNING</output>
+<script type="module">
+import { SpineCanvasRenderer } from '../../src/player/canvas-renderer.js';
+import { Spine42Skeleton } from '../../src/player/spine42-runtime.js';
+
+const result = document.getElementById('result');
+try {
+  const source = document.createElement('canvas');
+  source.width = source.height = 24;
+  const ctx = source.getContext('2d');
+  ctx.fillStyle = 'rgb(200 120 80)';
+  ctx.fillRect(0, 0, 12, 24);
+  ctx.fillStyle = 'rgb(200 120 80 / 0.5)';
+  ctx.fillRect(12, 0, 6, 24);
+  const keys = [{color: 'ffffff'}, {time: 2, color: 'b3b3b3'}, {time: 8, color: 'ffffff'}];
+  const skeleton = new Spine42Skeleton({bones: [{name:'root'}], slots: [{name:'fixture', bone:'root'}],
+    skins: [], animations: {idle: {slots: {fixture: {rgb: keys}}}}});
+  const spec = {width: 24, height: 24};
+  const viewport = {offsetX: 0, offsetY: 0, scale: 1, dpr: 1, drawW: 24, drawH: 24};
+  const geometry = {slotName: 'fixture', attachment: {}, vertexCount: 4, opacity: 1,
+    vertices: [0, 0, 24, 0, 24, 24, 0, 24], uvs: [0, 0, 1, 0, 1, 1, 0, 1], triangles: new Uint32Array([0, 1, 2, 2, 3, 0])};
+  const samples = [[4, 10], [14, 10], [21, 10]];
+  for (const webgl of [false, true]) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 24;
+    const renderer = new SpineCanvasRenderer(canvas, {preferWebGL2: webgl});
+    const expectedBackend = webgl ? 'webgl2' : 'canvas2d';
+    if (renderer.backend !== expectedBackend) throw Error(`Backend unavailable: ${expectedBackend}`);
+    renderer.images.set('fixture', source);
+    const pixels = t => {
+      skeleton.apply('idle', t);
+      geometry.rgb = skeleton.slotRgb.get('fixture');
+      renderer.ctx.clearRect(0, 0, 24, 24);
+      if (webgl) {
+        renderer._renderMeshesWebGL2([geometry], spec, viewport);
+        return samples.map(([x, y]) => {
+          const pixel = new Uint8Array(4);
+          const gl = renderer._gl;
+          gl.readPixels(x, 23 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          return pixel;
+        });
+      }
+      renderer._renderMeshesCanvas2D([geometry], viewport);
+      return samples.map(([x, y]) => renderer.ctx.getImageData(x, y, 1, 1).data);
+    };
+    const rest = pixels(0);
+    if (rest[0][3] !== 255 || Math.abs(rest[1][3] - 128) > 1 || rest[2][3] !== 0) {
+      throw Error(`Bad fixture alpha on ${expectedBackend}: ${rest.map(pixel => pixel[3])}`);
+    }
+    for (let frame = 0; frame <= 240; frame++) {
+      const actual = pixels(frame / 30);
+      actual.forEach((pixel, index) => {
+        if (pixel[3] !== rest[index][3]) throw Error(`${expectedBackend} changed alpha at frame ${frame}`);
+        for (let channel = 0; channel < 3; channel++) {
+          const expected = rest[index][channel] * geometry.rgb[channel];
+          if (Math.abs(pixel[channel] - expected) > 2)
+            throw Error(`${expectedBackend} RGB at frame ${frame}: ${pixel[channel]} != ${expected}`);
+        }
+      });
+    }
+  }
+  result.textContent = 'PASS canvas2d + webgl2 241 frames';
+} catch (error) {
+  result.textContent = `FAIL ${error.message}`;
+}
+</script>

@@ -58,7 +58,7 @@ class CanvasLayerRigTests(unittest.TestCase):
     def compile(self, plan=None):
         return compile_canvas_layer_bindings(self.parts, plan or self.plan, self.root/'binding', evidence_root=self.root)
 
-    def test_general_effect_stays_on_edge_and_pulses_in_native_render(self):
+    def test_general_edge_effect_expands_away_from_anchor_without_losing_coverage(self):
         parts_path = self.parts/'parts.json'
         manifest = json.loads(parts_path.read_bytes())
         from src.pipeline.canvas_layer_cleanup import _read_cleanup_layer
@@ -84,13 +84,214 @@ class CanvasLayerRigTests(unittest.TestCase):
         self.assertIsNone(module['parent'])
         build_rig(self.parts, spec, self.root/'rig')
         renderer = SpineRenderer(self.root/'rig')
-        timeline = renderer.sk.json['animations']['idle']['bones'][module['bone']]
-        self.assertEqual(set(timeline), {'scale'})
-        initial = renderer.frame(0, slot_names={'flame'})
-        pulsed = renderer.frame(2, slot_names={'flame'})
-        self.assertLess(pulsed[42, -1, 3], initial[42, -1, 3])
-        self.assertGreater(pulsed[42, -1, 3], 0)
-        np.testing.assert_array_equal(renderer.frame(8, slot_names={'flame'}), initial)
+        timeline = renderer.sk.json['animations']['idle']['bones'][module['bone']]['scale']
+        self.assertEqual([timeline[0]['x'], timeline[-1]['x']], [1., 1.])
+        self.assertGreater(max(key['x'] for key in timeline), 1.)
+        rest = renderer.frame(0, slot_names={'flame'})[..., 3]
+        for frame in range(240):
+            renderer.pose(frame / 30)
+            self.assertGreaterEqual(renderer.sk.by_name[module['bone']].scaleX, 1. - 1e-7)
+            alpha = renderer.frame(frame / 30, slot_names={'flame'})[..., 3]
+            self.assertFalse(np.any(alpha.astype(int) < rest.astype(int) - 2))
+        np.testing.assert_array_equal(renderer.frame(8), renderer.frame(0))
+
+    def test_free_effect_drifts_only_over_static_opaque_support(self):
+        from src.pipeline.canvas_layer_cleanup import _read_cleanup_layer
+
+        original = json.loads((self.parts / 'parts.json').read_text())
+        plan = copy.deepcopy(self.plan)
+        plan.update(general_rig=True, pose_type='grounded')
+        flame = next(m for m in plan['modules'] if m['id'] == 'flame')
+        flame.update(parent=None, motion_type='rigid', motion='sway', motion_scale=1.5)
+        flame.pop('locked_root')
+        flame.pop('centerline')
+        plan['connections'] = [c for c in plan['connections'] if c['b'] != 'flame']
+        body = next(m for m in plan['modules'] if m['id'] == 'body')
+        ground_data = dict(id='ground', role='ground', parent=None, pivot=body['pivot'],
+                           motion_type='static', confidence=.95, static_reason='stationary backing fixture')
+        plan['modules'].append(ground_data)
+        manifest = dict(version=1, material_mode='canvas_layers', source_image=original['originalSource'],
+                        source_sha256=original['originalSourceSHA256'], image_size=original['canvas'], pieces=[])
+        for part in original['parts']:
+            name = part['name']
+            layer = _read_cleanup_layer(part, original['canvas'], self.root)['rgba']
+            if name == 'flame':
+                layer = np.roll(layer, -8, axis=0)
+            path = self.root / f'drift-{name}.png'
+            Image.fromarray(layer).save(path)
+            manifest['pieces'].append(dict(id=name, module_id=name,
+                kind='rigid', parent=None if name == 'flame' else part['parent'],
+                pivot=part['pivot'], draw_order=part['drawOrder']+1, image=str(path), sha256=sha(path),
+                provenance={**part['canvasLayer']['provenance'], 'result_asset_sha256':sha(path)}))
+        ground = self.root / 'ground.png'
+        original_piece = manifest['pieces'][0]
+        for margin in (2, 3, 4, 9):
+            supported = margin == 9
+            layer = Image.new('RGBA', (64, 64))
+            rect = (20-margin, 20-margin, 52+margin, 52+margin)
+            layer.paste((22, 25, 27, 255), rect)
+            layer.save(ground)
+            ground_piece = dict(original_piece, id='ground', module_id='ground', parent=None, draw_order=0,
+                image=str(ground), sha256=sha(ground),
+                provenance={**original_piece['provenance'], 'result_asset_sha256':sha(ground)})
+            parts = self.root / f'drift-parts-{margin}'
+            materialize_canvas_layer_parts(dict(manifest, pieces=[ground_piece, *manifest['pieces']]),
+                                           parts, evidence_root=self.root)
+            spec = compile_canvas_layer_bindings(parts, plan, self.root/f'drift-spec-{margin}',
+                evidence_root=self.root, strict_placement=False)
+            target = self.root / f'drift-rig-{margin}'
+            spec['canvas_motion_ratios'] = {'flame': 1.5}
+            build_rig(parts, spec, target, gain=1.5)
+            renderer = SpineRenderer(target)
+            module = next(m for m in spec['moduleContract']['modules'] if m['id'] == 'flame')
+            timeline = renderer.sk.json['animations']['idle']['bones'].get(module['bone'], {})
+            self.assertEqual('translate' in timeline, supported)
+            slots = {'ground','flame'}
+            baseline = renderer.frame(0, slot_names=slots)[..., 3]
+            for frame in range(240):
+                alpha = renderer.frame(frame / 30, slot_names=slots)[..., 3]
+                self.assertEqual(np.count_nonzero(alpha < baseline), 0, (margin, frame))
+
+    def assert_rgb_pulse_preserves_alpha(self, renderer, slot):
+        animation = renderer.sk.json['animations']['idle']
+        self.assertEqual(set(animation['slots'][slot]), {'rgb'})
+        rest = renderer.frame(0, slot_names={slot})
+        self.assertGreater(rest[..., 3].max(), 0)
+        pulsed = renderer.frame(2, slot_names={slot})
+        self.assertTrue(np.any(pulsed[..., :3] < rest[..., :3]))
+        for frame in range(240):
+            alpha = renderer.frame(frame / 30, slot_names={slot})[..., 3]
+            np.testing.assert_array_equal(alpha, rest[..., 3], err_msg=f'frame {frame}')
+        np.testing.assert_array_equal(renderer.frame(8, slot_names={slot}), rest)
+
+    def test_pilot_12_ink_crop_keeps_coverage_for_the_entire_loop(self):
+        fixture = ROOT / 'tests/fixtures/pilot12-ink.png'
+        provenance = json.loads(fixture.with_suffix('.json').read_text())
+        self.assertEqual(sha(fixture), provenance['fixture_sha256'])
+        crop = Image.open(fixture).convert('RGBA')
+        width, height = crop.size
+        digest = sha(fixture)
+        piece = {'id': 'ink_fx', 'module_id': 'ink_fx', 'kind': 'rigid', 'parent': None,
+                 'pivot': [width / 2, height / 2], 'draw_order': 0,
+                 'image': str(fixture), 'sha256': digest,
+                 'provenance': {'operation': 'local-direct-split',
+                    'source_asset_sha256': digest, 'result_asset_sha256': digest,
+                    'transform': [[1, 0, 0], [0, 1, 0]],
+                    'local_derivation': {'method': 'test_fixture', 'source_sha256': digest}}}
+        material = {'version': 1, 'material_mode': 'canvas_layers', 'source_image': str(fixture),
+                    'source_sha256': digest, 'image_size': [width, height], 'pieces': [piece]}
+        body = self.root / 'test-body.png'
+        body_image = Image.new('RGBA', crop.size)
+        body_image.paste((30, 60, 120, 255), (10, 10, 30, 35))
+        body_image.save(body)
+        material['pieces'].append({
+            **piece, 'id': 'body', 'module_id': 'body', 'draw_order': 1,
+            'image': str(body), 'sha256': sha(body),
+            'provenance': {**piece['provenance'], 'result_asset_sha256': sha(body)},
+        })
+        plan = {'pose_type': 'airborne', 'anatomy': 'humanoid_bust', 'general_rig': True, 'modules': [
+            {'id': 'body', 'role': 'torso', 'motion_type': 'rigid',
+             'parent': None, 'pivot': [.5, .5], 'motion': 'breath', 'confidence': .95},
+            {'id': 'ink_fx', 'role': 'effect_group', 'motion_type': 'rigid',
+             'parent': None, 'pivot': [.5, .5], 'confidence': .95}], 'connections': []}
+        parts = self.root / 'pilot-parts'
+        materialize_canvas_layer_parts(material, parts, evidence_root=ROOT)
+        spec = compile_canvas_layer_bindings(parts, plan, self.root / 'pilot-binding',
+                                             evidence_root=ROOT, strict_placement=False, motion_floor_required=True)
+        build_rig(parts, spec, self.root / 'pilot-rig')
+        self.assert_rgb_pulse_preserves_alpha(SpineRenderer(self.root / 'pilot-rig'), 'ink_fx')
+
+    def test_long_hardware_limits_world_travel_even_below_two_degrees(self):
+        from src.pipeline.build_rig import HARDWARE_WORLD_LIMIT_PX, hardware_world_violations
+
+        material = json.loads((self.parts / 'parts.json').read_text())
+        original = self.root / 'wide-source.png'
+        Image.new('RGBA', (800, 64)).save(original)
+        plan = copy.deepcopy(self.plan)
+        plan['general_rig'] = True
+        for module in plan['modules']:
+            module['pivot'][0] *= 64 / 800
+            if 'centerline' in module:
+                for point in module['centerline']:
+                    point[0] *= 64 / 800
+        for contact in plan['connections']:
+            contact['point'][0] *= 64 / 800
+        manifest = dict(version=1, material_mode='canvas_layers', source_image=str(original),
+                        source_sha256=sha(original), image_size=[800, 64], pieces=[])
+        for part in material['parts']:
+            name = part['name']
+            image = Image.new('RGBA', (800, 64))
+            image.paste(Image.open(part['canvasLayer']['image']), (0, 0))
+            if name == 'head':
+                image.paste((120, 80, 60, 255), (32, 10, 790, 15))
+            path = self.root / f'wide-{name}.png'
+            image.save(path)
+            manifest['pieces'].append(dict(id=name, module_id=part['moduleId'], kind=part['kind'],
+                parent=part['parent'], pivot=part['pivot'], draw_order=part['drawOrder'],
+                image=str(path), sha256=sha(path), provenance=dict(operation='local-direct-split',
+                    source_asset_sha256=sha(original), result_asset_sha256=sha(path), transform=[[1,0,0],[0,1,0]],
+                    local_derivation={'method':'test_fixture', 'source_sha256':sha(original)})))
+        self.parts = self.root / 'wide-parts'
+        materialize_canvas_layer_parts(manifest, self.parts, evidence_root=self.root)
+        spec = self.compile(plan)
+        head = next(row for row in spec['moduleContract']['modules'] if row['id'] == 'head')
+        head['partClass'] = 'hardware'
+        with patch('src.pipeline.module_rig.resolve_module_motion',
+                   return_value={head['bone']: {'rotate': [(.75, 1, 0.)]}}):
+            built = build_rig(self.parts, spec, self.root / 'wide-rig')
+        report = built['report']
+        renderer = SpineRenderer(self.root / 'wide-rig')
+        renderer.pose(0.)
+        rest = renderer.sk.by_name[head['bone']].matrix()
+        point = np.linalg.solve(rest[:, :2], np.array([389.5, 49.5]) - rest[:, 2])
+        renderer.pose(2.)
+        matrix = renderer.sk.by_name[head['bone']].matrix()
+        travel = np.linalg.norm((matrix - rest) @ [*point, 1])
+        self.assertGreater(travel, 4.)
+        self.assertLessEqual(travel, HARDWARE_WORLD_LIMIT_PX)
+        self.assertFalse(hardware_world_violations(renderer.sk.json, spec['moduleContract'], 8, 30,
+                                                  report['hardwareContours']))
+
+    def contour_fixture_manifest(self, *, with_flame=False, distant_head=False):
+        material = json.loads((self.parts / 'parts.json').read_text())
+        original = Path(material['originalSource'])
+        folder = ROOT / 'tests/fixtures'
+        hashes = json.loads((folder / 'contour-seam.json').read_text())['sha256']
+        pieces = []
+        for part in material['parts']:
+            name = part['name']
+            if name == 'flame' and not with_flame:
+                continue
+            fixture = 'head-distant' if name == 'head' and distant_head else name
+            path = folder / f'contour-seam-{fixture}.png'
+            digest = hashes[fixture]
+            self.assertEqual(sha(path), digest)
+            pieces.append(dict(id=name, module_id=name, kind=part['kind'], parent=part['parent'],
+                pivot=[52, 12] if fixture == 'head-distant' else part['pivot'],
+                draw_order=part['drawOrder'], image=str(path), sha256=digest,
+                provenance={**part['canvasLayer']['provenance'], 'result_asset_sha256':digest}))
+        return dict(version=1, material_mode='canvas_layers', source_image=str(original),
+                    source_sha256=sha(original), image_size=[64, 64], pieces=pieces)
+
+    def test_contour_backing_fills_travel_plus_aa_from_rear_only(self):
+        from src.pipeline.contour_backing import prepare_contour_backing
+
+        source = self.contour_fixture_manifest()
+        parts = self.root / 'seam-parts'
+        materialize_canvas_layer_parts(source, parts, evidence_root=ROOT)
+        candidate, report = prepare_contour_backing(parts, {'head': 5.2},
+                                                     self.root / 'backing', evidence_root=ROOT)
+        self.assertEqual(report['patches'][0]['width_px'], 8)
+        self.assertEqual(report['material_delta']['maxRGBA'], 0)
+        output = json.loads((candidate / 'parts.json').read_text())['parts'][0]['canvasLayer']['image']
+        with Image.open(output) as image:
+            self.assertEqual(image.getpixel((30, 15)), (23, 61, 109, 255))
+            self.assertEqual(image.getpixel((31, 15)), (0, 0, 0, 0))
+            self.assertEqual(image.getpixel((23, 8)), (0, 0, 0, 0))
+        wide, report = prepare_contour_backing(parts, {'head': 40.},
+                                                self.root / 'wide-backing', evidence_root=ROOT)
+        self.assertEqual(wide, parts)
+        self.assertEqual(report['needs_review'][0]['required_width_px'], 42)
 
     def test_general_hardware_rejects_combined_ancestor_rotation_after_bake(self):
         from src.studio.vision_schema import VisionReviewRequired
@@ -393,17 +594,36 @@ class CanvasLayerRigTests(unittest.TestCase):
                        for n,m in zip(shapes,modules) if parents[n]]
         connections.append({'id':'anchor','type':'foot_anchor','a':'upper','b':'foot',
                             'point':[62/w,145/h],'chain':['upper','lower']})
-        plan = {'pose_type':'grounded','anatomy':'humanoid_full','modules':modules,'connections':connections}
+        plan = {'pose_type':'grounded','anatomy':'humanoid_full','modules':modules,'connections':connections,
+                'general_rig': True}
         spec = compile_canvas_layer_bindings(parts, plan, root/'binding', evidence_root=root, strict_placement=False)
         made = build_rig(parts, spec, root/'rig')
         self.assertEqual(spec['moduleContract']['contacts'][-1]['type'], 'foot')
         self.assertEqual(len(spec['ik']), 1)
         self.assertLess(made['report']['moduleMotionPreflight']['rigidAnchorMaxDriftPx'], .001)
         renderer = SpineRenderer(root/'rig'); positions = []
+        self.assertEqual(set(renderer.sk.json['animations']['idle']['bones']['module_body']), {'rotate'})
         for t in np.linspace(0,8,17):
             renderer.pose(float(t)); foot = renderer.sk.by_name['module_foot']
             positions.append([foot.worldX, foot.worldY])
         self.assertLess(np.ptp(positions, axis=0).max(), 1e-8)
+        from src.pipeline.module_rig import preflight_module_motion
+        from src.studio.vision_schema import VisionReviewRequired
+        unanchored = copy.deepcopy(renderer.sk.json)
+        unanchored['ik'] = []
+        with self.assertRaises(VisionReviewRequired) as blocked:
+            preflight_module_motion(unanchored, spec, duration=8.)
+        self.assertEqual(blocked.exception.code, 'GROUNDED_LEG_UNANCHORED')
+
+        drifting = copy.deepcopy(renderer.sk.json)
+        tracks = drifting['animations']['idle']['bones']
+        tracks['module_foot'] = {'translate': [
+            {'time': 0., 'x': 0., 'y': 0.}, {'time': 4., 'x': .2, 'y': 0.},
+            {'time': 8., 'x': 0., 'y': 0.},
+        ]}
+        with self.assertRaises(VisionReviewRequired) as blocked:
+            preflight_module_motion(drifting, spec, duration=8.)
+        self.assertEqual(blocked.exception.code, 'GROUNDED_SUPPORT_DRIFT')
 
     def test_module_motion_scale_changes_only_its_own_motion(self):
         from src.pipeline.module_rig import resolve_module_motion

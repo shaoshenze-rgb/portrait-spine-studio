@@ -57,6 +57,23 @@ test('Live motion scales multiply only timeline offsets, including setup scale a
   assert.equal(head.rotation,22);
 });
 
+test('RGB slot keys interpolate brightness and keep legacy alpha independent', () => {
+  const data = {bones: [{name: 'root'}], slots: [{name: 'ink', bone: 'root'}], skins: [],
+    animations: {idle: {slots: {ink: {
+      rgb: [{color: 'ffffff'}, {time: 2, color: 'cccccc'}, {time: 4, color: 'ffffff'}],
+      alpha: [{value: .75}],
+    }}}}};
+  const skeleton = new Spine42Skeleton(data);
+  assert.equal(skeleton.getAnimationDuration('idle'), 4);
+  skeleton.apply('idle', 1);
+  for (const value of skeleton.slotRgb.get('ink')) assertNear(value, .9);
+  assert.equal(skeleton.slotAlpha.get('ink'), .75);
+  skeleton.apply('idle', 4, {loop: true});
+  assert.deepEqual(skeleton.slotRgb.get('ink'), [1, 1, 1]);
+  skeleton.setupPose();
+  assert.equal(skeleton.slotRgb.size, 0);
+});
+
 test('Player translates saved slider values to module and soft-chain ratios', () => {
   const player = Object.create(PortraitSpinePlayer.prototype);
   player.playing = true;

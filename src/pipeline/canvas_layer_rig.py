@@ -37,6 +37,19 @@ def classify_part(role, motion_type):
     return 'regular'
 
 
+def _effect_scale_axes(edges, alpha_layers):
+    """An outward scale preserves support only along monotone rays to its anchor."""
+    axes = []
+    for axis, low, high, channel in ((1, 'left', 'right', 'sx'), (0, 'top', 'bottom', 'sy')):
+        if (low in edges) == (high in edges):
+            continue
+        safe = all(np.all(np.diff(alpha.astype(np.int16), axis=axis) * (1 if high in edges else -1) >= 0)
+                   for alpha in alpha_layers)
+        if safe:
+            axes.append(channel)
+    return axes
+
+
 def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
                                   character="canvas_layers", strict_placement=True, motion_floor_required=False):
     """Create a new, explicit binding candidate. Never infer or move joint points."""
@@ -205,6 +218,22 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         for key in ('sourceHiddenTargetMask', 'remainingHiddenMask'):
             oc[key] = str(path); oc[key+'SHA256'] = digest
     def point(p): return [round(p[0]*w, 5), round(p[1]*h, 5)]
+    drift_margins = {}
+    if general_rig:
+        import cv2
+        static_opaque = np.zeros((h, w), dtype=bool)
+        for part in sorted(material['parts'], key=lambda row: row['drawOrder']):
+            if not part.get('enabled', True):
+                continue
+            name = part['name']
+            owner = by_id[part['moduleId']]
+            if owner.get('parent') is None and owner['motion_type'] == 'static':
+                static_opaque |= alphas[name] == 255
+            elif (owner.get('parent') is None and owner['role'] == 'effect_group'
+                  and static_opaque.any()):
+                distance = cv2.distanceTransform(np.pad(static_opaque.astype(np.uint8), 1),
+                                                 cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
+                drift_margins[name] = max(0., float(distance[arrays[name]].min()) - 1.)
     bones = [{'name': 'root', 'pos': [w/2., float(h)], 'role': 'root'}]
     chains, skin, projection, centerline_warnings = {}, {}, [], []
     for m in modules:
@@ -245,6 +274,15 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         if general_rig:
             row['partClass'] = category
             row['frameEdges'] = edges
+            if category == 'effect':
+                active_alpha = [alphas[part['name']] for part in material['parts']
+                                if part['name'] in names and part.get('enabled', True)]
+                if edges and active_alpha:
+                    row['effectScaleAxes'] = _effect_scale_axes(edges, active_alpha)
+                elif not m.get('parent') and active_alpha:
+                    active_names = {part['name'] for part in material['parts']
+                                    if part['name'] in names and part.get('enabled', True)}
+                    row['effectDriftMarginPx'] = min(drift_margins.get(name, 0.) for name in active_names)
         projection.append(row)
     contacts, ik = [], []
     by_bone = {b["name"]: b for b in bones}

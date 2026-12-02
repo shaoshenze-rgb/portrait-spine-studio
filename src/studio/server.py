@@ -1569,7 +1569,7 @@ class StudioJobManager:
                 character=job['character'], preset=job['preset'], gain=job['gain'], fps=30,
                 cleanup=config.get('cleanup', True), tweaks=config.get('tweaks'),
                 motion_floor_required=motion_floor_required or general)
-            prepared = destination/'prepared'/'parts'/'parts.json'
+            prepared = Path(diagnostics['parts_dir']) / 'parts.json'
             actual = json.loads(prepared.read_text()) if prepared.exists() else material
             spec = json.loads((destination/'rig-spec/rig-spec.json').read_text())
             checks = {'files_complete': diagnostics['files_complete'],
@@ -1897,6 +1897,7 @@ class StudioJobManager:
                     raise InvalidJobStateError('请从当前版本提交验收。', 409)
                 if expected is not None and expected != job['rig_build_count']:
                     raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
+                self._require_contour_backing_within_limit(job)
                 if payload.get('decision') != 'pass' or not self._canvas_checks_allow_review(job):
                     raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
                 self._require_canvas_material_source(job)
@@ -1915,7 +1916,16 @@ class StudioJobManager:
         return (self.batch_manager.find_item_by_job_id(job_id, locked_only=True)
                 or self.batch_manager.find_item_by_job_id(job_id))
 
+    @staticmethod
+    def _require_contour_backing_within_limit(job):
+        from src.gates.human_preview import has_contour_backing_limit
+
+        if has_contour_backing_limit(job.get('canvas_diagnostics') or {}):
+            raise InvalidJobStateError('轮廓补底超过本地上限，须完成调整。', 409,
+                                       code='CONTOUR_BACKING_LIMIT')
+
     def _require_current_export_job(self, job):
+        self._require_contour_backing_within_limit(job)
         from src.gates.review_binding import resolve_evidence_path
         try:
             job_dir = Path(job['job_dir']).resolve(strict=True)
@@ -2148,11 +2158,14 @@ class StudioJobManager:
 
     @staticmethod
     def _human_preview_result(job):
-        from src.gates.human_preview import READY_LABEL, REVIEW_POLICY, review_gates, review_warnings
+        from src.gates.human_preview import (READY_LABEL, REVIEW_POLICY, has_contour_backing_limit,
+                                             review_gates, review_warnings)
 
         diagnostics = (job or {}).get('canvas_diagnostics') or {}
         if 'general_rig_gates' in diagnostics:
             gates = dict(diagnostics['general_rig_gates'])
+            if has_contour_backing_limit(diagnostics):
+                gates['no_gaps'] = False
             manual = (job or {}).get('general_rig_selfcheck') or {}
             version = (job or {}).get('rig_build_count')
             current = manual.get('reviews', {}) if manual.get('rig_version') == version else {}
@@ -2204,6 +2217,7 @@ class StudioJobManager:
             raise InvalidJobStateError("预览版本已经变化，请刷新后再锁定。", 409)
         if job.get('batch_lock_owner') or self.batch_manager.find_item_by_job_id(job_id, locked_only=True):
             raise InvalidJobStateError('该任务已有批次锁定，请在批量验收台操作。', 409, code='JOB_LOCKED')
+        self._require_contour_backing_within_limit(job)
         if job.get("locked"):
             return self._public_view(job)
         if self._motion_floor_required(job_id) and not self._canvas_motion_pass(job):
@@ -2270,6 +2284,11 @@ class StudioJobManager:
             if current is not None and job.get('canvas_mode'):
                 if StudioJobManager._canvas_checks_allow_review(job):
                     return 'green', current['label']
+                warnings = (job.get('canvas_diagnostics') or {}).get('cleanup', {}).get('warnings', [])
+                residue_parts = sorted({warning['layer'] for warning in warnings
+                                        if warning.get('code') == 'visible_layer_residue' and warning.get('layer')})
+                if residue_parts:
+                    return 'red', '可见残留待调整：' + '、'.join(residue_parts)
                 return 'red', '静帧或独立运动未通过，或预览证据不完整'
         if item.get("status") == "failed" or (job and job.get("status") == "failed"):
             return "red", item.get("error") or "处理失败"

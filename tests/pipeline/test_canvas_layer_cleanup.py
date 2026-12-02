@@ -3,6 +3,63 @@ import numpy as np
 from src.pipeline.canvas_layer_cleanup import clean_layer,cleanup_layers,check_missing_original_regions,dilate
 
 class CanvasCleanupTests(unittest.TestCase):
+    def test_general_cleanup_keeps_original_translucent_details(self):
+        from PIL import Image
+        from src.pipeline.canvas_layer_cleanup import cleanup_layers
+
+        original = np.zeros((40, 40, 4), dtype=np.uint8)
+        original[12:28, 12:28] = (24, 30, 48, 255)
+        original[11, 12:28] = (220, 220, 220, 100)
+        original[7, 7] = (240, 170, 30, 3)
+        layer = original.copy()
+        layer[2, 2] = (60, 60, 60, 100)
+        layers = [{'id': 'body', 'role': 'torso', 'draw_order': 0, 'rgba': layer}]
+        _, _, composite = cleanup_layers(layers, original, preserve_source_pixels=True)
+        np.testing.assert_array_equal(composite, np.asarray(Image.fromarray(original)))
+
+    def test_general_cleanup_removes_hidden_fringe_and_preserves_visible_art(self):
+        from PIL import Image
+        from src.gates.contact_motion import compare_premultiplied_rgba as diff, premultiply_rgba as pm
+
+        back = np.zeros((32, 36, 4), dtype=np.uint8)
+        back[10:26, 5:30] = (4, 16, 32, 255)
+        back[9, 5:30] = (255, 255, 255, 220)
+        back[8, 7] = (230, 230, 230, 3)
+        front = np.zeros_like(back)
+        front[7:12, 5:15] = (80, 32, 16, 255)
+        original = np.asarray(Image.alpha_composite(Image.fromarray(back), Image.fromarray(front)))
+        layers = [{'id': 'rear', 'role': 'torso', 'draw_order': 0, 'rgba': back},
+                  {'id': 'front', 'role': 'head', 'draw_order': 1, 'rgba': front}]
+
+        _, _, old_composite = cleanup_layers(layers, original)
+        self.assertGreater(diff(pm(original), pm(old_composite))['maxRGBA'], 190)
+        cleaned, report, composite = cleanup_layers(layers, original, preserve_source_pixels=True)
+        self.assertEqual(diff(pm(original), pm(composite))['maxRGBA'], 0)
+        np.testing.assert_array_equal(cleaned[0]['rgba'][9, 7], (4, 16, 32, 220))
+        np.testing.assert_array_equal(cleaned[0]['rgba'][8, 7], (0, 0, 0, 0))
+        np.testing.assert_array_equal(cleaned[0]['rgba'][9, 21], back[9, 21])
+        self.assertGreater(report['layers']['rear']['defringed_pixels'], 0)
+
+    def test_general_cleanup_routes_contributing_residue_for_adjustment(self):
+        from PIL import Image
+        from src.gates.human_preview import general_rig_review_gates
+        rear = np.zeros((24, 24, 4), dtype=np.uint8)
+        rear[10:20, 5:19] = (25, 40, 55, 255)
+        rear[9, 5:19] = (220, 220, 220, 180)
+        front = np.zeros_like(rear)
+        front[9, 5:19] = (100, 30, 45, 128)
+        original = np.asarray(Image.alpha_composite(Image.fromarray(rear), Image.fromarray(front)))
+        layers = [{'id': 'rear', 'role': 'torso', 'draw_order': 0, 'rgba': rear},
+                  {'id': 'front', 'role': 'head', 'draw_order': 1, 'rgba': front}]
+        cleaned, report, composite = cleanup_layers(layers, original, preserve_source_pixels=True)
+        np.testing.assert_array_equal(cleaned[0]['rgba'], rear)
+        np.testing.assert_array_equal(composite, original)
+        self.assertTrue(any(w['code'] == 'visible_layer_residue' and w['layer'] == 'rear'
+                            for w in report['warnings']))
+        diagnostics = {'cleanup': report, 'dynamic_checks': {'new_gap': {'area_px': 0},
+                       'rigid_max_singular_deviation': 0}}
+        self.assertIs(general_rig_review_gates(diagnostics, grip_failures=[])['one_object_per_part'], False)
+
     def test_general_repairs_visible_pinholes_and_leaves_large_holes_for_canvas(self):
         from src.pipeline.canvas_layer_cleanup import repair_small_layer_holes
 

@@ -10,6 +10,7 @@ Supports:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -27,32 +28,110 @@ SPINE_VERSION = "4.2.43"
 REVISION = "portrait-spine-studio-v1"
 PAD = 4
 HARDWARE_WORLD_LIMIT_DEG = 2.0
+HARDWARE_WORLD_LIMIT_PX = 6.0
 
 
-def hardware_world_violations(skeleton, contract, duration, fps):
-    """Check baked world angles, including the ancestors and both grip drivers."""
-    modules = {row["id"]: row for row in contract["modules"]}
-    controlled = {row["id"] for row in modules.values() if row.get("partClass") == "hardware"}
+def _hardware_modules(contract):
+    controlled = {row["id"] for row in contract["modules"] if row.get("partClass") == "hardware"}
     for contact in contract.get("contacts", []):
         if contact["type"] in ("grip", "secondary_grip"):
             controlled.update((contact["a"]["module"], contact["b"]["module"]))
-    if not controlled:
+    return {row["id"]: row for row in contract["modules"] if row["id"] in controlled}
+
+
+def hardware_world_violations(skeleton, contract, duration, fps, contours=None):
+    """Check baked world angles and native-pixel travel, including ancestor motion."""
+    modules = _hardware_modules(contract)
+    if not modules:
         return []
     runtime = Skeleton(skeleton)
-    targets = {mid: runtime.by_name[modules[mid]["bone"]] for mid in sorted(controlled)}
+    targets = {mid: runtime.by_name[module["bone"]] for mid, module in modules.items()}
     runtime.apply("idle", 0.)
     rest = {mid: math.atan2(bone.c, bone.a) for mid, bone in targets.items()}
-    peaks = {}
-    # Check the timeline between output frames as well as the rendered frame poses.
+    contours = contours or {}
+    points = []
+    for name, item in contours.items():
+        bone = runtime.by_name[item["bone"]]
+        origin = bone.matrix()
+        world = np.asarray(item["world"])
+        local = np.linalg.solve(origin[:, :2], (world - origin[:, 2]).T).T
+        points.append((item["module"], bone, local, world))
+    angles, travel = {}, {}
     for index in range(1, math.ceil(duration * fps * 4) + 1):
         time = min(duration, index / (fps * 4))
         runtime.apply("idle", time)
         for mid, bone in targets.items():
             angle = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - rest[mid]), 360.))
-            if angle > HARDWARE_WORLD_LIMIT_DEG + 1e-6 and angle > peaks.get(mid, (0., 0.))[0]:
-                peaks[mid] = (angle, time)
-    return [{"module": mid, "degrees": round(angle, 6), "time": time}
-            for mid, (angle, time) in peaks.items()]
+            if angle > HARDWARE_WORLD_LIMIT_DEG + 1e-6 and angle > angles.get(mid, (0., 0.))[0]:
+                angles[mid] = (angle, time)
+        for mid, bone, local, world in points:
+            matrix = bone.matrix()
+            distance = float(np.linalg.norm(local @ matrix[:, :2].T + matrix[:, 2] - world, axis=1).max())
+            if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
+                travel[mid] = (distance, time)
+    return ([{"module": mid, "degrees": round(angle, 6), "time": time}
+             for mid, (angle, time) in angles.items()] +
+            [{"module": mid, "pixels": round(distance, 6), "time": time}
+             for mid, (distance, time) in travel.items()])
+
+
+def _limit_hardware_travel(skeleton, modules, violations):
+    """Scale the baked offsets of hardware drivers and their actual ancestors."""
+    bones = {row["name"]: row.get("parent") for row in skeleton["bones"]}
+    tracks = skeleton["animations"]["idle"]["bones"]
+    ratios = {}
+    for issue in violations:
+        if "pixels" not in issue:
+            continue
+        ratio = .98 * HARDWARE_WORLD_LIMIT_PX / issue["pixels"]
+        bone = modules[issue["module"]]["bone"]
+        while bone is not None:
+            ratios[bone] = min(ratios.get(bone, 1.), ratio)
+            bone = bones[bone]
+    for bone, ratio in ratios.items():
+        for kind, keys in tracks.get(bone, {}).items():
+            fields = {"rotate": ("value",), "translate": ("x", "y"),
+                      "scale": ("x", "y")}.get(kind, ())
+            neutral = 1. if kind == "scale" else 0.
+            for key in keys:
+                for index, field in enumerate(fields):
+                    key[field] = neutral + ratio * (key[field] - neutral)
+                    curve = key.get("curve")
+                    if isinstance(curve, list):
+                        for control in (index * 4 + 1, index * 4 + 3):
+                            curve[control] = neutral + ratio * (curve[control] - neutral)
+
+
+def _bake_grips_with_hardware_limits(skel, module_contract, duration, fps, hardware_contours):
+    from src.gates.contact_motion import bake_two_hand_grip, two_hand_grips
+    grips = two_hand_grips(module_contract.get("contacts", []))
+    general = module_contract.get("generalRig")
+    hardware_modules = _hardware_modules(module_contract) if general else {}
+    base = skel
+    for attempt in range(4):
+        skel = base
+        grip_failures = []
+        for grip in grips:
+            candidate = bake_two_hand_grip(skel, module_contract["modules"], grip, duration)
+            if candidate is None:
+                grip_failures.append(list(grip))
+            else:
+                skel = candidate
+        violations = (hardware_world_violations(skel, module_contract, duration, fps, hardware_contours)
+                      if general else [])
+        if not violations:
+            break
+        first = violations[0]
+        if "degrees" in first or attempt == 3:
+            from src.studio.vision_schema import VisionReviewRequired
+            error = VisionReviewRequired(
+                f"硬件或握持组 {first['module']} 在 {first['time']:.3f}s 超过世界角度或轮廓位移上限。")
+            error.code = "HARDWARE_WORLD_ROTATION" if "degrees" in first else "HARDWARE_WORLD_TRAVEL"
+            error.details = {"violations": violations}
+            raise error
+        base = copy.deepcopy(base)
+        _limit_hardware_travel(base, hardware_modules, violations)
+    return skel, grip_failures
 
 
 def smoothstep(a: float, b: float, v: np.ndarray) -> np.ndarray:
@@ -638,6 +717,9 @@ def build_rig(
 
     # 4. Build padded images, slots, and region/mesh attachments
     att_report: List[Dict[str, Any]] = []
+    general = bool(module_contract and module_contract.get("generalRig"))
+    hardware_modules = _hardware_modules(module_contract) if general else {}
+    hardware_contours = {}
     for p in parts:
         name = p["name"]
         im = pad_image(pdir / p["image"], img_dir / f"{name}.png", pad=PAD)
@@ -693,6 +775,14 @@ def build_rig(
         if p.get("enabled", True):
             skel["slots"].append({"name": name, "bone": slot_bone, "attachment": name})
         skel["skins"][0]["attachments"][name] = {name: att}
+        module_id = sspec.get("module_id")
+        if p.get("enabled", True) and module_id in hardware_modules:
+            import cv2
+            samples = cv2.findNonZero((im[..., 3] > 0).astype(np.uint8))
+            if samples is not None:
+                hull = cv2.convexHull(samples).reshape(-1, 2).astype(float)
+                world = [to_spine((bx + x + .5, by_ + y + .5)).tolist() for x, y in hull]
+                hardware_contours[name] = {"module": module_id, "bone": slot_bone, "world": world}
         att_report.append({
             "part": name, "attachment": att_type, "recipe": recipe_label, "bone": slot_bone,
             "semanticRole": sspec.get("semantic_role") or sspec.get("role") or bone_roles.get(sspec.get("bone")),
@@ -774,6 +864,24 @@ def build_rig(
             if tl:
                 anim_bones[bname] = tl
 
+        if general:
+            for module in module_contract["modules"]:
+                margin = module.get("effectDriftMarginPx")
+                bone_tracks = anim_bones.get(module["bone"], {})
+                keys = bone_tracks.get("translate", [])
+                if margin is None or not keys:
+                    continue
+                # Each cubic lies inside the convex hull of its keys and control points.
+                positions = [(key["x"], key["y"]) for key in keys]
+                positions.extend((curve[x], curve[y]) for key in keys
+                                 if isinstance(curve := key.get("curve"), list)
+                                 for x, y in ((1, 5), (3, 7)))
+                peak = max(math.hypot(x, y) for x, y in positions)
+                if peak + 2 > margin:
+                    del bone_tracks["translate"]
+                    if not bone_tracks:
+                        del anim_bones[module["bone"]]
+
         idle_anim = {"bones": anim_bones}
         if module_contract and module_contract.get("generalRig"):
             effect_slots = {}
@@ -782,39 +890,23 @@ def build_rig(
                     continue
                 ratio = rig_spec.get("canvas_motion_ratios", {}).get(module["id"], 1.)
                 depth = min(.12, .07 * gain * module.get("motion_scale", 1.) * ratio)
-                keys = [{"time": i * duration / 32,
-                         "value": round(1 - depth * (1 - math.cos(i * math.pi / 8)) / 2, 6)}
-                        for i in range(33)]
+                keys = []
+                for i in range(33):
+                    channel = round(255 * (1 - depth * (1 - math.cos(i * math.pi / 8)) / 2))
+                    keys.append({"time": i * duration / 32, "color": f"{channel:02x}" * 3})
                 for piece in module["pieces"]:
-                    effect_slots[piece] = {"alpha": keys}
+                    effect_slots[piece] = {"rgb": keys}
             if effect_slots:
                 idle_anim["slots"] = effect_slots
         check_zero_at_start(idle_anim)
         skel["animations"]["idle"] = idle_anim
 
     grip_failures = []
-    if module_contract and include_animation:
-        from src.gates.contact_motion import bake_two_hand_grip, two_hand_grips
-        for grip in two_hand_grips(module_contract.get('contacts', [])):
-            candidate = bake_two_hand_grip(skel, module_contract['modules'], grip, duration)
-            if candidate is None:
-                grip_failures.append(list(grip))
-            else:
-                skel = candidate
     module_preflight = None
     if module_contract and include_animation:
         from .module_rig import preflight_module_motion
+        skel, grip_failures = _bake_grips_with_hardware_limits(skel, module_contract, duration, fps, hardware_contours)
         module_preflight = preflight_module_motion(skel, rig_spec, duration=duration)
-        if module_contract.get("generalRig"):
-            violations = hardware_world_violations(skel, module_contract, duration, fps)
-            if violations:
-                from src.studio.vision_schema import VisionReviewRequired
-                first = violations[0]
-                error = VisionReviewRequired(
-                    f"硬件或握持组 {first['module']} 在 {first['time']:.3f}s 世界角转过 {first['degrees']:.3f}°，超过 2° 上限。")
-                error.code = "HARDWARE_WORLD_ROTATION"
-                error.details = {"violations": violations}
-                raise error
     skel["skeleton"]["hash"] = hashlib.sha1(json.dumps(skel, sort_keys=True).encode("utf-8")).hexdigest()[:22]
     spine_filename = f"{character}.spine.json"
     spine_path = out / spine_filename
@@ -861,6 +953,8 @@ def build_rig(
     if module_contract:
         report["moduleContract"] = module_contract
         report["moduleMotionPreflight"] = module_preflight
+        if general:
+            report["hardwareContours"] = hardware_contours
         source = pj.get("source")
         if isinstance(source, str) and source.strip():
             src = Path(source)

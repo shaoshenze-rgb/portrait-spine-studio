@@ -297,6 +297,9 @@ class SpineRenderer:
             col = sample_texture(tex, U[ys, xs] * tw - 0.5, V[ys, xs] * th - 0.5, self.kernel)
             col[:, 3] = np.clip(col[:, 3], 0.0, 255.0)
             col[:, :3] = np.clip(col[:, :3], 0.0, col[:, 3:4])
+            rgb = self.sk.slot_rgb.get(slot["name"])
+            if rgb is not None:
+                col[:, :3] *= rgb
             col *= self.sk.slot_alpha.get(slot["name"], 1.0)
             gy, gx = ys + y0, xs + x0
             dst = acc[gy, gx]

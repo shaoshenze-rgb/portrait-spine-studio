@@ -122,18 +122,33 @@ def defringe_rgba(rgba, *, max_radius=None):
     return layer, count
 
 
-def clean_layer(layer_rgba, original_rgba, *, effect_mode='keep'):
+def clean_layer(layer_rgba, original_rgba, *, effect_mode='keep', preserve_source_pixels=False,
+                occluded=None):
     if effect_mode not in ('keep', 'omit', 'original_extract'):
         raise ValueError('effect_mode must be keep/omit/original_extract')
     layer = np.asarray(layer_rgba, dtype=np.uint8).copy()
     if layer.shape != original_rgba.shape: raise ValueError('Layer and source sizes must match')
-    fg = dilate(original_rgba[...,3] > 8)
+    source_support = original_rgba[..., 3] > 0
+    fg = source_support if preserve_source_pixels else dilate(original_rgba[...,3] > 8)
     occupied = layer[...,3] > 0
     outside = occupied & ~fg
     stats = {'removed_outside_pixels':int(outside.sum()),
              'outside_ratio_before':float(outside.sum()/max(1,occupied.sum())), 'outside_ratio_after':0.,
              'effect_mode':effect_mode}
     layer[~fg] = 0
+    if preserve_source_pixels:
+        safe = ~fg if occluded is None else (~fg | occluded)
+        faint = (layer[..., 3] > 0) & (layer[..., 3] <= 3)
+        layer[faint & safe] = 0
+        corrected, _ = defringe_rgba(layer)
+        fringe = np.any(corrected[..., :3] != layer[..., :3], axis=2)
+        layer[fringe & safe] = corrected[fringe & safe]
+        # A visible edge whose RGB matches the source can be intentional.
+        differs_from_source = np.any(layer[..., :3] != original_rgba[..., :3], axis=2)
+        stats['visible_residue_pixels'] = int(((fringe | faint) & ~safe & differs_from_source).sum())
+        stats['defringed_pixels'] = int((fringe & safe).sum())
+        stats['removed_hidden_faint_pixels'] = int((faint & safe).sum())
+        return layer, stats
     layer[layer[...,3] <= 3] = 0
     layer, defringed_px = defringe_rgba(layer)
     stats['defringed_pixels'] = int(defringed_px)
@@ -324,11 +339,26 @@ def inspect_local_layer_warnings(layers, original_rgba):
     return warnings
 
 
-def cleanup_layers(layers, original_rgba):
+def cleanup_layers(layers, original_rgba, *, preserve_source_pixels=False):
     """Layers have id, rgba, role, draw_order, enabled and effect_mode."""
-    result=[];metrics={};warnings=inspect_local_layer_warnings(layers,original_rgba)
-    for layer in layers:
-        clean,stats=clean_layer(layer['rgba'],original_rgba,effect_mode=layer.get('effect_mode','keep'))
+    result = {}
+    metrics = {}
+    warnings = inspect_local_layer_warnings(layers, original_rgba)
+    opaque_front = np.zeros(original_rgba.shape[:2], dtype=bool)
+    order = sorted(range(len(layers)), key=lambda i: layers[i]['draw_order'], reverse=True)
+    for index in order:
+        layer = layers[index]
+        enabled = layer.get('enabled', True) and layer.get('effect_mode', 'keep') != 'omit'
+        clean, stats = clean_layer(
+            layer['rgba'], original_rgba, effect_mode=layer.get('effect_mode', 'keep'),
+            preserve_source_pixels=preserve_source_pixels, occluded=opaque_front if enabled else None,
+        )
+        if preserve_source_pixels and enabled:
+            opaque_front |= clean[..., 3] == 255
+            if stats['visible_residue_pixels']:
+                warnings.append({'code': 'visible_layer_residue', 'layer': layer['id'],
+                                 'pixels': stats['visible_residue_pixels'],
+                                 'suggestion': 'review the layer against the source before removing visible fringe'})
         lower=np.zeros(original_rgba.shape[:2],bool)
         for other in layers:
             if other.get('role')!='effect_group' and other['draw_order']<layer['draw_order'] and other.get('enabled',True):
@@ -338,8 +368,9 @@ def cleanup_layers(layers, original_rgba):
         if layer.get('role')=='effect_group' and (stats['outside_ratio_before']>.10 or stats['solid_overlap_ratio']>.25):
             warnings.append({'code':'MUDDY_EFFECT_LAYER_DETECTED','layer':layer['id'],
                              'suggestion':'omit or original_extract'})
-        enabled=layer.get('enabled',True) and layer.get('effect_mode','keep')!='omit'
-        result.append({**layer,'rgba':clean,'enabled':enabled});metrics[layer['id']]=stats
+        result[index] = {**layer, 'rgba': clean, 'enabled': enabled}
+        metrics[layer['id']] = stats
+    result = [result[index] for index in range(len(layers))]
     canvas=Image.new('RGBA',(original_rgba.shape[1],original_rgba.shape[0]))
     for layer in sorted(result,key=lambda v:v['draw_order']):
         if layer['enabled']:canvas.alpha_composite(Image.fromarray(layer['rgba']))
@@ -355,7 +386,7 @@ def repair_small_layer_holes(layers, original):
     visible_alpha = np.zeros(original.shape[:2], dtype=bool)
     for layer in layers:
         if layer['enabled']:
-            visible_alpha |= layer['rgba'][..., 3] >= 40
+            visible_alpha |= layer['rgba'][..., 3] > 0
     source_opaque = original[..., 3] >= 180
     small_area = max(9, round(original.shape[0] * original.shape[1] * 0.00001))
     candidates = {}
@@ -428,7 +459,8 @@ def merge_adjacent_fragments(layers, *, limit):
     """Move small detached pieces only when exactly one other object borders the island."""
     import cv2
 
-    surfaces = [layer for layer in layers if layer['enabled'] and layer['role'] not in ('effect_group', 'ground')]
+    enabled = [layer for layer in layers if layer['enabled']]
+    surfaces = [layer for layer in enabled if layer['role'] not in ('effect_group', 'ground')]
     islands = []
     for source in surfaces:
         support = (source['rgba'][..., 3] > 0).astype(np.uint8)
@@ -454,7 +486,7 @@ def merge_adjacent_fragments(layers, *, limit):
                 islands.append((source, targets[0], window, island, area))
     merged = []
     for source, target, window, island, area in islands:
-        if (target['rgba'][window][..., 3][island] > 0).any():
+        if any((other['rgba'][window][..., 3][island] > 0).any() for other in enabled if other is not source):
             continue
         target['rgba'][window][island] = source['rgba'][window][island]
         source['rgba'][window][island] = 0
@@ -907,7 +939,7 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
     if general and (source_policy['local_layers'] or source_policy['sibling_transfer_layers']):
         raise InvalidMaterialSourceError('通用拆绑只接受 PSD 原层或具有真实回执的画布图层。')
     corrections = apply_object_masks(layers, masks, evidence_root=evidence_root) if masks else []
-    if cleanup:layers,report,composite=cleanup_layers(layers,original)
+    if cleanup:layers,report,composite=cleanup_layers(layers,original,preserve_source_pixels=general)
     else:
         for layer in layers:layer['enabled'] &= layer['effect_mode']!='omit'
         report={'layers':{},'warnings':inspect_local_layer_warnings(layers,original)}

@@ -16,16 +16,21 @@ def review_gates(diagnostics):
             'independent_motion': type(count) is int and count >= MIN_REVIEW_MOTION_GROUPS}
 
 
+def has_contour_backing_limit(diagnostics):
+    return bool(((diagnostics.get('cleanup') or {}).get('contour_backing') or {}).get('needs_review'))
+
+
 def general_rig_review_gates(diagnostics, *, grip_failures):
     gates = review_gates(diagnostics)
     if grip_failures:
         gates['independent_motion'] = False
     dynamic = diagnostics['dynamic_checks']
     pressure = primary_pressure_status(diagnostics.get('exposure_stress'))
-    issues = {'local_layer_pixel_bleed', 'separated_soft_islands', 'duplicate_layer_silhouette'}
+    issues = {'local_layer_pixel_bleed', 'separated_soft_islands', 'duplicate_layer_silhouette', 'visible_layer_residue'}
     warnings = diagnostics['cleanup'].get('warnings', [])
     gates.update(
-        no_gaps=False if dynamic['new_gap']['area_px'] or pressure == 'fail' else None,
+        no_gaps=False if (dynamic['new_gap']['area_px'] or pressure == 'fail'
+                          or has_contour_backing_limit(diagnostics)) else None,
         no_deformation=dynamic['rigid_max_singular_deviation'] < 1e-5,
         one_object_per_part=False if any(warning.get('code') in issues for warning in warnings) else None,
         # Boundary anchoring constrains motion. It cannot tell an authored hard edge
@@ -57,7 +62,8 @@ def review_warnings(diagnostics):
     for warning in cleanup.get('warnings') or []:
         code = warning.get('code')
         label = {'local_layer_pixel_bleed': '分层串色', 'separated_soft_islands': '软层断岛',
-                 'duplicate_layer_silhouette': '疑似重复轮廓', 'canvas_original_rgb_drift': '拆层颜色偏差',
+                 'duplicate_layer_silhouette': '疑似重复轮廓',
+                 'visible_layer_residue': '可见残留待调整', 'canvas_original_rgb_drift': '拆层颜色偏差',
                  'unapproved_per_character_override': '存在未核对的单张覆盖'}.get(code, code)
         if label:
             lines.append(label)

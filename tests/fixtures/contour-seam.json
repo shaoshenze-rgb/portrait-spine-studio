@@ -1,0 +1,12 @@
+{
+  "source": "Synthetic 64×64 RGBA fixture created for Issue #8, no production art",
+  "purpose": "Three overlapping layers with an opaque contact and a semi-transparent front edge, to exercise complete and partial backing limits",
+  "mask": "Each PNG embeds its original alpha mask",
+  "sha256": {
+    "body": "3daea552369321ee0914b004873a3f31f0a62b6d155eaf76e08e3a55f18465fa",
+    "head": "456de5f4b6e8bfbb60d3662a1c787280ea9722d7a6995f45ee4a23b4d93c81c6",
+    "flame": "c9a8ea6aad4cf150b61546726645112eecc531814648f9f637d2a80a33eb28f9",
+    "head-distant": "dd36d185baed2c3431bd49526614e5b009de7a13644b9d5f103674906ed3da13"
+  },
+  "distant_case": "The rear opaque pixels end at x=22 and the first opaque front target is at x=47 (25 px). The 42 px search reaches the donor; the local 24 px span does not."
+}

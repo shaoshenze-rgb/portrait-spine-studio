@@ -66,6 +66,95 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 'frames': list(range(8)), 'full_loop_observed': True, 'seams_at_100_percent': True,
                 'gates': {**{key: True for key, value in machine.items() if value is None}, **(gates or {})}}
 
+    def test_contour_limit_blocks_new_preview_and_existing_approval_paths(self):
+        from src.gates.human_preview import general_rig_review_gates
+        from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+
+        fixture = fixtures.CanvasLayerRigTests()
+        fixture.root, fixture.parts = self.root, self.parts
+        manifest = fixture.contour_fixture_manifest(with_flame=True)
+        for piece in manifest['pieces']:
+            fixture_image = Path(piece['image'])
+            local = self.root / fixture_image.name
+            local.write_bytes(fixture_image.read_bytes())
+            piece['image'] = str(local)
+        parts = self.root / 'contour-seam-fixture'
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=self.root)
+        plan = dict(self.plan, general_rig=True)
+        self.planpath.write_text(json.dumps(plan))
+        reports = []
+        for flame_travel in (0., 5.2):
+            with self.subTest(flame_travel=flame_travel):
+                _, job = self.post('/api/jobs', {'filename': f'seam-{flame_travel}.png',
+                    'image_base64': base64.b64encode(self.source.read_bytes()).decode()})
+                path = '/api/jobs/' + job['job_id']
+                before = job['rig_build_count']
+                with patch('src.pipeline.canvas_layer_cleanup.prepare_canvas_parts', return_value=(parts, plan, {})), \
+                     patch('src.pipeline.contour_backing.measure_slot_travel', return_value={'head': 40., 'flame': flame_travel}):
+                    status, failure = self.post(path + '/apply-canvas-layers',
+                                               {'parts_dir': str(self.parts), 'plan': str(self.planpath)})
+                self.assertEqual((status, failure.get('errorCode')), (400, 'CONTOUR_BACKING_LIMIT'), failure)
+                saved = self.manager._jobs[job['job_id']]
+                self.assertEqual(saved['rig_build_count'], before)
+                self.assertNotEqual(saved['status'], 'canvas_preview')
+                directory = Path(saved['job_dir']) / 'canvas-r1'
+                self.assertFalse(list(directory.glob('*-preview-*.mp4')))
+                report = json.loads((directory / 'contour-backing/limit-report.json').read_text())
+                self.assertEqual(bool(report['patches']), flame_travel > 0)
+                self.assertTrue(report['needs_review'])
+                reports.append(report)
+
+        self.planpath.write_text(json.dumps(self.plan))
+        path, _, preview = self.preview_fixture()
+        job = self.manager._jobs[preview['job_id']]
+        passing = self.passing_general_diagnostics(job)
+        for report in reports:
+            with self.subTest(partial=bool(report['patches'])):
+                passing['cleanup']['contour_backing'] = report
+                self.assertIs(general_rig_review_gates(passing, grip_failures=[])['no_gaps'], False)
+                self.assertIs(self.manager._human_preview_result(job)['gates']['no_gaps'], False)
+                approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
+                for endpoint in ('user-signoff', 'lock', 'export'):
+                    status, outcome = self.post(path+'/'+endpoint, approval)
+                    self.assertIn(status, (400,409), outcome)
+                    self.assertEqual(outcome.get('errorCode'), 'CONTOUR_BACKING_LIMIT', outcome)
+                self.assertFalse(job.get('locked'))
+                self.assertFalse(job.get('exports'))
+
+    def test_contour_limit_blocks_when_nearest_donor_is_beyond_local_search(self):
+        from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+
+        fixture = fixtures.CanvasLayerRigTests()
+        fixture.root, fixture.parts = self.root, self.parts
+        manifest = fixture.contour_fixture_manifest(distant_head=True)
+        for piece in manifest['pieces']:
+            original = Path(piece['image'])
+            local = self.root / original.name
+            local.write_bytes(original.read_bytes())
+            piece['image'] = str(local)
+        parts = self.root / 'distant-seam-parts'
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=self.root)
+        plan = dict(self.plan, general_rig=True, modules=[
+            dict(module, pivot=[52 / 64, 12 / 64]) if module['id'] == 'head' else module
+            for module in self.plan['modules'] if module['id'] != 'flame'],
+            connections=[dict(connection, point=[52 / 64, 12 / 64])
+                         for connection in self.plan['connections'] if connection['b'] == 'head'])
+        self.planpath.write_text(json.dumps(plan))
+        _, job = self.post('/api/jobs', {'filename': 'distant-seam.png',
+            'image_base64': base64.b64encode(self.source.read_bytes()).decode()})
+        with patch('src.pipeline.canvas_layer_cleanup.prepare_canvas_parts', return_value=(parts, plan, {})), \
+             patch('src.pipeline.contour_backing.measure_slot_travel', return_value={'head': 40.}):
+            status, failure = self.post(f"/api/jobs/{job['job_id']}/apply-canvas-layers",
+                                       {'parts_dir': str(self.parts), 'plan': str(self.planpath)})
+        self.assertEqual((status, failure.get('errorCode')), (400, 'CONTOUR_BACKING_LIMIT'), failure)
+        saved = self.manager._jobs[job['job_id']]
+        self.assertEqual(saved['rig_build_count'], job['rig_build_count'])
+        output = Path(saved['job_dir']) / 'canvas-r1'
+        self.assertFalse(list(output.glob('*-preview-*.mp4')))
+        report = json.loads((output / 'contour-backing/limit-report.json').read_text())
+        self.assertEqual(report['patches'], [])
+        self.assertEqual(report['needs_review'], [{'front': 'head', 'rear': 'body', 'required_width_px': 42}])
+
     def test_general_review_requires_two_people_and_invalidates_old_revision(self):
         from src.gates.human_preview import general_rig_review_gates
 

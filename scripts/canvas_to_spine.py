@@ -191,7 +191,6 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
             evidence_root=root, cleanup=cleanup, tweaks=material_tweaks, recover_missing=recover_missing)
     else:
         cleanup_report = inspect_canvas_parts_warnings(parts_dir, evidence_root=root)
-    material = json.loads((parts_dir / 'parts.json').read_text(encoding='utf-8'))
     rig_spec = compile_canvas_layer_bindings(parts_dir, plan, out / 'rig-spec',
         evidence_root=root, character=character, strict_placement=False, motion_floor_required=motion_floor_required)
     baseline_rig = out / 'rig'
@@ -202,11 +201,64 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     rig_spec['canvas_motion_requests'] = requests
     (out/'rig-spec/rig-spec.json').write_text(json.dumps(rig_spec, ensure_ascii=False, indent=2))
     build_rig(parts_dir, rig_spec, out / 'rig', preset=preset, gain=gain)
-    if motion_floor_required:
+    backed = False
+    if rig_spec['moduleContract'].get('generalRig'):
+        backed_parts, backed_spec, backing_report = build_contour_candidate(
+            parts_dir, plan, rig_spec, out, root, preset, gain)
+        if backed_parts != parts_dir:
+            backed = True
+            parts_dir, rig_spec = backed_parts, backed_spec
+        cleanup_report['contour_backing'] = backing_report
+    material = json.loads((parts_dir / 'parts.json').read_text(encoding='utf-8'))
+    if motion_floor_required and not backed:
         _synchronize_exposed_contacts(out, parts_dir, material, rig_spec, baseline_rig)
     return render_preview(parts_dir, out/'rig', out, fps=fps, rig_spec=rig_spec,
                           plan_path=plan_path, cleanup_report=cleanup_report, stress_rig_dir=baseline_rig,
                           evidence_root=root, motion_floor_required=motion_floor_required, plan=plan)
+
+
+def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain):
+    from src.pipeline.contour_backing import measure_slot_travel, prepare_contour_backing
+    from src.studio.vision_schema import VisionReviewRequired
+
+    rig = out / 'rig'
+    renderer = SpineRenderer(rig)
+    travel = measure_slot_travel(renderer.sk, spec['duration'], spec['fps'])
+    folder = out / 'contour-backing'
+    parts, report = prepare_contour_backing(parts_dir, travel, folder, evidence_root=root)
+    report['slot_travel_px'] = travel
+    if report['needs_review']:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'limit-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        pairs = '、'.join(f"{row['rear']} / {row['front']} ({row['required_width_px']} px)"
+                        for row in report['needs_review'])
+        error = VisionReviewRequired('轮廓补底超过本地上限，待调整：' + pairs)
+        error.code = 'CONTOUR_BACKING_LIMIT'
+        raise error
+    if parts == parts_dir:
+        return parts_dir, spec, report
+    rest = renderer.frame(0)
+    del renderer
+    revised = compile_canvas_layer_bindings(parts, plan, folder / 'rig-spec', evidence_root=root,
+        character=spec['character'], strict_placement=False, motion_floor_required=True)
+    for key in ('canvas_motion_ratios', 'canvas_motion_requests'):
+        if key in spec:
+            revised[key] = spec[key]
+    candidate = folder / 'rig'
+    try:
+        build_rig(parts, revised, candidate, preset=preset, gain=gain)
+    except VisionReviewRequired as exc:
+        report['rejected'] = str(exc)
+        return parts_dir, spec, report
+    comparison = _diff(SpineRenderer(candidate).frame(0), rest)
+    report['rendered_rest_delta'] = comparison
+    if not rest_difference_pass(comparison):
+        report['rejected'] = 'rendered_rest_changed'
+        return parts_dir, spec, report
+    rig.rename(folder / 'original-rig')
+    candidate.rename(rig)
+    (out / 'rig-spec/rig-spec.json').write_text(json.dumps(revised, ensure_ascii=False, indent=2))
+    return parts, revised, report
 
 
 def _synchronize_exposed_contacts(out, parts_dir, material, spec, baseline):
@@ -237,7 +289,7 @@ def _synchronize_exposed_contacts(out, parts_dir, material, spec, baseline):
             path = location / report['spineFile']
             candidate = try_sync_pair(json.loads(path.read_text()), modules, pair, duration, report['origin'])
             if candidate is None or (contract.get('generalRig') and hardware_world_violations(
-                    candidate, contract, duration, spec['fps'])):
+                    candidate, contract, duration, spec['fps'], report.get('hardwareContours'))):
                 break
             revisions.append((path, candidate))
         else:

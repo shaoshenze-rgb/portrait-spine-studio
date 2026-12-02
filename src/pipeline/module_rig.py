@@ -862,20 +862,13 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
     for m in modules:
         bn, role, profile = m["bone"], m["role"], m["motionProfile"]
         if rig["moduleContract"].get("generalRig") and profile != "static":
-            edges = m.get("frameEdges", [])
             if m.get("partClass") == "effect":
-                if edges:
-                    # Start at the original size and only expand from the clipped edge.
-                    motion[bn] = {}
-                    if not {"left", "right"}.issubset(edges):
-                        motion[bn]["sx"] = [(0.008, 2, math.pi / 2)]
-                    if not {"top", "bottom"}.issubset(edges):
-                        motion[bn]["sy"] = [(0.008, 2, math.pi / 2)]
-                elif m.get("parent") is None:
+                axes = m.get("effectScaleAxes", [])
+                if axes:
+                    # Cosine pulse from 1 to 1.016, pivoted at the source frame edge.
+                    motion[bn] = {axis: [(0.008, 2, math.pi / 2)] for axis in axes}
+                elif m.get("effectDriftMarginPx", 0) > 2:
                     motion[bn] = {"tx": terms((1.6, 1, .35)), "ty": terms((2.4, 1, .20))}
-                else:
-                    pulse = [(0.006, 2, math.pi / 2)]
-                    motion[bn] = {"sx": pulse, "sy": pulse}
                 continue
             if role == "pet" and m.get("parent") is None:
                 motion[bn] = {"ty": terms((1.6, 3, .65))}
@@ -899,8 +892,11 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
             amp = max(target * min(1.0, scale), ROLE_SWAY_FLOOR_DEG.get(role, .30))
         if bn in anchored_ancestors:
             if m.get("parent") is None:
-                ty_amp = min(1.85 * factor, 0.012 * body_h)
-                motion[bn] = {"ty": [(-ty_amp, 3, math.pi / 2)]}
+                if rig["moduleContract"].get("generalRig") and rig.get("pose_type") == "grounded":
+                    motion[bn] = {"rotate": terms((.15, 3, 0.0))}
+                else:
+                    ty_amp = min(1.85 * factor, 0.012 * body_h)
+                    motion[bn] = {"ty": [(-ty_amp, 3, math.pi / 2)]}
             continue
         is_grounded = rig.get("pose_type") == "grounded"
         if family == "torso" and profile == "breath" and m.get("parent") is not None:
@@ -1020,11 +1016,43 @@ def preflight_module_motion(skeleton: dict, rig: dict, *, duration: float) -> di
     from src.render.spine_runtime import Skeleton
     sk = Skeleton(skeleton)
     max_error = 0.0
-    if not sk.ik:
+    contract = rig.get("moduleContract", {})
+    planted, legs = set(), set()
+    if contract.get("generalRig") and rig.get("pose_type") == "grounded":
+        anchored = {bone for constraint in sk.ik for bone in constraint["bones"]}
+        targets = {constraint["target"] for constraint in sk.ik}
+        for module in contract["modules"]:
+            role, bone = module["role"], module["bone"]
+            if role not in ("upper_leg", "lower_leg", "leg", "foot", "lower_body"):
+                continue
+            if (role == "lower_body" and module["motionProfile"] == "static") or (role == "foot" and bone in targets):
+                planted.add(bone)
+            elif bone in anchored and role in ("upper_leg", "lower_leg", "leg"):
+                legs.add(bone)
+            else:
+                error = VisionReviewRequired("站地腿部缺少固定足锚：" + module["id"])
+                error.code = "GROUNDED_LEG_UNANCHORED"
+                raise error
+    if not (sk.ik or planted):
         return {"sampleCount":0, "rigidAnchorMaxDriftPx":0.0, "stretchAllowed":False}
+    sk.apply("idle", 0.)
+    fixed_world = {name: sk.by_name[name].matrix().copy() for name in planted}
+    rest_angle = {name: math.atan2(sk.by_name[name].c, sk.by_name[name].a) for name in legs}
     times = np.linspace(0.0, duration, 129)
     for time in times:
         sk.apply("idle", float(time))
+        for name, setup in fixed_world.items():
+            if np.max(np.abs(sk.by_name[name].matrix() - setup)) > .01:
+                error = VisionReviewRequired("站地足部或固定下身产生位移：" + name)
+                error.code = "GROUNDED_SUPPORT_DRIFT"
+                raise error
+        for name, setup in rest_angle.items():
+            bone = sk.by_name[name]
+            degrees = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - setup), 360.))
+            if degrees > 2.:
+                error = VisionReviewRequired("站地腿部转角超过 2°：" + name)
+                error.code = "GROUNDED_LEG_ROTATION"
+                raise error
         for constraint in sk.ik:
             target = sk.by_name[constraint["target"]]
             end = sk.by_name[constraint["bones"][-1]].tip_world()
