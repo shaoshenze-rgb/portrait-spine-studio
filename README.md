@@ -20,7 +20,7 @@ python3 bin/start-studio.py --port 8765 --no-open
 python3 scripts/canvas_to_spine.py --parts-dir <parts目录> --plan <plan.json> --character <角色标识> --out-dir <新输出目录> --evidence-root <任务根> --cleanup --fps 30
 ```
 
-默认直接保留 PSD 原层，合画主体用 `scripts/split_local_body.py` 沿真实边缘细拆，无 PSD 的不透明图用 `scripts/local_matte.py`。画布只在用户点名某张调整时使用，回件仍经 `scripts/canvas_handoff.py import-layers` 验证。完整流程与验收见[使用指南](docs/usage.md)。
+通用流程优先保留可用的 PSD 原层。只有合成图时，经用户授权后默认用画布 AI 拆层，回件通过 `scripts/canvas_handoff.py import-layers` 验证。无 PSD 且不透明的输入先用 `scripts/local_matte.py` 抠底。本机几何细拆入口保留供历史任务复现和明确指定的例外使用。完整流程与验收见[使用指南](docs/usage.md)。
 
 ## 文件夹批量处理与真 4K 统一导出
 

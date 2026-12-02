@@ -3,6 +3,23 @@ import numpy as np
 from src.pipeline.canvas_layer_cleanup import clean_layer,cleanup_layers,check_missing_original_regions,dilate
 
 class CanvasCleanupTests(unittest.TestCase):
+    def test_general_repairs_visible_pinholes_and_leaves_large_holes_for_canvas(self):
+        from src.pipeline.canvas_layer_cleanup import repair_small_layer_holes
+
+        original = np.zeros((24, 24, 4), np.uint8)
+        original[2:22, 2:22] = (20, 60, 100, 255)
+        rgba = original.copy()
+        rgba[4, 4] = 0
+        rgba[8:13, 8:13] = 0
+        rgba[20, 20] = 0
+        original[20, 20] = 0
+        layer = {'id': 'body', 'rgba': rgba, 'role': 'torso', 'enabled': True}
+        repairs = repair_small_layer_holes([layer], original)
+        self.assertEqual({entry['action'] for entry in repairs}, {'original_pixels', 'canvas_patch_review'})
+        np.testing.assert_array_equal(rgba[4, 4], original[4, 4])
+        self.assertFalse(rgba[8:13, 8:13, 3].any())
+        self.assertEqual(rgba[20, 20, 3], 0)
+
     def test_outside_and_background_holes_removed_hidden_interior_kept(self):
         original=np.zeros((80,80,4),np.uint8);original[10:70,10:70]=[20,30,40,255];original[30:40,30:40]=0
         layer=np.full_like(original,255);clean,stats=clean_layer(layer,original)

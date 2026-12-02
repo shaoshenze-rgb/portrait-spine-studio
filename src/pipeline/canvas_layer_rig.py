@@ -22,6 +22,20 @@ from src.studio.vision_schema import VisionReviewRequired, rasterize_polygons
 from .canvas_layer_parts import read_material_crop_mask
 from .module_rig import (_bone, _topological, _validate_rig_mask_placement, smooth_sharp_centerline, validate_module_rig_spec)
 
+PART_CLASSES = {
+    'hardware': '硬件', 'regular': '常规部件', 'soft': '软组织', 'effect': '特效',
+}
+
+
+def classify_part(role, motion_type):
+    if role == 'effect_group':
+        return 'effect'
+    if role in ('weapon', 'armor', 'prop', 'pet'):
+        return 'hardware'
+    if motion_type == 'soft':
+        return 'soft'
+    return 'regular'
+
 
 def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
                                   character="canvas_layers", strict_placement=True, motion_floor_required=False):
@@ -30,9 +44,13 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
     advisory_notes = {}
     placement_warnings = []
     allowed = {'pose_type', 'anatomy', 'modules', 'connections', 'uncertainties',
-               'occlusions', 'input_issues', 'boundary_refinements', 'plan_mode', 'motion_tuning_evidence'}
+               'occlusions', 'input_issues', 'boundary_refinements', 'plan_mode', 'motion_tuning_evidence',
+               'general_rig'}
     if not isinstance(plan, dict) or set(plan) - allowed:
         raise ValueError('Canvas binding plan contains unsupported fields')
+    general_rig = plan.get('general_rig', False)
+    if type(general_rig) is not bool:
+        raise ValueError('general_rig must be a boolean')
     # Strict callers keep their original rejection behavior. Preview callers
     # retain declarations as advisories without executing completion requests.
     if not isinstance(plan.get('occlusions', []), list):
@@ -191,9 +209,17 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
     chains, skin, projection, centerline_warnings = {}, {}, [], []
     for m in modules:
         mid, driver = m['id'], _bone(m['id']); pos = point(m['pivot']); soft = []
-        bones.append({'name': driver, 'parent': _bone(m['parent']) if m['parent'] else 'root',
+        category = classify_part(m['role'], m['motion_type'])
+        mask = module_masks[mid]
+        edges = ([name for name, line in (
+            ('left', mask[:, 0]), ('right', mask[:, -1]), ('top', mask[0]), ('bottom', mask[-1])
+        ) if line.any()] if general_rig and category == 'effect' else [])
+        if edges:
+            pos = [0. if 'left' in edges else float(w) if 'right' in edges else pos[0],
+                   0. if 'top' in edges else float(h) if 'bottom' in edges else pos[1]]
+        bones.append({'name': driver, 'parent': _bone(m['parent']) if m['parent'] and not edges else 'root',
                       'pos': pos, 'role': m['role']})
-        if m['motion_type'] == 'soft':
+        if m['motion_type'] == 'soft' and not (general_rig and category == 'effect'):
             cname = 'bend_'+mid; pts = [point(p) for p in m['centerline']]
             pts, kink_warn = smooth_sharp_centerline(pts)
             if kink_warn is not None:
@@ -205,7 +231,8 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
             item = ({'type': 'mesh', 'recipe': 'chain', 'chain': 'bend_'+mid,
                      'cell': max(8, min(24, round(body_h/80)))} if soft else {'type': 'region', 'bone': driver})
             skin[name] = {**item, 'module_id': mid, 'piece_id': name, 'semantic_role': m['role']}
-        row = {'id': mid, 'role': m['role'], 'shape': 'soft' if m['motion_type'] == 'soft' else 'rigid', 'parent': m['parent'],
+        row = {'id': mid, 'role': m['role'], 'shape': 'soft' if soft else 'rigid',
+               'parent': None if edges else m['parent'],
                'bone': driver, 'pivot': pos, 'pieces': names, 'visibleMasks': [paths[n] for n in names],
                'maskSemantics': 'independent_layer_support_not_exclusive_source_ownership',
                'motion': 'static' if m['motion_type'] == 'static' else 'required', 'motionProfile': m['motion'], 'motionType': m['motion_type'],
@@ -214,7 +241,10 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         label = labels.get(mid)
         if isinstance(label, str) and label.strip(): row['label'] = label.strip()[:60]
         if soft: row['centerline'] = [point(p) for p in m['centerline']]
-        if m.get('locked_root'): row['lockedRoot'] = True
+        if m.get('locked_root') and soft: row['lockedRoot'] = True
+        if general_rig:
+            row['partClass'] = category
+            row['frameEdges'] = edges
         projection.append(row)
     contacts, ik = [], []
     by_bone = {b["name"]: b for b in bones}
@@ -242,6 +272,8 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         'partsJsonSHA256': hashlib.sha256(manifest_bytes).hexdigest(),
         'semanticFidelity': 'pending_original_art_and_full_loop_review',
         'advisoryNotes': advisory_notes}
+    if general_rig:
+        projected['generalRig'] = True
     rig = {'character': character, 'duration': 8., 'fps': 30, 'key_step': .125,
            'origin': [w/2., float(h)], 'body_height_px': body_h, 'pose_type': contract['pose_type'],
            'bones': bones, 'chains': chains, 'skin': skin, 'ik': ik,

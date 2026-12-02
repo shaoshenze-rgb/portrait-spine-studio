@@ -16,6 +16,25 @@ def review_gates(diagnostics):
             'independent_motion': type(count) is int and count >= MIN_REVIEW_MOTION_GROUPS}
 
 
+def general_rig_review_gates(diagnostics, *, grip_failures):
+    gates = review_gates(diagnostics)
+    if grip_failures:
+        gates['independent_motion'] = False
+    dynamic = diagnostics['dynamic_checks']
+    pressure = primary_pressure_status(diagnostics.get('exposure_stress'))
+    issues = {'local_layer_pixel_bleed', 'separated_soft_islands', 'duplicate_layer_silhouette'}
+    warnings = diagnostics['cleanup'].get('warnings', [])
+    gates.update(
+        no_gaps=False if dynamic['new_gap']['area_px'] or pressure == 'fail' else None,
+        no_deformation=dynamic['rigid_max_singular_deviation'] < 1e-5,
+        one_object_per_part=False if any(warning.get('code') in issues for warning in warnings) else None,
+        # Boundary anchoring constrains motion. It cannot tell an authored hard edge
+        # from a visible crop inside the picture, which both reviewers inspect.
+        no_visible_effect_cut=None,
+    )
+    return gates
+
+
 def review_warnings(diagnostics):
     motion = diagnostics.get('motion_floor') or {}
     lines = []

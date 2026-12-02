@@ -386,6 +386,7 @@ export class Spine42Skeleton {
       this.bones[i].setup();
     }
     this.deform.clear();
+    this.slotAlpha = new Map();
   }
 
   /**
@@ -494,6 +495,11 @@ export class Spine42Skeleton {
       }
     }
 
+    for (const [slot, timelines] of Object.entries(anim.slots ?? {})) {
+      if (timelines.alpha?.length) {
+        this.slotAlpha.set(slot, sampleTimeline(timelines.alpha, evalT, ['value'], [1])[0]);
+      }
+    }
     const animAtts = anim.attachments ?? {};
     for (const skinName of Object.keys(animAtts)) {
       const slots = animAtts[skinName];
@@ -843,6 +849,7 @@ export class Spine42Skeleton {
 
     return {
       slotName: slot.name,
+      opacity: this.slotAlpha.get(slot.name) ?? 1,
       boneName: slot.bone,
       attachmentName: geom.attachmentName,
       attachment: geom.attachment,

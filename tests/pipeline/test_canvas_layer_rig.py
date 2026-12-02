@@ -58,6 +58,59 @@ class CanvasLayerRigTests(unittest.TestCase):
     def compile(self, plan=None):
         return compile_canvas_layer_bindings(self.parts, plan or self.plan, self.root/'binding', evidence_root=self.root)
 
+    def test_general_effect_stays_on_edge_and_pulses_in_native_render(self):
+        parts_path = self.parts/'parts.json'
+        manifest = json.loads(parts_path.read_bytes())
+        from src.pipeline.canvas_layer_cleanup import _read_cleanup_layer
+        material = {'version': 1, 'material_mode': 'canvas_layers',
+                    'source_image': manifest['originalSource'], 'source_sha256': manifest['originalSourceSHA256'],
+                    'image_size': manifest['canvas'], 'pieces': []}
+        for part in manifest['parts']:
+            name = part['name']
+            rgba = _read_cleanup_layer(part, manifest['canvas'], self.root)['rgba']
+            if name == 'flame':
+                rgba[28:60, 52:] = rgba[28:60, 51:52]
+            source = self.root / f'edge-{name}.png'
+            Image.fromarray(rgba).save(source)
+            provenance = dict(part['canvasLayer']['provenance'], result_asset_sha256=sha(source))
+            material['pieces'].append({'id': name, 'module_id': part['moduleId'], 'kind': part['kind'],
+                'parent': part['parent'], 'pivot': part['pivot'], 'draw_order': part['drawOrder'],
+                'image': str(source), 'sha256': sha(source), 'provenance': provenance})
+        self.parts = self.root/'edge-parts'
+        materialize_canvas_layer_parts(material, self.parts, evidence_root=self.root)
+        spec = self.compile(dict(self.plan, general_rig=True))
+        module = next(row for row in spec['moduleContract']['modules'] if row['id'] == 'flame')
+        self.assertEqual(module['frameEdges'], ['right'])
+        self.assertIsNone(module['parent'])
+        build_rig(self.parts, spec, self.root/'rig')
+        renderer = SpineRenderer(self.root/'rig')
+        timeline = renderer.sk.json['animations']['idle']['bones'][module['bone']]
+        self.assertEqual(set(timeline), {'scale'})
+        initial = renderer.frame(0, slot_names={'flame'})
+        pulsed = renderer.frame(2, slot_names={'flame'})
+        self.assertLess(pulsed[42, -1, 3], initial[42, -1, 3])
+        self.assertGreater(pulsed[42, -1, 3], 0)
+        np.testing.assert_array_equal(renderer.frame(8, slot_names={'flame'}), initial)
+
+    def test_general_hardware_rejects_combined_ancestor_rotation_after_bake(self):
+        from src.studio.vision_schema import VisionReviewRequired
+
+        spec = self.compile(dict(self.plan, general_rig=True))
+        modules = {row['id']: row for row in spec['moduleContract']['modules']}
+        modules['head']['partClass'] = 'hardware'
+        motion = {
+            modules['body']['bone']: {'rotate': [(1.2, 1, 0.)]},
+            modules['head']['bone']: {'rotate': [(.9, 1, 0.)]},
+        }
+        with patch('src.pipeline.module_rig.resolve_module_motion', return_value=motion):
+            with self.assertRaises(VisionReviewRequired) as failure:
+                build_rig(self.parts, spec, self.root/'rig')
+        self.assertEqual(failure.exception.code, 'HARDWARE_WORLD_ROTATION')
+        self.assertAlmostEqual(failure.exception.details['violations'][0]['degrees'], 2.1, places=3)
+        motion[modules['body']['bone']]['rotate'] = [(1., 1, 0.)]
+        with patch('src.pipeline.module_rig.resolve_module_motion', return_value=motion):
+            self.assertTrue(Path(build_rig(self.parts, spec, self.root/'fixed-rig')['spine_path']).is_file())
+
     def test_hidden_backing_cli_reads_real_binding_and_writes_post_checks(self):
         parts_path = self.parts/'parts.json'
         parts = json.loads(parts_path.read_bytes())

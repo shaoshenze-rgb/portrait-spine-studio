@@ -726,7 +726,7 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
     for t in times:
         renderer.pose(t)
         for m in modules:
-            if m.get('shape')=='rigid':
+            if m.get('shape')=='rigid' and m.get('partClass') != 'effect':
                 matrix=renderer.sk.by_name[m['bone']].matrix()[:,:2]
                 rigid_error=max(rigid_error,float(np.abs(np.linalg.svd(matrix,compute_uv=False)-1).max()))
     report['rigid_max_singular_deviation']=rigid_error

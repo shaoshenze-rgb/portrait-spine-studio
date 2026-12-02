@@ -44,6 +44,11 @@ def main(argv=None) -> int:
     canvas.add_argument('--plan', required=True, type=Path)
     canvas.add_argument('--cleanup', action='store_true')
     canvas.add_argument('--wait-if-busy', action='store_true', help='若 Studio 正忙则排队等待而不立即报 busy')
+    canvas.add_argument('--repair-action', choices=['local_repair', 'canvas_patch', 'resplit'])
+    canvas.add_argument('--repair-note')
+    selfcheck = sub.add_parser('general-rig-selfcheck', help='保存当前通用拆绑预览的实际复核记录')
+    selfcheck.add_argument('--job', required=True)
+    selfcheck.add_argument('--evidence', required=True, type=Path)
     generate = sub.add_parser('generate', help='确认已有绑定后生成动画；仅在本次任务已授权验收时使用')
     generate.add_argument('--job', required=True)
     generate.add_argument('--module-review', required=True, type=Path, help='实际查看当前原图及每个完整模块后的观察JSON，绑定确认与语义复核一次提交')
@@ -98,7 +103,11 @@ def main(argv=None) -> int:
         elif args.command == 'apply-canvas':
             output = request('/api/jobs/' + args.job + '/apply-canvas-layers', {
                 'parts_dir': str(args.parts_dir.resolve()), 'plan': str(args.plan.resolve()),
-                'cleanup': args.cleanup, 'wait_if_busy': args.wait_if_busy})
+                'cleanup': args.cleanup, 'wait_if_busy': args.wait_if_busy,
+                'repair_action': args.repair_action, 'repair_note': args.repair_note})
+        elif args.command == 'general-rig-selfcheck':
+            output = request('/api/jobs/' + args.job + '/general-rig-selfcheck',
+                             json.loads(args.evidence.read_text(encoding='utf-8')))
         elif args.command == 'generate':
             output = request('/api/jobs/' + args.job + '/confirm-rig',
                              {'module_review': json.loads(args.module_review.read_text(encoding='utf-8'))})

@@ -861,6 +861,25 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
     motion = {}
     for m in modules:
         bn, role, profile = m["bone"], m["role"], m["motionProfile"]
+        if rig["moduleContract"].get("generalRig") and profile != "static":
+            edges = m.get("frameEdges", [])
+            if m.get("partClass") == "effect":
+                if edges:
+                    # Start at the original size and only expand from the clipped edge.
+                    motion[bn] = {}
+                    if not {"left", "right"}.issubset(edges):
+                        motion[bn]["sx"] = [(0.008, 2, math.pi / 2)]
+                    if not {"top", "bottom"}.issubset(edges):
+                        motion[bn]["sy"] = [(0.008, 2, math.pi / 2)]
+                elif m.get("parent") is None:
+                    motion[bn] = {"tx": terms((1.6, 1, .35)), "ty": terms((2.4, 1, .20))}
+                else:
+                    pulse = [(0.006, 2, math.pi / 2)]
+                    motion[bn] = {"sx": pulse, "sy": pulse}
+                continue
+            if role == "pet" and m.get("parent") is None:
+                motion[bn] = {"ty": terms((1.6, 3, .65))}
+                continue
         if profile in ("static", "follow") or bn in ik_bones:
             continue
         family = _motion_family(role)

@@ -26,10 +26,11 @@ void main() {
 const FRAG_SRC = `#version 300 es
 precision highp float;
 uniform sampler2D uTex;
+uniform float uOpacity;
 in vec2 vUv;
 out vec4 outColor;
 void main() {
-  outColor = texture(uTex, vUv);
+  outColor = texture(uTex, vUv) * uOpacity;
 }
 `;
 
@@ -157,6 +158,7 @@ export class SpineCanvasRenderer {
       this._glUniformCanvasSize = gl.getUniformLocation(prog, 'uCanvasSize');
       this._glUniformOrigin = gl.getUniformLocation(prog, 'uCanvasOrigin');
       this._glUniformTex = gl.getUniformLocation(prog, 'uTex');
+      this._glUniformOpacity = gl.getUniformLocation(prog, 'uOpacity');
       this.backend = 'webgl2';
       if (this.webglSurface) {
         glCanvas.className = 'cw-webgl-art';
@@ -391,6 +393,7 @@ export class SpineCanvasRenderer {
       mesh.coordinates.set(geom.vertices);
       gl.bindVertexArray(mesh.vao);
       gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform1f(this._glUniformOpacity, geom.opacity ?? 1);
       gl.bindBuffer(gl.ARRAY_BUFFER, mesh.position);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, mesh.coordinates);
       gl.drawElements(gl.TRIANGLES, geom.triangles.length, gl.UNSIGNED_INT, 0);
@@ -440,6 +443,7 @@ export class SpineCanvasRenderer {
       const iw = img.naturalWidth || img.width;
       const ih = img.naturalHeight || img.height;
       if (!iw || !ih) continue;
+      ctx.globalAlpha = geom.opacity ?? 1;
 
       const verts = geom.vertices;
       const uvs = geom.uvs;

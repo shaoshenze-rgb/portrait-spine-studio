@@ -28,6 +28,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         (self.parts/'parts.json').write_text(json.dumps(manifest));self.source=source
         self.planpath=self.root/'plan.json';self.planpath.write_text(json.dumps(self.plan))
         manager=StudioJobManager(self.root/'studio')
+        self.manager = manager
         self.server=create_studio_server(host='127.0.0.1',port=0,work_dir=self.root/'studio',manager=manager)
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
         self.addCleanup(self.close)
@@ -45,6 +46,125 @@ class CanvasStudioFlowTests(unittest.TestCase):
         status, job = self.post(path + '/apply-canvas-layers', config)
         self.assertEqual(status, 200, job)
         return path, config, job
+
+    def passing_general_diagnostics(self, job):
+        from src.gates.human_preview import general_rig_review_gates
+
+        diagnostics = job['canvas_diagnostics']
+        diagnostics['motion_floor'] = {'independent_motion_groups': {'review_moving_count': 2}}
+        diagnostics['dynamic_checks']['new_gap']['area_px'] = 0
+        diagnostics['dynamic_checks']['rigid_max_singular_deviation'] = 0.
+        diagnostics['exposure_stress'] = {'status': 'pass'}
+        diagnostics['cleanup']['warnings'] = []
+        machine = general_rig_review_gates(diagnostics, grip_failures=[])
+        diagnostics['general_rig_gates'] = machine
+        return diagnostics
+
+    def general_review_payload(self, job, role, reviewer, gates=None):
+        machine = job['canvas_diagnostics']['general_rig_gates']
+        return {'expected_rig_version': job['rig_build_count'], 'role': role, 'reviewer': reviewer,
+                'frames': list(range(8)), 'full_loop_observed': True, 'seams_at_100_percent': True,
+                'gates': {**{key: True for key, value in machine.items() if value is None}, **(gates or {})}}
+
+    def test_general_review_requires_two_people_and_invalidates_old_revision(self):
+        from src.gates.human_preview import general_rig_review_gates
+
+        path, _, preview = self.preview_fixture()
+        job = self.manager._jobs[preview['job_id']]
+        diagnostics = self.passing_general_diagnostics(job)
+        machine = diagnostics['general_rig_gates']
+        self.assertEqual(machine, {'original_rest': True, 'independent_motion': True, 'no_gaps': None,
+                                  'no_deformation': True, 'one_object_per_part': None, 'no_visible_effect_cut': None})
+        endpoint = path + '/general-rig-selfcheck'
+        payload = self.general_review_payload(job, 'executor', 'Ana')
+        status, result = self.post(endpoint, payload)
+        self.assertEqual(status, 200, result)
+        self.assertFalse(result['human_preview']['passed'])
+        self.assertIsNone(result['human_preview']['gates']['no_gaps'])
+        self.assertEqual(self.post(endpoint, {**payload, 'role': 'lead', 'reviewer': ' ANA '})[0], 400)
+        lead = {**payload, 'role': 'lead', 'reviewer': 'Bo', 'frames': list(range(8, 16))}
+        status, result = self.post(endpoint, lead)
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result['human_preview']['passed'])
+        evidence = job['general_rig_selfcheck']['reviews']
+        self.assertEqual(evidence['lead']['frames'], lead['frames'])
+        self.assertTrue(evidence['executor']['full_loop_observed'])
+        diagnostics['dynamic_checks']['new_gap']['area_px'] = 7
+        machine = general_rig_review_gates(diagnostics, grip_failures=[])
+        self.assertIs(machine['no_gaps'], False)
+        diagnostics['general_rig_gates'] = machine
+        self.assertFalse(self.manager._human_preview_result(job)['passed'])
+        self.assertEqual(self.post(endpoint, lead)[0], 400)
+        job['rig_build_count'] += 1
+        self.assertFalse(self.manager._human_preview_result(job)['passed'])
+        self.assertEqual(self.manager._human_preview_result(job)['review_roles'], [])
+        self.assertEqual(self.post(endpoint, lead)[0], 409)
+
+    def test_general_review_blocks_preview_and_lock_for_every_gate(self):
+        from src.gates.human_preview import general_rig_review_gates
+
+        cases = ('original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
+                 'one_object_per_part', 'no_visible_effect_cut')
+        for gate in cases:
+            with self.subTest(gate=gate):
+                path, _, preview = self.preview_fixture()
+                job = self.manager._jobs[preview['job_id']]
+                d = self.passing_general_diagnostics(job)
+                if gate == 'original_rest':
+                    d['original_rest_composite_diff']['maxRGBA'] = 20
+                elif gate == 'independent_motion':
+                    d['motion_floor']['independent_motion_groups']['review_moving_count'] = 1
+                elif gate == 'no_gaps':
+                    d['dynamic_checks']['new_gap']['area_px'] = 7
+                elif gate == 'no_deformation':
+                    d['dynamic_checks']['rigid_max_singular_deviation'] = .1
+                elif gate == 'one_object_per_part':
+                    d['cleanup']['warnings'].append({'code': 'separated_soft_islands'})
+                d['general_rig_gates'] = general_rig_review_gates(d, grip_failures=[])
+                endpoint = path + '/general-rig-selfcheck'
+                result = None
+                for role, name in (('executor', 'Ana'), ('lead', 'Bo')):
+                    observed = {gate: False} if role == 'executor' and gate == 'no_visible_effect_cut' else {}
+                    payload = self.general_review_payload(job, role, name, observed)
+                    payload['fix_note'] = '部件 flame，帧 8，截图 crop.png，修补边缘后重建'
+                    if gate == 'no_visible_effect_cut':
+                        incomplete = {key: value for key, value in payload['gates'].items()
+                                      if key != 'no_visible_effect_cut'}
+                        self.assertEqual(self.post(endpoint, {**payload, 'gates': incomplete})[0], 400)
+                    status, result = self.post(endpoint, payload)
+                    self.assertEqual(status, 200, result)
+                self.assertIs(result['human_preview']['gates'][gate], False)
+                self.assertFalse(result['human_preview']['passed'])
+                status, blocked = self.post(path + '/lock', {
+                    **HUMAN_APPROVAL, 'expected_rig_version': job['rig_build_count']})
+                self.assertEqual(status, 400, blocked)
+                self.assertIn('检查全部通过', blocked['message'])
+                self.assertFalse(job.get('locked', False))
+
+    def test_general_review_failure_cannot_be_overwritten_before_rebuild(self):
+        path, config, preview = self.preview_fixture()
+        job = self.manager._jobs[preview['job_id']]
+        self.passing_general_diagnostics(job)
+        endpoint = path + '/general-rig-selfcheck'
+        executor = self.general_review_payload(job, 'executor', 'Ana')
+        failed = {**executor, 'gates': {**executor['gates'], 'no_visible_effect_cut': False},
+                  'fix_note': 'flame 帧 8 有可见切口，查看 crop.png 并修正后重建。'}
+        self.assertEqual(self.post(endpoint, failed)[0], 200)
+        self.assertEqual(self.post(endpoint, executor)[0], 409)
+        lead = self.general_review_payload(job, 'lead', 'Bo')
+        status, reviewed = self.post(endpoint, lead)
+        self.assertEqual(status, 200, reviewed)
+        self.assertFalse(reviewed['human_preview']['passed'])
+        self.assertEqual(job['general_rig_selfcheck']['reviews']['executor']['fix_note'], failed['fix_note'])
+        status, rebuilt = self.post(path + '/apply-canvas-layers', config)
+        self.assertEqual(status, 200, rebuilt)
+        self.assertGreater(rebuilt['rig_build_count'], executor['expected_rig_version'])
+        self.passing_general_diagnostics(job)
+        self.assertFalse(self.manager._human_preview_result(job)['passed'])
+        for role, reviewer in (('executor', 'Ana'), ('lead', 'Bo')):
+            status, reviewed = self.post(endpoint, self.general_review_payload(job, role, reviewer))
+            self.assertEqual(status, 200, reviewed)
+        self.assertTrue(reviewed['human_preview']['passed'])
 
     def test_preview_accepts_local_layers_without_canvas_receipt_and_rejects_wrong_source_digest(self):
         manifest_path = self.parts / 'parts.json'

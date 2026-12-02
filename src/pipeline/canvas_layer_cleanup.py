@@ -348,6 +348,120 @@ def cleanup_layers(layers, original_rgba):
     return result,{'layers':metrics,'warnings':warnings,'missing_original_regions':regions},composite
 
 
+def repair_small_layer_holes(layers, original):
+    """Fill visible pinholes with original pixels; record larger holes for localized repair."""
+    import cv2
+
+    visible_alpha = np.zeros(original.shape[:2], dtype=bool)
+    for layer in layers:
+        if layer['enabled']:
+            visible_alpha |= layer['rgba'][..., 3] >= 40
+    source_opaque = original[..., 3] >= 180
+    small_area = max(9, round(original.shape[0] * original.shape[1] * 0.00001))
+    candidates = {}
+    claims = np.zeros(original.shape[:2], dtype=np.uint8)
+    for layer in layers:
+        if not layer['enabled'] or layer['role'] in ('effect_group', 'ground'):
+            continue
+        holes = (layer['rgba'][..., 3] < 40).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(holes, connectivity=4)
+        outside = set(np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1]))))
+        local = []
+        for index in range(1, count):
+            if index in outside:
+                continue
+            x, y, width, height, area = map(int, stats[index])
+            window = np.s_[y:y+height, x:x+width]
+            domain = (labels[window] == index) & source_opaque[window] & ~visible_alpha[window]
+            if domain.any():
+                local.append((window, domain, area, [x, y, x+width, y+height]))
+                claims[window] += domain
+        candidates[layer['id']] = local
+    repairs = []
+    for layer in layers:
+        for window, domain, area, box in candidates.get(layer['id'], []):
+            can_fill = area <= small_area and np.all(claims[window][domain] == 1)
+            if can_fill:
+                layer['rgba'][window][domain] = original[window][domain]
+            repairs.append({'layer': layer['id'], 'bbox': box, 'pixels': int(domain.sum()),
+                            'action': 'original_pixels' if can_fill else 'canvas_patch_review'})
+    return repairs
+
+
+def apply_object_masks(layers, masks, *, evidence_root):
+    """Apply disjoint object ownership masks supplied by visual analysis."""
+    by_id = {layer['id']: layer for layer in layers}
+    if not isinstance(masks, dict) or set(masks) - by_id.keys():
+        raise ValueError('Unknown object mask layer')
+    groups = {}
+    digests = {name: hashlib.sha256(layer['rgba']).hexdigest() for name, layer in by_id.items()}
+    for name, declaration in masks.items():
+        layer = by_id[name]
+        height, width = layer['rgba'].shape[:2]
+        _, digest, mask_rgba = read_evidence_rgba(declaration['image'], declaration['sha256'],
+                                                   (width, height), root=evidence_root)
+        mask = mask_rgba[..., 0] >= 128
+        raw = layer['rgba']
+        if not np.any(mask & (raw[..., 3] > 0)):
+            raise ValueError('Object mask has no pixels: ' + name)
+        groups.setdefault(digests[name], []).append((layer, mask, digest))
+    corrections = []
+    for raw_digest, group in groups.items():
+        occupied = group[0][0]['rgba'][..., 3] > 0
+        combined = np.zeros(occupied.shape, dtype=bool)
+        for _, mask, _ in group:
+            if np.any(combined & mask & occupied):
+                raise ValueError('Object masks overlap on source layer pixels')
+            combined |= mask
+        if np.any(occupied & ~combined):
+            raise ValueError('Object masks leave source layer pixels unassigned')
+        duplicate_names = {name for name, digest in digests.items() if digest == raw_digest}
+        if duplicate_names != {layer['id'] for layer, _, _ in group}:
+            raise ValueError('All copies of a mixed layer require object masks')
+        for layer, mask, digest in group:
+            layer['rgba'][~mask] = 0
+            corrections.append({'layer': layer['id'], 'mask_sha256': digest})
+    return corrections
+
+
+def merge_adjacent_fragments(layers, *, limit):
+    """Move small detached pieces only when exactly one other object borders the island."""
+    import cv2
+
+    surfaces = [layer for layer in layers if layer['enabled'] and layer['role'] not in ('effect_group', 'ground')]
+    islands = []
+    for source in surfaces:
+        support = (source['rgba'][..., 3] > 0).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(support, connectivity=8)
+        if count <= 2:
+            continue
+        main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        for index in range(1, count):
+            x, y, width, height, area = map(int, stats[index])
+            if index == main or area > limit:
+                continue
+            ys = slice(max(0, y-1), y+height+1)
+            xs = slice(max(0, x-1), x+width+1)
+            window = (ys, xs)
+            island = labels[window] == index
+            border = dilate(island, 1) & ~island
+            targets = []
+            for target in surfaces:
+                coverage = target['rgba'][window][..., 3] > 0
+                if target is not source and (coverage & border).sum() >= 2 and not (coverage & island).any():
+                    targets.append(target)
+            if len(targets) == 1:
+                islands.append((source, targets[0], window, island, area))
+    merged = []
+    for source, target, window, island, area in islands:
+        if (target['rgba'][window][..., 3][island] > 0).any():
+            continue
+        target['rgba'][window][island] = source['rgba'][window][island]
+        source['rgba'][window][island] = 0
+        merged.append({'from': source['id'], 'to': target['id'], 'pixels': area})
+    return merged
+
+
 def _body_envelope(mask):
     """Conservative interior envelope; omit exclusions apply only outside it."""
     points=[]
@@ -788,12 +902,22 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
         entries[name]=part
     if set(overrides)-set(entries):raise ValueError('Unknown layer')
     for m in plan['modules']:m.pop('effect_mode',None)
+    general = plan.get('general_rig') is True
+    masks = plan.pop('object_masks', {}) if general else {}
+    if general and (source_policy['local_layers'] or source_policy['sibling_transfer_layers']):
+        raise InvalidMaterialSourceError('通用拆绑只接受 PSD 原层或具有真实回执的画布图层。')
+    corrections = apply_object_masks(layers, masks, evidence_root=evidence_root) if masks else []
     if cleanup:layers,report,composite=cleanup_layers(layers,original)
     else:
         for layer in layers:layer['enabled'] &= layer['effect_mode']!='omit'
         report={'layers':{},'warnings':inspect_local_layer_warnings(layers,original)}
     recovery_ignore=np.zeros(original.shape[:2],bool)
-    if cleanup and recover_missing:
+    if cleanup and general:
+        report['object_masks'] = corrections
+        report['merged_fragments'] = merge_adjacent_fragments(
+            layers, limit=max(4, round(np.count_nonzero(original[..., 3]) * .0001)))
+        report['hole_repairs'] = repair_small_layer_holes(layers, original)
+    elif cleanup and recover_missing:
         layers,recovery,composite=recover_missing_body_from_original(layers,original)
         recovery_ignore=recovery.pop('_ignore_mask');report.update(recovery)
     out=Path(out_dir).resolve();out.relative_to(Path(evidence_root).resolve());out.mkdir(parents=True,exist_ok=False)

@@ -1,6 +1,10 @@
 # Portrait Spine Studio 使用指南
 
-默认主链是启动 Studio → 准备透明原图 → 保留 PSD 原层、本机细拆 → 满幅检测后补遮挡背面 → 动作与接缝检查 → Studio 预览和人工审核。画布不参与默认流程。交付应包含任务页和预览证据；[验收状态](acceptance-summary.md)区分代表图通过与待验证内容。
+通用拆绑从透明原图开始。有可用 PSD 原层就保留原层，合成图在用户授权后用画布 AI 拆层。完成图层对齐、清理和遮挡补画后，生成 Studio 预览并复核整个循环。历史任务的本机细拆入口仍可用于复现。交付应包含任务页和预览证据。[验收状态](acceptance-summary.md)记录已验证的代表图。
+
+通用预览计划写入 `"general_rig": true`。混层以同一真实画布图层声明多个物件，并在 `object_masks` 中按分件 ID 提供全幅 RGBA 二值掩码的 `image` 和 `sha256`。原层的非透明像素必须恰好被一个掩码覆盖。局部修补证据见清理报告，每次 Studio 重跑填写 `--repair-action local_repair|canvas_patch|resplit` 和 `--repair-note`。
+
+执行方与 lead 分别复核当前版本，各用 `scripts/portrait_task.py general-rig-selfcheck --job … --evidence …` 提交一份记录。两份 JSON 的 `role` 分别是 `executor`、`lead`，各填实际 `reviewer`，同一人名不能提交两个角色。每份还要提供 `expected_rig_version`、至少八个不同的 0 起始 `frames`、`full_loop_observed: true`、`seams_at_100_percent: true`，以及 `gates` 中待复核项的布尔结果。碰边特效的可见切口由两人各自看完整段后明确填写 `no_visible_effect_cut`。机器可以约束边缘锚点，但无法可靠区分原画硬边与移进画面内的切口。发现问题时可把机器通过项补记为失败，并在 `fix_note` 写明部件、帧号、放大图和处理建议。任一复核失败后，该版本持续被拦截，须重建并重新提交两份记录。两份同版记录齐全且六项均通过后，才进入用户审核。Studio 的分件下拉菜单记录分类修正，打回时附在备注里。
 
 ## 启动和准备
 
@@ -18,11 +22,11 @@ python3 scripts/portrait_task.py prepare --image <透明原图.png> --preset agi
 
 ## 原层提取和本机分层
 
-从 PSD 保留已分开的附件、身体部位和效果；合画主体或扁平图用 `scripts/split_local_body.py` 沿真实边缘分层。`material.json` 中如实写 `local-direct-split`、源与结果摘要、变换和 `local_derivation`，不需要画布回执。缺底只尝试合法重叠同步，仍不通过即进单独调整清单。
+从 PSD 保留已分开的附件、身体部位和效果。只有合成图时，默认在获授权后调用 `canvas_split_layers`，再按下节读取回件并对齐。本机 `scripts/split_local_body.py` 用于历史复现或明确指定的例外，其 `material.json` 记录 `local-direct-split`、源与结果摘要、变换和 `local_derivation`。
 
-## 附加：用户点名的单张画布调整
+## 画布拆层与单张调整
 
-只有用户在本窗口明确触发单张画布调整时才使用。调用前先无参调 `canvas_selection` 确认面板就绪；遇 `REFERENCE_LIBRARY_CHANGED` 核对后重试一次放图，绝不读取画布旧选中节点。
+只有合成图的通用拆层按用户在本任务授权的范围执行。单张额外调整由用户点名。调用前先无参调 `canvas_selection` 确认面板就绪。遇 `REFERENCE_LIBRARY_CHANGED`，核对后最多重试一次放图。
 
 ### Canvas交接细节
 
@@ -144,7 +148,7 @@ export_default_package(".studio-work/task/preview/rig", ".studio-work/task/final
 > **零残次品基础规范（永久生效 · 出品必可用）**：
 > 1. 同目录存在 `.psd` 的不透明立绘，一律优先关背景层提取原画无损透明底（无 PSD 时自动清理封闭洞内纯色底，禁止残留死灰洞/截断特效）。
 > 2. 不用大致的多边形批量代替逐张语义分层；细拆后可见原像素必须全部有唯一归属，单块超过可见主体的 0.5% 不自动分配。补背面只使用满幅缺口及其少量余量。
-> 3. P4 10–31 待审只拦原画静帧不一致（8 位预乘 RGBA 最大差 >2 或 `pixelsOver2 != 0`），或不到两个头／手臂／软组织／武器独立运动组。100% 接缝、重影、动作基准、R2 覆盖、串层和断岛照常计算并列在角色旁。
+> 3. P4 历史计划按原画静帧和独立运动组两项门槛复现。通用拆绑增加整段无裂缝、硬件与常规部件保形、部件纯净、特效无可见切口四项门槛。后四项结合机器诊断及当前版本全段观察。
 > 4. 每张跑一遍，硬门失败附图；本批超过 11 张硬门失败才停止。待审显示「已跑完，待用户审核」，不代表人工签收。
 
 支持直接传入包含 20–30 张立绘的本地文件夹路径，默认输入保留 `4096px` 4K 原图清晰度（`portrait_task.py prepare` 与 `batch_portrait.py init` 均默认 `--max-long-edge 4096`），`build_rig` 与 `split_local_body.py` 同步按 4K 分辨率等比缩放动作幅度和垫边宽度。

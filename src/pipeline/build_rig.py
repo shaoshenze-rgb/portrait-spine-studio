@@ -26,6 +26,33 @@ from .presets import DEFAULT_DURATION, DEFAULT_FPS, DEFAULT_KEY_STEP, get_preset
 SPINE_VERSION = "4.2.43"
 REVISION = "portrait-spine-studio-v1"
 PAD = 4
+HARDWARE_WORLD_LIMIT_DEG = 2.0
+
+
+def hardware_world_violations(skeleton, contract, duration, fps):
+    """Check baked world angles, including the ancestors and both grip drivers."""
+    modules = {row["id"]: row for row in contract["modules"]}
+    controlled = {row["id"] for row in modules.values() if row.get("partClass") == "hardware"}
+    for contact in contract.get("contacts", []):
+        if contact["type"] in ("grip", "secondary_grip"):
+            controlled.update((contact["a"]["module"], contact["b"]["module"]))
+    if not controlled:
+        return []
+    runtime = Skeleton(skeleton)
+    targets = {mid: runtime.by_name[modules[mid]["bone"]] for mid in sorted(controlled)}
+    runtime.apply("idle", 0.)
+    rest = {mid: math.atan2(bone.c, bone.a) for mid, bone in targets.items()}
+    peaks = {}
+    # Check the timeline between output frames as well as the rendered frame poses.
+    for index in range(1, math.ceil(duration * fps * 4) + 1):
+        time = min(duration, index / (fps * 4))
+        runtime.apply("idle", time)
+        for mid, bone in targets.items():
+            angle = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - rest[mid]), 360.))
+            if angle > HARDWARE_WORLD_LIMIT_DEG + 1e-6 and angle > peaks.get(mid, (0., 0.))[0]:
+                peaks[mid] = (angle, time)
+    return [{"module": mid, "degrees": round(angle, 6), "time": time}
+            for mid, (angle, time) in peaks.items()]
 
 
 def smoothstep(a: float, b: float, v: np.ndarray) -> np.ndarray:
@@ -694,6 +721,19 @@ def build_rig(
         if module_contract:
             from .module_rig import resolve_module_motion
             motion = resolve_module_motion(rig_spec, preset, duration=duration)
+            if module_contract.get("generalRig"):
+                by_id = {module["id"]: module for module in module_contract["modules"]}
+                hardware = {module["bone"] for module in by_id.values()
+                            if module.get("partClass") == "hardware"}
+                for module in by_id.values():
+                    if module["role"] == "weapon" and module.get("parent") in by_id:
+                        hardware.add(by_id[module["parent"]]["bone"])
+                for bone in hardware:
+                    rotation = motion.get(bone, {}).get("rotate", [])
+                    bound = 2 * gain * sum(abs(amplitude) for amplitude, _, _ in rotation)
+                    if bound > HARDWARE_WORLD_LIMIT_DEG:
+                        motion[bone]["rotate"] = [(amplitude * HARDWARE_WORLD_LIMIT_DEG / bound, harmonic, phase)
+                                                   for amplitude, harmonic, phase in rotation]
         else:
             motion = resolve_preset_motion(
                 preset, bone_names=[b.name for b in sk.bones], chains=chains_bones_map,
@@ -735,6 +775,20 @@ def build_rig(
                 anim_bones[bname] = tl
 
         idle_anim = {"bones": anim_bones}
+        if module_contract and module_contract.get("generalRig"):
+            effect_slots = {}
+            for module in module_contract["modules"]:
+                if module.get("partClass") != "effect" or module["motionProfile"] == "static":
+                    continue
+                ratio = rig_spec.get("canvas_motion_ratios", {}).get(module["id"], 1.)
+                depth = min(.12, .07 * gain * module.get("motion_scale", 1.) * ratio)
+                keys = [{"time": i * duration / 32,
+                         "value": round(1 - depth * (1 - math.cos(i * math.pi / 8)) / 2, 6)}
+                        for i in range(33)]
+                for piece in module["pieces"]:
+                    effect_slots[piece] = {"alpha": keys}
+            if effect_slots:
+                idle_anim["slots"] = effect_slots
         check_zero_at_start(idle_anim)
         skel["animations"]["idle"] = idle_anim
 
@@ -751,6 +805,16 @@ def build_rig(
     if module_contract and include_animation:
         from .module_rig import preflight_module_motion
         module_preflight = preflight_module_motion(skel, rig_spec, duration=duration)
+        if module_contract.get("generalRig"):
+            violations = hardware_world_violations(skel, module_contract, duration, fps)
+            if violations:
+                from src.studio.vision_schema import VisionReviewRequired
+                first = violations[0]
+                error = VisionReviewRequired(
+                    f"硬件或握持组 {first['module']} 在 {first['time']:.3f}s 世界角转过 {first['degrees']:.3f}°，超过 2° 上限。")
+                error.code = "HARDWARE_WORLD_ROTATION"
+                error.details = {"violations": violations}
+                raise error
     skel["skeleton"]["hash"] = hashlib.sha1(json.dumps(skel, sort_keys=True).encode("utf-8")).hexdigest()[:22]
     spine_filename = f"{character}.spine.json"
     spine_path = out / spine_filename

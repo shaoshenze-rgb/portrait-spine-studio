@@ -183,6 +183,9 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     requests, effective = canvas_motion_policy(plan, tweaks)
     material_tweaks = {'layers': (tweaks or {}).get('layers', {})}
     from src.pipeline.canvas_layer_cleanup import inspect_canvas_parts_warnings, prepare_canvas_parts
+    if plan.get('general_rig') is True:
+        cleanup = True
+        motion_floor_required = True
     if cleanup or tweaks:
         parts_dir, plan, cleanup_report = prepare_canvas_parts(parts_dir, plan, out/'prepared',
             evidence_root=root, cleanup=cleanup, tweaks=material_tweaks, recover_missing=recover_missing)
@@ -207,6 +210,7 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
 
 
 def _synchronize_exposed_contacts(out, parts_dir, material, spec, baseline):
+    from src.pipeline.build_rig import hardware_world_violations
     from src.gates.contact_motion import exposed_overlap_pairs, select_non_transitive_pairs, try_sync_pair, two_hand_grips
     from src.gates.preview_diagnostics import inspect_exposure_stress
 
@@ -232,7 +236,8 @@ def _synchronize_exposed_contacts(out, parts_dir, material, spec, baseline):
             report = json.loads((location / 'rig-build-report.json').read_text())
             path = location / report['spineFile']
             candidate = try_sync_pair(json.loads(path.read_text()), modules, pair, duration, report['origin'])
-            if candidate is None:
+            if candidate is None or (contract.get('generalRig') and hardware_world_violations(
+                    candidate, contract, duration, spec['fps'])):
                 break
             revisions.append((path, candidate))
         else:
@@ -380,6 +385,10 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         }
         if unadjusted_stress is not None:
             diagnostics['unadjusted_exposure_stress'] = unadjusted_stress
+    if rig_spec.get('moduleContract', {}).get('generalRig'):
+        from src.gates.human_preview import general_rig_review_gates
+        diagnostics['general_rig_gates'] = general_rig_review_gates(
+            diagnostics, grip_failures=report.get('gripFailures'))
     (out/'preview-diagnostics.json').write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
     return diagnostics
 
