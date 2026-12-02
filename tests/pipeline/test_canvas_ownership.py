@@ -148,6 +148,87 @@ class CanvasOwnershipTests(unittest.TestCase):
             replay_canvas_ownership(recipe, original=self.original, source_sha256=sha(self.source),
                                     root=self.root, cache={}, hashes={})
 
+    def test_rgb_canvas_edit_only_contributes_beneath_an_opaque_owner(self):
+        directory = self.child.parent
+        input_path = directory / 'edit-input.png'
+        input_path.write_bytes(self.source.read_bytes())
+        edit = self.original[..., :3].copy()
+        edit[90, 202] = [1, 2, 3]
+        edit[90, 150] = [1, 2, 3]
+        output_path = directory / 'edit-output.png'
+        Image.fromarray(edit).save(output_path)
+        safe = np.zeros(self.original.shape[:2], np.uint8)
+        safe[90, 202] = safe[90, 150] = 255
+        mask_path = directory / 'edit-mask.png'
+        Image.fromarray(safe).save(mask_path)
+        parent = directory / 'canvas-originals/left.png'
+        receipt_path = directory / 'edit-receipt.json'
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+        receipt_path.write_text(json.dumps(dict(version=1, operation='occluded-backing',
+            purpose='left', canvas_scene='fixture-scene', task_id='edit-task',
+            input_node_id='edit-input', node_id='edit-output', parents=[['left', sha(parent), 'child']],
+            input=ref(input_path), output=ref(output_path), crop_bbox=[0, 0, 320, 210])))
+        from src.pipeline.canvas_edit_patch import register_edit_to_source
+        aligned, metrics = register_edit_to_source(np.array(Image.open(output_path).convert('RGBA')), self.original)
+        def recipe_with_edit(recipe):
+            recipe['occluded_backing'] = {'left': dict(receipt=ref(receipt_path), mask=ref(mask_path),
+                registration=dict(method='sift_affine', residual_px=metrics['median_residual_px']))}
+        def patch(layers):
+            layers['left'][90, 202] = aligned[90, 202]
+        parts, _, result = self.prepare(edit_recipe=recipe_with_edit, edit_layers=patch)
+        self.assertTrue(result['material_source_policy']['passed'])
+        self.assertEqual(json.loads((parts / 'source_comparison.json').read_text())['maxRGBA'], 0)
+        recipe_path = directory / (self._testMethodName + '.json')
+        recipe = json.loads(recipe_path.read_text())
+        entries = json.loads((parts / 'parts.json').read_text())['parts']
+        def check():
+            from src.pipeline.solid_alpha import normalize_solid_interior_alpha
+            return check_material_source_policy(entries, sha(self.source), original=self.original,
+                visible_source=normalize_solid_interior_alpha(self.original), evidence_root=self.root)['passed']
+        def rebind_receipt():
+            recipe_with_edit(recipe)
+            recipe_path.write_text(json.dumps(recipe))
+            for entry in entries:
+                entry['canvasLayer']['provenance']['ownership']['sha256'] = sha(recipe_path)
+        receipt = json.loads(receipt_path.read_text())
+        self.assertTrue(check())
+        left = next(entry for entry in entries if entry['name'] == 'left')['canvasLayer']
+        original_binding = left['image'], left['sha256']
+        layer = np.array(Image.open(left['image']).convert('RGBA'))
+        layer[90, 150] = aligned[90, 150]
+        changed = directory / 'illegal-visible-edit.png'
+        Image.fromarray(layer).save(changed)
+        left.update(image=str(changed), sha256=sha(changed))
+        left['provenance']['result_asset_sha256'] = sha(changed)
+        self.assertFalse(check())
+        left['image'], left['sha256'] = original_binding
+        left['provenance']['result_asset_sha256'] = left['sha256']
+        for altered in (dict(receipt, output=dict(receipt['output'], sha256='0'*64)),
+                        dict(receipt, parents=[]),
+                        dict(receipt, parents=[['right', sha(parent), 'child']])):
+            with self.subTest(altered=altered):
+                receipt_path.write_text(json.dumps(altered))
+                rebind_receipt()
+                self.assertFalse(check())
+
+    def test_over_limit_pixel_joins_only_an_immediately_supported_neighbor(self):
+        from src.pipeline.canvas_ownership import _assign
+        domain = np.zeros((33, 35), bool)
+        domain[15, 5] = domain[15, 15] = True
+        source_layer = np.zeros((33, 35, 4), np.uint8)
+        source_layer[15, 5, 3] = 255
+        neighbor, support = np.zeros_like(domain), np.zeros_like(domain)
+        neighbor[15, 16] = True
+        args = (domain, [{'node_id': 'thigh'}], {'thigh': source_layer}, 64)
+        with self.assertRaisesRegex(ValueError, 'supported neighborhood'):
+            _assign(*args, neighboring_pieces={'torso': (neighbor, support)})
+        support[15, 15] = True
+        owner = _assign(*args, neighboring_pieces={'torso': (neighbor, support)})
+        self.assertTrue(neighbor[15, 15])
+        self.assertEqual(owner[15, 15], 0)
+        self.assertEqual(owner[15, 5], 1)
+
     def test_verified_canvas_backing_under_opaque_front(self):
         def add_underlap(layers):
             layers['left'] = self.with_underlap(layers['left'])

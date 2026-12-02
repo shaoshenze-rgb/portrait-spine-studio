@@ -849,6 +849,31 @@ def canvas_motion_policy(plan, tweaks=None):
     return requested, {mid: min(1.5, ratio * overall) for mid, ratio in requested.items()}
 
 
+def articulated_grounded_hosts(contract, *, pose_type):
+    """Return active torso modules that explicitly drive two independent planted legs."""
+    if pose_type != 'grounded' or not contract.get('generalRig'):
+        return set()
+    modules = {module['id']: module for module in contract['modules']}
+    chains = {}
+    for contact in contract.get('contacts', []):
+        chain = contact.get('chain', [])
+        if contact.get('type') != 'foot' or len(chain) != 2:
+            continue
+        lower = modules.get(contact['a']['module'], {})
+        upper = modules.get(lower.get('parent'), {})
+        foot = modules.get(contact['b']['module'], {})
+        if (upper.get('role') != 'upper_leg' or lower.get('role') != 'lower_leg'
+                or chain != [upper.get('bone'), lower.get('bone')]
+                or foot.get('role') != 'foot' or foot.get('motionProfile') != 'static'
+                or foot.get('parent') is not None):
+            continue
+        host = modules.get(upper.get('parent'), {})
+        if host.get('role') == 'torso' and host.get('motionProfile') == 'breath':
+            chains.setdefault(host['id'], set()).add((upper['id'], foot['id']))
+    return {name for name, pairs in chains.items()
+            if len({pair[0] for pair in pairs}) == len({pair[1] for pair in pairs}) == 2}
+
+
 def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dict:
     """Role/profile/parent/geometry select motion; IDs and image hashes never tune it."""
     validate_module_rig_spec(rig)
@@ -877,6 +902,7 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
         return out
     modules = list(rig["moduleContract"]["modules"])
     sway_weapons = integrated_sway_weapons(rig["moduleContract"])
+    articulated_hosts = articulated_grounded_hosts(rig["moduleContract"], pose_type=rig.get("pose_type"))
     signs, slots = _assign_lateral_signs(modules)
     torso_mod = next((m for m in modules if m.get("parent") is None and _motion_family(m.get("role") or "") == "torso"), None)
     if torso_mod is None:
@@ -913,6 +939,13 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
         else:
             target = ROLE_SWAY_DEG.get(role, .30)
             amp = max(target * min(1.0, scale), ROLE_SWAY_FLOOR_DEG.get(role, .30))
+        if m['id'] in articulated_hosts:
+            # Peak-to-peak reference-normalized range for standing weight shift.
+            motion[bn] = {
+                "tx": [(body_h * .0065, 1, phase(.16))],
+                "ty": [(body_h * .0032, 2, phase(.28, 2))],
+            }
+            continue
         if bn in anchored_ancestors:
             if m.get("parent") is None:
                 if rig["moduleContract"].get("generalRig") and rig.get("pose_type") == "grounded":
@@ -1066,6 +1099,12 @@ def preflight_module_motion(skeleton: dict, rig: dict, *, duration: float) -> di
         return {"sampleCount":0, "rigidAnchorMaxDriftPx":0.0, "stretchAllowed":False}
     sk.apply("idle", 0.)
     fixed_world = {name: sk.by_name[name].matrix().copy() for name in planted}
+    articulated = articulated_grounded_hosts(contract, pose_type=rig.get("pose_type"))
+    articulated_bones = {m["bone"] for m in contract.get("modules", []) if m["id"] in articulated}
+    articulated_chains = {bone for constraint in sk.ik
+                          if sk.by_name[constraint["bones"][0]].parent is not None
+                          and sk.by_name[constraint["bones"][0]].parent.name in articulated_bones
+                          for bone in constraint["bones"]}
     rest_angle = {name: math.atan2(sk.by_name[name].c, sk.by_name[name].a) for name in legs}
     times = np.linspace(0.0, duration, 129)
     for time in times:
@@ -1078,8 +1117,9 @@ def preflight_module_motion(skeleton: dict, rig: dict, *, duration: float) -> di
         for name, setup in rest_angle.items():
             bone = sk.by_name[name]
             degrees = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - setup), 360.))
-            if degrees > 2.:
-                error = VisionReviewRequired("站地腿部转角超过 2°：" + name)
+            limit = 5.8 if name in articulated_chains else 2.
+            if degrees > limit:
+                error = VisionReviewRequired(f"站地腿部转角超过 {limit:g}°：" + name)
                 error.code = "GROUNDED_LEG_ROTATION"
                 raise error
         for constraint in sk.ik:

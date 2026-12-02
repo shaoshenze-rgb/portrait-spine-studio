@@ -39,20 +39,29 @@ def _hardware_modules(contract):
     return {row["id"]: row for row in contract["modules"] if row["id"] in controlled}
 
 
-def hardware_world_violations(skeleton, contract, duration, fps, contours=None):
+def hardware_world_violations(skeleton, contract, duration, fps, contours=None, *, pose_type=None):
     """Check baked world angles and native-pixel travel, including ancestor motion."""
     modules = _hardware_modules(contract)
     if not modules:
         return []
-    from .module_rig import integrated_sway_weapons
+    from .module_rig import articulated_grounded_hosts, integrated_sway_weapons
 
     sway = integrated_sway_weapons(contract)
+    articulated = articulated_grounded_hosts(contract, pose_type=pose_type)
     runtime = Skeleton(skeleton)
     targets = {mid: runtime.by_name[module["bone"]] for mid, module in modules.items()}
     runtime.apply("idle", 0.)
     rest = {mid: math.atan2(bone.c, bone.a) for mid, bone in targets.items()}
     rest_matrix = {mid: bone.matrix().copy() for mid, bone in targets.items()}
     rest_inverse = {mid: np.linalg.inv(matrix[:, :2]) for mid, matrix in rest_matrix.items()}
+    # A planted two-leg stance shifts the entire held group with the torso.
+    # Its own grip travel remains bounded relative to the declared host.
+    host_local_grip = {}
+    for mid in sway:
+        if modules[mid].get('parent') in articulated:
+            host = targets[mid].parent
+            matrix = host.matrix()
+            host_local_grip[mid] = np.linalg.solve(matrix[:, :2], rest_matrix[mid][:, 2] - matrix[:, 2])
     contours = contours or {}
     points = []
     for name, item in contours.items():
@@ -77,11 +86,15 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None):
             if mid in sway:
                 # Angular arc travel grows with the weapon length. Its grip pivot
                 # still obeys the same translation limit as other rigid hardware.
-                distance = float(np.linalg.norm(matrix[:, 2] - rest_matrix[mid][:, 2]))
+                grip_reference = rest_matrix[mid][:, 2]
+                if mid in host_local_grip:
+                    host_matrix = bone.parent.matrix()
+                    grip_reference = host_matrix[:, :2] @ host_local_grip[mid] + host_matrix[:, 2]
+                distance = float(np.linalg.norm(matrix[:, 2] - grip_reference))
                 if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
                     travel[mid] = distance, time
         for mid, bone, local, world in points:
-            if mid in sway:
+            if mid in sway or (mid in articulated and modules[mid].get('partClass') != 'hardware'):
                 continue
             matrix = bone.matrix()
             distance = float(np.linalg.norm(local @ matrix[:, :2].T + matrix[:, 2] - world, axis=1).max())
@@ -121,7 +134,7 @@ def _limit_hardware_travel(skeleton, modules, violations):
                             curve[control] = neutral + ratio * (curve[control] - neutral)
 
 
-def _bake_grips_with_hardware_limits(skel, module_contract, duration, fps, hardware_contours):
+def _bake_grips_with_hardware_limits(skel, module_contract, duration, fps, hardware_contours, *, pose_type=None):
     from src.gates.contact_motion import bake_two_hand_grip, two_hand_grips
     grips = two_hand_grips(module_contract.get("contacts", []))
     general = module_contract.get("generalRig")
@@ -136,7 +149,7 @@ def _bake_grips_with_hardware_limits(skel, module_contract, duration, fps, hardw
                 grip_failures.append(list(grip))
             else:
                 skel = candidate
-        violations = (hardware_world_violations(skel, module_contract, duration, fps, hardware_contours)
+        violations = (hardware_world_violations(skel, module_contract, duration, fps, hardware_contours, pose_type=pose_type)
                       if general else [])
         if not violations:
             break
@@ -823,16 +836,19 @@ def build_rig(
     ik_driven = {bn for c in ik_json for bn in c.get("bones", [])}
     ik_targets = {c.get("target") for c in ik_json if c.get("target")}
 
+    native_translation_bones = set()
     if include_animation:
         parent_world_rot = {
             b.name: (math.degrees(math.atan2(b.parent.c, b.parent.a)) if b.parent is not None else 0.0)
             for b in sk.bones
         }
         if module_contract:
-            from .module_rig import integrated_sway_weapons, resolve_module_motion
+            from .module_rig import articulated_grounded_hosts, integrated_sway_weapons, resolve_module_motion
             motion = resolve_module_motion(rig_spec, preset, duration=duration)
             if module_contract.get("generalRig"):
                 by_id = {module["id"]: module for module in module_contract["modules"]}
+                native_translation_bones = {by_id[mid]["bone"] for mid in articulated_grounded_hosts(
+                    module_contract, pose_type=rig_spec.get("pose_type"))}
                 hardware = {module["bone"] for module in by_id.values()
                             if module.get("partClass") == "hardware"}
                 for module in by_id.values():
@@ -870,7 +886,7 @@ def build_rig(
                 )
                 tl["rotate"] = bezier_keys([(v, d)], ["value"], times)
             if "tx" in ch or "ty" in ch:
-                tx_gain = gain * height_scale
+                tx_gain = gain if bname in native_translation_bones else gain * height_scale
                 times, vx, dx = _keyframes(_fn_from(ch.get("tx"), duration, tx_gain), duration, key_step)
                 _, vy, dy = _keyframes(_fn_from(ch.get("ty"), duration, tx_gain), duration, key_step)
                 pa = math.radians(parent_world_rot[bname])
@@ -928,7 +944,8 @@ def build_rig(
     module_preflight = None
     if module_contract and include_animation:
         from .module_rig import preflight_module_motion
-        skel, grip_failures = _bake_grips_with_hardware_limits(skel, module_contract, duration, fps, hardware_contours)
+        skel, grip_failures = _bake_grips_with_hardware_limits(
+            skel, module_contract, duration, fps, hardware_contours, pose_type=rig_spec.get("pose_type"))
         module_preflight = preflight_module_motion(skel, rig_spec, duration=duration)
     skel["skeleton"]["hash"] = hashlib.sha1(json.dumps(skel, sort_keys=True).encode("utf-8")).hexdigest()[:22]
     spine_filename = f"{character}.spine.json"

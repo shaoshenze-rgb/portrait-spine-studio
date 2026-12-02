@@ -291,7 +291,8 @@ def _synchronize_exposed_contacts(out, parts_dir, material, spec, baseline):
             path = location / report['spineFile']
             candidate = try_sync_pair(json.loads(path.read_text()), modules, pair, duration, report['origin'])
             if candidate is None or (contract.get('generalRig') and hardware_world_violations(
-                    candidate, contract, duration, spec['fps'], report.get('hardwareContours'))):
+                    candidate, contract, duration, spec['fps'], report.get('hardwareContours'),
+                    pose_type=spec.get('pose_type'))):
                 break
             revisions.append((path, candidate))
         else:

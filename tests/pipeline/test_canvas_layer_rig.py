@@ -478,6 +478,41 @@ class CanvasLayerRigTests(unittest.TestCase):
                              {'time': 1., **values}]
             self.assertTrue(any(limit in issue for issue in hardware_world_violations(invalid, contract, 8., 30)))
 
+    def test_articulated_weapon_grip_travel_uses_host_only_when_grounded(self):
+        from src.pipeline.build_rig import hardware_world_violations
+
+        modules = [
+            dict(id='torso', bone='torso', role='torso', motionProfile='breath'),
+            dict(id='weapon', bone='weapon', role='weapon', parent='torso', shape='rigid',
+                 motionProfile='sway', partClass='hardware'),
+        ]
+        contacts = [dict(type='grip', a={'module': 'torso'}, b={'module': 'weapon'})]
+        bones = [dict(name='torso'), dict(name='weapon', parent='torso', x=16)]
+        for side in ('left', 'right'):
+            upper, lower, foot = (f'{part}_{side}' for part in ('upper', 'lower', 'foot'))
+            modules.extend([
+                dict(id=upper, bone=upper, role='upper_leg', parent='torso'),
+                dict(id=lower, bone=lower, role='lower_leg', parent=upper),
+                dict(id=foot, bone=foot, role='foot', motionProfile='static'),
+            ])
+            contacts.append(dict(type='foot', a={'module': lower}, b={'module': foot}, chain=[upper, lower]))
+            bones.extend([dict(name=upper, parent='torso'), dict(name=lower, parent=upper), dict(name=foot)])
+        contract = dict(generalRig=True, modules=modules, contacts=contacts)
+
+        def translate(pixels):
+            return [{'time': 0., 'x': 0., 'y': 0.}, {'time': 1., 'x': pixels, 'y': 0.}]
+
+        for pose_type, local_travel, expected in (('airborne', 5., 17.), ('grounded', 5., None),
+                                                  ('grounded', 7., 7.), (None, 5., 17.)):
+            with self.subTest(pose_type=pose_type, local_travel=local_travel):
+                skeleton = dict(bones=bones, slots=[], skins=[{'name': 'default', 'attachments': {}}],
+                    animations={'idle': {'bones': {'torso': {'translate': translate(12.)},
+                        'weapon': {'translate': translate(local_travel),
+                                   'rotate': [{'time': 0., 'value': 0.}, {'time': 1., 'value': 1.}]}}}})
+                violations = hardware_world_violations(skeleton, contract, 1., 30, pose_type=pose_type)
+                self.assertEqual(violations, [] if expected is None else
+                                 [{'module': 'weapon', 'pixels': expected, 'time': 1.}])
+
     def test_general_hardware_rejects_combined_ancestor_rotation_after_bake(self):
         from src.studio.vision_schema import VisionReviewRequired
 
@@ -746,6 +781,12 @@ class CanvasLayerRigTests(unittest.TestCase):
         build_rig(self.parts, result, self.root/'preview-rig')
 
     def test_preview_grounded_full_keeps_foot_anchor_and_rigid_ik(self):
+        self._check_grounded_ik(two_legs=False)
+
+    def test_preview_double_grounded_ik_preserves_anchors_during_torso_weight_shift(self):
+        self._check_grounded_ik(two_legs=True)
+
+    def _check_grounded_ik(self, *, two_legs):
         from src.studio.vision_schema import rasterize_polygons
         root = self.root/'grounded'; root.mkdir(); w, h = 128, 160
         shapes = {'body': [(50,40),(78,40),(78,78),(50,78)],
@@ -756,15 +797,23 @@ class CanvasLayerRigTests(unittest.TestCase):
         roles = dict(body='torso', head='head', upper='upper_leg', lower='lower_leg', foot='foot')
         parents = dict(body=None, head='body', upper='body', lower='upper', foot=None)
         pivots = dict(body=[64,75], head=[64,40], upper=[61,78], lower=[47,109], foot=[62,145])
+        if two_legs:
+            shapes['body'] = [(50,40),(95,40),(95,78),(50,78)]
+            shapes.update(upper_b=[(79,78),(88,78),(103,108),(92,112)],
+                          lower_b=[(92,112),(103,108),(84,145),(73,145)],
+                          foot_b=[(73,145),(93,145),(93,156),(73,156)])
+            roles.update(upper_b='upper_leg', lower_b='lower_leg', foot_b='foot')
+            parents.update(upper_b='body', lower_b='upper_b', foot_b=None)
+            pivots.update(upper_b=[83,78], lower_b=[97,109], foot_b=[80,145])
         source = root/'source.png'; Image.new('RGBA', (w,h)).save(source)
         material = {'version':1, 'material_mode':'canvas_layers', 'source_image':str(source),
                     'source_sha256':sha(source), 'image_size':[w,h], 'pieces':[]}
         modules = []
         for order, (name, polygon) in enumerate(shapes.items()):
             mask = rasterize_polygons([[[x/w,y/h] for x,y in polygon]], w, h)
-            rgba = np.zeros((h,w,4),np.uint8); rgba[mask] = [30+order*35,70,140,255]
+            rgba = np.zeros((h,w,4),np.uint8); rgba[mask] = [30+order*25,70,140,255]
             path = root/(name+'.png'); Image.fromarray(rgba).save(path)
-            kind = 'static' if name == 'foot' else 'rigid'
+            kind = 'static' if name.startswith('foot') else 'rigid'
             material['pieces'].append({'id':name, 'module_id':name, 'kind':'rigid', 'parent':parents[name],
                 'pivot':pivots[name], 'draw_order':order, 'image':str(path), 'sha256':sha(path),
                 'provenance':{'operation':'local-direct-split',
@@ -772,26 +821,42 @@ class CanvasLayerRigTests(unittest.TestCase):
                     'source_asset_sha256':sha(source),'result_asset_sha256':sha(path),'transform':[[1,0,0],[0,1,0]]}})
             m = {'id':name,'role':roles[name],'motion_type':kind,'parent':parents[name],
                  'pivot':[pivots[name][0]/w,pivots[name][1]/h],'confidence':.95}
-            if name == 'foot': m['static_reason'] = 'declared ground contact'
+            if name.startswith('foot'): m['static_reason'] = 'declared ground contact'
             modules.append(m)
         parts = root/'parts'; materialize_canvas_layer_parts(material, parts, evidence_root=root)
         connections = [{'id':n, 'type':'joint','a':parents[n],'b':n,'point':m['pivot']}
                        for n,m in zip(shapes,modules) if parents[n]]
         connections.append({'id':'anchor','type':'foot_anchor','a':'upper','b':'foot',
                             'point':[62/w,145/h],'chain':['upper','lower']})
+        if two_legs:
+            connections.append({'id':'anchor_b','type':'foot_anchor','a':'upper_b','b':'foot_b',
+                                'point':[80/w,145/h],'chain':['upper_b','lower_b']})
         plan = {'pose_type':'grounded','anatomy':'humanoid_full','modules':modules,'connections':connections,
                 'general_rig': True}
         spec = compile_canvas_layer_bindings(parts, plan, root/'binding', evidence_root=root, strict_placement=False)
         made = build_rig(parts, spec, root/'rig')
         self.assertEqual(spec['moduleContract']['contacts'][-1]['type'], 'foot')
-        self.assertEqual(len(spec['ik']), 1)
+        self.assertEqual(len(spec['ik']), 2 if two_legs else 1)
         self.assertLess(made['report']['moduleMotionPreflight']['rigidAnchorMaxDriftPx'], .001)
         renderer = SpineRenderer(root/'rig'); positions = []
-        self.assertEqual(set(renderer.sk.json['animations']['idle']['bones']['module_body']), {'rotate'})
-        for t in np.linspace(0,8,17):
+        self.assertEqual(set(renderer.sk.json['animations']['idle']['bones']['module_body']),
+                         {'translate'} if two_legs else {'rotate'})
+        torso_poses, knee_angles = [], []
+        for t in np.linspace(0,8,65):
             renderer.pose(float(t)); foot = renderer.sk.by_name['module_foot']
-            positions.append([foot.worldX, foot.worldY])
+            points = [foot.worldX, foot.worldY]
+            if two_legs:
+                other = renderer.sk.by_name['module_foot_b']
+                points.extend((other.worldX, other.worldY))
+            positions.append(points)
+            torso = renderer.sk.by_name['module_body']
+            thigh, shin = (renderer.sk.by_name[name] for name in ('module_upper', 'module_lower'))
+            torso_poses.append([torso.worldX, torso.worldY])
+            knee_angles.append(np.degrees(np.arctan2(shin.c, shin.a) - np.arctan2(thigh.c, thigh.a)))
         self.assertLess(np.ptp(positions, axis=0).max(), 1e-8)
+        if two_legs:
+            self.assertGreaterEqual(np.ptp(torso_poses, axis=0)[0], spec["body_height_px"] * .012)
+            self.assertGreater(np.ptp(knee_angles), 2.3)
         from src.pipeline.module_rig import preflight_module_motion
         from src.studio.vision_schema import VisionReviewRequired
         unanchored = copy.deepcopy(renderer.sk.json)

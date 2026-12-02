@@ -92,8 +92,8 @@ def _registered_mask(node, layer, report_path, target, original, parent_matrix):
     return warp_rgba(raw, actual, root_size)
 
 
-def _assign(domain, nodes, alpha, threshold):
-    from scipy.ndimage import distance_transform_edt
+def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None):
+    from scipy.ndimage import binary_dilation, distance_transform_edt
 
     owner = np.zeros(domain.shape, dtype=np.uint8)
     for label, node in enumerate(nodes, 1):
@@ -107,6 +107,20 @@ def _assign(domain, nodes, alpha, threshold):
     # Limit extrapolation to a small fraction of the source edge, even for 4K.
     limit = max(8., max(domain.shape) / 32.)
     outside = missing & (distance > limit)
+    if outside.any() and neighboring_pieces:
+        # An over-limit child pixel can return to an already attributed piece
+        # only at its immediate boundary and under that piece's Canvas mask.
+        candidates = []
+        for piece, (mask, support) in neighboring_pieces.items():
+            eligible = outside & support & binary_dilation(mask)
+            if eligible.any():
+                candidates.append((piece, eligible))
+        if candidates:
+            unique = np.sum([eligible for _, eligible in candidates], axis=0) == 1
+            for piece, eligible in candidates:
+                take = unique & eligible
+                neighboring_pieces[piece][0][take] = True
+                outside[take] = missing[take] = False
     if outside.any():
         raise ValueError('Canvas attribution leaves a gap beyond the supported neighborhood '
                          f'({int(np.count_nonzero(outside))} px; '
@@ -125,7 +139,7 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
     descendant = evidence.get('descendant')
     if descendant is not None:
         groups.append((descendant['intake'], descendant['order']))
-    alpha, masks = {}, {}
+    alpha, masks, supports = {}, {}, {}
     pending = original[..., 3] > 0
     parent_ref = None
     for depth, (ref, nodes) in enumerate(groups):
@@ -148,7 +162,9 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
             if node_id in alpha:
                 raise ValueError('Canvas ancestry reuses a node identity')
             alpha[node_id] = _registered_mask(node, layers[node_id], path, target, original, transform)
-        owners = _assign(pending, nodes, alpha, 64 if depth else 16)
+        owners = _assign(pending, nodes, alpha, 64 if depth else 16,
+                         neighboring_pieces={name: (mask, supports[name]) for name, mask in masks.items()}
+                         if depth == 2 else None)
         unresolved = [i for i, node in enumerate(nodes, 1) if node.get('piece') is None]
         if len(unresolved) != int(depth < len(groups) - 1):
             raise ValueError('Canvas parent cannot also own subsplit pixels')
@@ -161,7 +177,9 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
                 raise ValueError('Canvas layer has no destination piece')
             if name not in masks:
                 masks[name] = np.zeros(owners.shape, bool)
+                supports[name] = np.zeros(owners.shape, bool)
             masks[name] |= owners == label
+            supports[name] |= alpha[node['node_id']][..., 3] > 16
         previous = {node['node_id']: node for node in nodes}
         # Bind the next receipt to the exact layer whose ownership it replaces.
         if unresolved:
@@ -188,6 +206,19 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
     owner_digest = evidence['owner_map']['sha256']
     if owner_path.stat().st_size > 24 * 1024 * 1024 or _sha(owner_path) != owner_digest:
         raise ValueError('Canvas ownership image digest mismatch')
+    from .canvas_occluded_backing import replay_occluded_backing
+    orders = [evidence['root_order'], evidence['child_order']]
+    if evidence.get('descendant') is not None:
+        orders.append(evidence['descendant']['order'])
+    registered_nodes = {node['node_id']: node['piece'] for group in orders for node in group}
+    bundles = {}
+    for report, layers, receipt, _ in cache.values():
+        for ident, row in layers.items():
+            if ident in registered_nodes:
+                bundles[ident] = (ident, row['raw_sha256'], receipt['task_id'], receipt['scene_id'])
+    backing = evidence.get('occluded_backing', {})
+    if not isinstance(backing, dict) or not backing.keys() <= masks.keys():
+        raise ValueError('Canvas backing must name verified pieces')
     order = sorted(entries, key=lambda entry: entry['drawOrder'])
     replay = np.zeros(original.shape[:2], np.uint8)
     front = np.zeros(original.shape[:2], bool)
@@ -203,14 +234,18 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         if not mask.any() or (replay[mask] != 0).any() or not np.array_equal(rgba[mask], visible[mask]):
             raise ValueError('Canvas ownership overlaps or changes visible source pixels')
         extra = (rgba[..., 3] != 0) & ~mask
+        patch = None
+        if name in backing:
+            patch = replay_occluded_backing(backing[name], name,
+                {bundles[ref] for ref, destination in registered_nodes.items() if destination == name and ref in bundles},
+                original, root=root, hashes=hashes)
         if np.any(extra):
-            orders = [evidence['root_order'], evidence['child_order']]
-            if evidence.get('descendant') is not None:
-                orders.append(evidence['descendant']['order'])
             refs = [node['node_id'] for nodes in orders for node in nodes if node.get('piece') == name]
             supported = np.zeros(extra.shape, bool)
             for ref in refs:
                 supported[extra] |= np.all(rgba[extra] == aligned[ref][extra], axis=1)
+            if patch is not None:
+                supported[extra] |= (patch[..., 3][extra] > 0) & np.all(rgba[extra] == patch[extra], axis=1)
             if (extra & ~(front & supported)).any():
                 raise ValueError('Canvas pixels are not verified stationary underlap')
         replay[mask] = label
