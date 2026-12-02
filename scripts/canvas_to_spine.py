@@ -179,6 +179,7 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     out.relative_to(root)
     if out.exists(): raise ValueError('Use a new output directory; existing previews are preserved')
     plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    source_parts_dir = parts_dir
     from src.pipeline.module_rig import canvas_motion_policy
     requests, effective = canvas_motion_policy(plan, tweaks)
     material_tweaks = {'layers': (tweaks or {}).get('layers', {})}
@@ -204,7 +205,7 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     backed = False
     if rig_spec['moduleContract'].get('generalRig'):
         backed_parts, backed_spec, backing_report = build_contour_candidate(
-            parts_dir, plan, rig_spec, out, root, preset, gain)
+            parts_dir, plan, rig_spec, out, root, preset, gain, source_parts_dir=source_parts_dir)
         if backed_parts != parts_dir:
             backed = True
             parts_dir, rig_spec = backed_parts, backed_spec
@@ -217,7 +218,7 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                           evidence_root=root, motion_floor_required=motion_floor_required, plan=plan)
 
 
-def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain):
+def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, source_parts_dir=None):
     from src.pipeline.contour_backing import measure_contact_travel, measure_slot_travel, prepare_contour_backing
     from src.studio.vision_schema import VisionReviewRequired
 
@@ -227,7 +228,8 @@ def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain):
     folder = out / 'contour-backing'
     contacts = measure_contact_travel(renderer.sk, (renderer.origin_x, renderer.origin_y),
                                       spec['duration'], spec['fps'], parts_dir, travel)
-    parts, report = prepare_contour_backing(parts_dir, travel, folder, evidence_root=root, contact_travel=contacts)
+    parts, report = prepare_contour_backing(parts_dir, travel, folder, evidence_root=root,
+                                           contact_travel=contacts, source_parts_dir=source_parts_dir)
     report['slot_travel_px'] = travel
     if report['needs_review']:
         folder.mkdir(parents=True, exist_ok=True)

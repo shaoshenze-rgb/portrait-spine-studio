@@ -145,10 +145,44 @@ def extend_under_contour(rear, front_alpha, width):
     return patch
 
 
-def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_travel=None):
+def _verified_canvas_air(material, root, source_parts_dir):
+    from src.gates.review_binding import resolve_evidence_path
+    from .canvas_layer_cleanup import read_canvas_source
+    from .canvas_ownership import verify_canvas_ownership
+
+    parts = material['parts']
+    if not parts:
+        return {}
+    provenance = parts[0]['canvasLayer']['provenance']
+    if provenance.get('operation') != 'canvas-source-attribution':
+        return {}
+    recipe = resolve_evidence_path(provenance['ownership']['file'], root=root)
+    if recipe.stat().st_size > 2 * 1024 * 1024 or not json.loads(recipe.read_text()).get('occluded_backing'):
+        return {}
+    if source_parts_dir is not None:
+        # Cleanup may reattribute tiny visible fragments. Reverify the intake
+        # textures before cleanup, retaining only the same active layer stack.
+        source_manifest = resolve_evidence_path(source_parts_dir / 'parts.json', root=root)
+        intake = json.loads(source_manifest.read_text())
+        def stack(document):
+            return [(p['name'], p.get('enabled', True), p['canvasLayer']['provenance'].get('ownership'))
+                    for p in sorted(document['parts'], key=lambda p: p['drawOrder'])]
+        if (intake['originalSourceSHA256'] != material['originalSourceSHA256']
+                or intake['canvas'] != material['canvas'] or stack(intake) != stack(material)):
+            return {}
+        material = intake
+        parts = intake['parts']
+    raw = read_canvas_source(material, root, raw=True)
+    source = read_canvas_source(material, root) if 'solidAlphaNormalization' in material else raw
+    return verify_canvas_ownership(parts, source_sha256=material['originalSourceSHA256'],
+                                   original=raw, visible_source=source, root=root, cache={}, hashes={})
+
+
+def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_travel=None, source_parts_dir=None):
     """Create separate material. Rest-visible pixels and existing rear pixels are immutable."""
     material = json.loads((parts_dir / 'parts.json').read_text())
     size = material['canvas']
+    reviewed_air = _verified_canvas_air(material, evidence_root, source_parts_dir)
     manifest = {'version': 1, 'material_mode': 'canvas_layers', 'image_size': size,
                 'source_image': material['originalSource'], 'source_sha256': material['originalSourceSHA256'],
                 'pieces': []}
@@ -192,6 +226,8 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                 box = x0, y0, x1, y1
                 with Image.open(front['canvasLayer']['image']) as front_image:
                     alpha = np.asarray(front_image.crop(box).convert('RGBA'))[..., 3]
+                if name in reviewed_air:
+                    alpha = np.where(reviewed_air[name][y0:y1, x0:x1], 0, alpha)
                 region = np.array(original.crop(box))
                 if width > MAX_LOCAL_WIDTH_PX:
                     donors = region[..., 3] == 255

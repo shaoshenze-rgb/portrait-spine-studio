@@ -212,6 +212,58 @@ class CanvasOwnershipTests(unittest.TestCase):
                 rebind_receipt()
                 self.assertFalse(check())
 
+    def test_contour_preserves_verified_blank_backing_and_blocks_outside_its_mask(self):
+        directory = self.child.parent
+        input_path = directory / 'contour-edit-input.png'
+        input_path.write_bytes(self.source.read_bytes())
+        output_path = directory / 'contour-edit-output.png'
+        edit = self.original.copy()
+        edit[:, 200:] = 0
+        Image.fromarray(edit).save(output_path)
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+        receipt = directory / 'contour-edit-receipt.json'
+        receipt.write_text(json.dumps(dict(version=1, operation='occluded-backing', purpose='left',
+            canvas_scene='fixture-scene', task_id='contour-edit', input_node_id='contour-input',
+            node_id='contour-output', parents=[['left', sha(directory/'canvas-originals/left.png'), 'child']],
+            input=ref(input_path), output=ref(output_path), crop_bbox=[0, 0, 320, 210])))
+        from src.pipeline.canvas_edit_patch import register_edit_to_source
+        _, metrics = register_edit_to_source(edit, self.original)
+        mask_path = directory / 'contour-edit-mask.png'
+        safe = np.zeros(self.original.shape[:2], np.uint8)
+        safe[:, 200:] = 255
+        Image.fromarray(safe).save(mask_path)
+        def record(recipe):
+            recipe['occluded_backing'] = {'left': dict(receipt=ref(receipt), mask=ref(mask_path),
+                registration=dict(method='sift_affine', residual_px=metrics['median_residual_px']))}
+        parts, _, _ = self.prepare(edit_recipe=record)
+        contact = {('left', 'right'): {'relative_travel_px': 40.}}
+        def contour(name, width=40.):
+            contact['left', 'right']['relative_travel_px'] = width
+            return prepare_contour_backing(parts, {'right': width}, self.root/name, evidence_root=self.root,
+                                           contact_travel=contact)
+        for width in (8., 40.):
+            revised, report = contour('inside', width)
+            self.assertEqual(revised, parts)
+            self.assertEqual(report, {'patches': [], 'needs_review': []})
+        recipe_path = directory / (self._testMethodName + '.json')
+        manifest = parts / 'parts.json'
+        material = json.loads(manifest.read_text())
+        def rebind(recipe):
+            recipe_path.write_text(json.dumps(recipe))
+            for entry in material['parts']:
+                entry['canvasLayer']['provenance']['ownership']['sha256'] = sha(recipe_path)
+            manifest.write_text(json.dumps(material))
+        recipe = json.loads(recipe_path.read_text())
+        safe[:, 215:] = 0
+        Image.fromarray(safe).save(mask_path)
+        record(recipe)
+        rebind(recipe)
+        self.assertEqual(len(contour('outside')[1]['needs_review']), 1)
+        del recipe['occluded_backing']
+        rebind(recipe)
+        self.assertEqual(len(contour('absent')[1]['needs_review']), 1)
+
     def test_over_limit_pixel_joins_only_an_immediately_supported_neighbor(self):
         from src.pipeline.canvas_ownership import _assign
         domain = np.zeros((33, 35), bool)

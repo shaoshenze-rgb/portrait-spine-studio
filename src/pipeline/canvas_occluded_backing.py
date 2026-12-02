@@ -9,7 +9,7 @@ from src.gates.review_binding import resolve_evidence_path
 from .canvas_layer_parts import _sha
 
 
-def replay_occluded_backing(record, piece, references, original, *, root, hashes):
+def replay_occluded_backing(record, piece, references, original, *, root, hashes, return_domain=False):
     from scripts.canvas_handoff import register_layer, warp_rgba
     from .canvas_edit_patch import estimate_edit_foreground_alpha, register_edit_to_source
 
@@ -75,4 +75,8 @@ def replay_occluded_backing(record, piece, references, original, *, root, hashes
     aligned[~(mask & (opacity == 255))] = 0
     candidate = np.zeros_like(original)
     candidate[roi] = aligned
+    if return_domain:
+        domain = np.zeros(original.shape[:2], dtype=bool)
+        domain[roi] = mask
+        return candidate, domain
     return candidate

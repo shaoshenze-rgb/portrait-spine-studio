@@ -222,6 +222,7 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
     order = sorted(entries, key=lambda entry: entry['drawOrder'])
     replay = np.zeros(original.shape[:2], np.uint8)
     front = np.zeros(original.shape[:2], bool)
+    reviewed_backing = {}
     for label, entry in reversed(list(enumerate(order, 1))):
         part = entry['canvasLayer']
         prov = part['provenance']
@@ -236,9 +237,10 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         extra = (rgba[..., 3] != 0) & ~mask
         patch = None
         if name in backing:
-            patch = replay_occluded_backing(backing[name], name,
+            patch, domain = replay_occluded_backing(backing[name], name,
                 {bundles[ref] for ref, destination in registered_nodes.items() if destination == name and ref in bundles},
-                original, root=root, hashes=hashes)
+                original, root=root, hashes=hashes, return_domain=True)
+            reviewed_backing[name] = domain & front & (patch[..., 3] == 0)
         if np.any(extra):
             refs = [node['node_id'] for nodes in orders for node in nodes if node.get('piece') == name]
             supported = np.zeros(extra.shape, bool)
@@ -258,3 +260,4 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         raise ValueError('Canvas ownership leaves uncovered source pixels')
     hashes[str(path)] = binding['sha256']
     hashes[str(owner_path)] = owner_digest
+    return reviewed_backing
