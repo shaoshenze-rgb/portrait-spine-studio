@@ -680,30 +680,99 @@ def inspect_dynamic_silhouette_ghost(renderer, parts_dir, material, modules, tim
     }, worst
 
 
+def _rigid_gap_groups(renderer, modules, times):
+    """Group rigid region slots whose actual canvas transforms agree at every inspected pose."""
+    from src.pipeline.local_hidden_backing import slot_canvas_motion
+
+    sk = getattr(renderer, 'sk', None)
+    if sk is None or not hasattr(renderer, '_canvas_sx'):
+        return []
+    rigid_bones = {m['bone'] for m in modules if m.get('shape') == 'rigid' and m.get('bone')}
+    groups = []
+    motions = {}
+    for slot in sk.slots:
+        name, bone = slot['name'], slot['bone']
+        if bone not in rigid_bones:
+            continue
+        attachment = sk.attachments.get(name, {}).get(slot.get('attachment'), {})
+        if not attachment or attachment.get('type', 'region') != 'region':
+            continue
+        if bone not in motions:
+            motions[bone] = np.stack([slot_canvas_motion(renderer, bone, time) for time in times])
+        motion = motions[bone]
+        linear = motion[:, :2, :2]
+        if not np.allclose(np.linalg.det(linear), 1, atol=1e-5) or not np.allclose(
+            linear @ linear.transpose(0, 2, 1), np.eye(2), atol=1e-5
+        ):
+            continue
+        for group_motion, names in groups:
+            if np.allclose(group_motion, motion, atol=1e-6, rtol=0):
+                names.add(name)
+                break
+        else:
+            groups.append((motion, {name}))
+    return [(motion, names) for motion, names in groups
+            if not np.allclose(motion, np.eye(3), atol=1e-6, rtol=0)]
+
+
+def _rigid_voids(renderer, groups, time_index, time, rest_alpha, missing):
+    """Subtract only old transparent pixels carried inside an independently enclosed rigid group."""
+    height, width = missing.shape
+    size = (width, height)
+    native_size = rest_alpha.shape[::-1]
+    rest_image = Image.fromarray(rest_alpha)
+    for motion, names in groups:
+        transform = motion[time_index]
+        if np.allclose(transform, np.eye(3), atol=1e-6, rtol=0):
+            continue
+        # Move the native alpha before downsampling, as for the posed render.
+        # Moving quarter-resolution alpha first can close a thin original void.
+        moved = rest_image.transform(
+            native_size, Image.Transform.AFFINE, np.linalg.inv(transform)[:2].ravel(),
+            resample=Image.Resampling.BILINEAR, fillcolor=255,
+        )
+        transported = np.asarray(moved.resize(size)) < 40
+        if not (transported & missing).any():
+            continue
+        isolated = renderer.frame(time, slot_names=names)[..., 3]
+        enclosed, _ = _interior_transparency(Image.fromarray(isolated).resize(size))
+        missing &= ~(transported & enclosed)
+    return missing
+
+
 def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, material=None, stress_renderer=None):
     out=Path(out_dir);times=sorted(frames);base=frames[0.]
-    report={'sample_times':times,'gap_detection_scope':'new enclosed transparent holes; open contacts are shown by angle and material seam crops',
+    report={'sample_times':times,'gap_detection_scope':'new enclosed transparent holes after rigid void transport; open contacts are shown by angle and material seam crops',
             'new_gap':{'area_px':0,'time':0.,'bbox':None},'relative_angles':[]}
-    # Work at quarter resolution for detection, retain native crops for review.
-    size=(max(1,base.shape[1]//4),max(1,base.shape[0]//4))
-    initial=np.asarray(Image.fromarray(base[...,3]).resize(size))
-    interior=np.asarray(Image.fromarray(initial).filter(ImageFilter.MinFilter(5)))>180
-    for t,frame in frames.items():
-        alpha=np.asarray(Image.fromarray(frame[...,3]).resize(size))
-        reference=np.zeros((*interior.shape,4),np.uint8);reference[...,3]=interior*255
-        transparent=alpha<40;labels=_components(transparent)
-        exterior=np.unique(np.concatenate((labels[0],labels[-1],labels[:,0],labels[:,-1])))
-        enclosed=transparent & ~np.isin(labels,exterior)
-        current=np.zeros_like(reference);current[...,3]=np.where(enclosed,0,255)
-        regions=check_missing_original_regions(reference,current,min_area=4)
-        if regions and regions[0]['area_px']*16>report['new_gap']['area_px']:
-            report['new_gap']={'area_px':regions[0]['area_px']*16,'time':t,
-                               'bbox':[v*4 for v in regions[0]['bbox']]}
     contract=renderer.build_report.get('moduleContract',{}) if hasattr(renderer,'build_report') else {}
     if not contract:
         import json
         contract=json.loads((renderer.rig_dir/'rig-build-report.json').read_text()).get('moduleContract',{})
     modules=contract.get('modules',[])
+    groups = _rigid_gap_groups(renderer, modules, times)
+    # Work at quarter resolution for detection, retain native crops for review.
+    size = (max(1, base.shape[1] // 4), max(1, base.shape[0] // 4))
+    initial = np.asarray(Image.fromarray(base[..., 3]).resize(size))
+    interior = np.asarray(Image.fromarray(initial).filter(ImageFilter.MinFilter(5))) > 180
+    reference = np.zeros((*interior.shape, 4), np.uint8)
+    reference[..., 3] = interior * 255
+    for index, t in enumerate(times):
+        if t == 0.:
+            continue
+        alpha = Image.fromarray(frames[t][..., 3]).resize(size)
+        enclosed, _ = _interior_transparency(alpha)
+        # A closing silhouette can enclose pre-existing exterior air. Only
+        # transparent pixels that replace solid rest interior are candidates.
+        missing = enclosed & interior
+        if not missing.any():
+            continue
+        missing = _rigid_voids(renderer, groups, index, t, base[..., 3], missing)
+        current = np.zeros_like(reference)
+        current[..., 3] = np.where(missing, 0, 255)
+        regions = check_missing_original_regions(reference, current, min_area=4)
+        if regions and regions[0]['area_px']*16>report['new_gap']['area_px']:
+            report['new_gap']={'area_px':regions[0]['area_px']*16,'time':t,
+                               'bbox':[v*4 for v in regions[0]['bbox']]}
     arms=[m for m in modules if m.get('role') in ('arm','upper_arm','forearm','hand')]
     anchors=[m for m in modules if m.get('role') in ('head','torso','body')]
     rows=[];rigid_error=0.
