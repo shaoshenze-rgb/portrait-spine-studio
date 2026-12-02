@@ -174,11 +174,11 @@ def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, ha
             parent_path, parent_digest = parent_ref['report'], parent_ref['sha256']
             parent_report, parent_entries, parent_receipt, _ = load_canvas_intake(
                 parent_path, parent_digest, source_sha256=source_sha256, original=original,
-                root=root, cache=cache, hashes=hashes)
+                root=root, cache=cache, hashes=hashes, parent_ref=parent_ref.get('parent'))
             parent = parent_entries.get(receipt['source_node_id'])
             if (lineage != {'parent_report_sha256': parent_digest, 'source_node_id': receipt['source_node_id'],
-                            'root_source_asset_sha256': parent_receipt['source_sha256']}
-                    or report.get('root_source_asset_sha256') != parent_receipt['source_sha256']
+                            'root_source_asset_sha256': parent_report.get('root_source_asset_sha256', parent_receipt['source_sha256'])}
+                    or report.get('root_source_asset_sha256') != lineage['root_source_asset_sha256']
                     or parent_report['operation'] != 'split-layers'
                     or parent_report['canvas_scene_id'] != report['canvas_scene_id']
                     or parent_receipt['task_id'] == receipt['task_id']

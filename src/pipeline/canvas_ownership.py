@@ -119,55 +119,56 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
     """Return piece masks and registered attachments from an archived recipe."""
     if (evidence['version'] != 1 or evidence['source_sha256'] != source_sha256):
         raise ValueError('Canvas attribution does not match the working source')
-    parent_ref = evidence['root']
-    child_ref = evidence['subsplit']
     common = dict(source_sha256=source_sha256, original=original, root=root, cache=cache, hashes=hashes)
-    parent_path = resolve_evidence_path(parent_ref['report'], root=root)
-    child_path = resolve_evidence_path(child_ref['report'], root=root)
-    parent_report, parent_layers, _, _ = load_canvas_intake(parent_path, parent_ref['sha256'], **common)
-    child_report, child_layers, _, _ = load_canvas_intake(
-        child_path, child_ref['sha256'], parent_ref=parent_ref, **common)
-    parent_id = child_report['source_node_id']
-    if not child_report.get('lineage') or parent_report['operation'] != 'split-layers':
-        raise ValueError('Canvas attribution requires a verified parent and subsplit')
-    first, children = evidence['root_order'], evidence['child_order']
-    for nodes, layers in ((first, parent_layers), (children, child_layers)):
+    root_ref = evidence['root']
+    groups = [(root_ref, evidence['root_order']), (evidence['subsplit'], evidence['child_order'])]
+    descendant = evidence.get('descendant')
+    if descendant is not None:
+        groups.append((descendant['intake'], descendant['order']))
+    alpha, masks = {}, {}
+    pending = original[..., 3] > 0
+    parent_ref = None
+    for depth, (ref, nodes) in enumerate(groups):
+        path = resolve_evidence_path(ref['report'], root=root)
+        report, layers, receipt, _ = load_canvas_intake(path, ref['sha256'], parent_ref=parent_ref, **common)
+        if report['operation'] != 'split-layers' or bool(report.get('lineage')) != bool(depth):
+            raise ValueError('Canvas attribution requires a verified parent and subsplit')
         ids = [node['node_id'] for node in nodes]
         if len(ids) != len(layers) or set(ids) != layers.keys():
             raise ValueError('Canvas attribution must account for each receipt layer exactly once')
-    if next(node for node in first if node['node_id'] == parent_id)['registration']['method'] != 'features':
-        raise ValueError('Canvas subsplit requires the accepted parent registration')
-    alpha = {}
-    parent_pixels = _read_png(child_path.parent / 'canvas-input.png')
-    parent_matrix = np.vstack((_registration_matrix(parent_layers[parent_id]['transform']), [0., 0., 1.]))
-    for nodes, layers, path, target, transform in (
-        (first, parent_layers, parent_path, original, np.eye(3)),
-        (children, child_layers, child_path, parent_pixels, parent_matrix),
-    ):
+        target, transform = original, np.eye(3)
+        if depth:
+            parent_id = receipt['source_node_id']
+            if previous.get(parent_id, {}).get('registration', {}).get('method') != 'features':
+                raise ValueError('Canvas subsplit requires the accepted parent registration')
+            target = _read_png(path.parent / 'canvas-input.png')
+            transform = np.vstack((_registration_matrix(previous_layers[parent_id]['transform']), [0., 0., 1.]))
         for node in nodes:
             node_id = node['node_id']
             if node_id in alpha:
                 raise ValueError('Canvas ancestry reuses a node identity')
             alpha[node_id] = _registered_mask(node, layers[node_id], path, target, original, transform)
-
-    foreground = original[..., 3] > 0
-    root_owner = _assign(foreground, first, alpha, 16)
-    parent_label = next(i for i, node in enumerate(first, 1) if node['node_id'] == parent_id)
-    child_owner = _assign(root_owner == parent_label, children, alpha, 64)
-    masks = {}
-    for nodes, owners in ((first, root_owner), (children, child_owner)):
+        owners = _assign(pending, nodes, alpha, 64 if depth else 16)
+        unresolved = [i for i, node in enumerate(nodes, 1) if node.get('piece') is None]
+        if len(unresolved) != int(depth < len(groups) - 1):
+            raise ValueError('Canvas parent cannot also own subsplit pixels')
         for label, node in enumerate(nodes, 1):
             name = node.get('piece')
-            if node['node_id'] == parent_id:
-                if name is not None:
-                    raise ValueError('Canvas parent cannot also own subsplit pixels')
+            if label in unresolved:
+                pending = owners == label
                 continue
             if not isinstance(name, str) or not name:
                 raise ValueError('Canvas layer has no destination piece')
             if name not in masks:
-                masks[name] = np.zeros(foreground.shape, bool)
+                masks[name] = np.zeros(owners.shape, bool)
             masks[name] |= owners == label
-    return masks, alpha, child_path.parent
+        previous = {node['node_id']: node for node in nodes}
+        # Bind the next receipt to the exact layer whose ownership it replaces.
+        if unresolved:
+            previous = {nodes[unresolved[0]-1]['node_id']: nodes[unresolved[0]-1]}
+        previous_layers = layers
+        parent_ref = {**ref, **({'parent': parent_ref} if parent_ref else {})}
+    return masks, alpha, path.parent
 
 
 def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=None, root, cache, hashes):
@@ -203,8 +204,10 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             raise ValueError('Canvas ownership overlaps or changes visible source pixels')
         extra = (rgba[..., 3] != 0) & ~mask
         if np.any(extra):
-            refs = [node['node_id'] for key in ('root_order', 'child_order')
-                    for node in evidence[key] if node.get('piece') == name]
+            orders = [evidence['root_order'], evidence['child_order']]
+            if evidence.get('descendant') is not None:
+                orders.append(evidence['descendant']['order'])
+            refs = [node['node_id'] for nodes in orders for node in nodes if node.get('piece') == name]
             supported = np.zeros(extra.shape, bool)
             for ref in refs:
                 supported[extra] |= np.all(rgba[extra] == aligned[ref][extra], axis=1)

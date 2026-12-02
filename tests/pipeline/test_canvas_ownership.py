@@ -80,12 +80,12 @@ class CanvasOwnershipTests(unittest.TestCase):
         report = import_layers(receipt, source, cls.source, assets, directory / 'verified', parent_report=parent)
         return directory / 'verified/import-report.json', report['layers']
 
-    def prepare(self, *, edit_recipe=None, edit_layers=None, edit_owner=None):
-        directory = self.child.parent
-        recipe = copy.deepcopy(self.recipe)
+    def prepare(self, *, edit_recipe=None, edit_layers=None, edit_owner=None, recipe=None, sets=None, directory=None):
+        directory = directory or self.child.parent
+        recipe = copy.deepcopy(recipe or self.recipe)
         if edit_recipe:
             edit_recipe(recipe)
-        arrays = {k: v.copy() for k, v in self.sets.items()}
+        arrays = {k: v.copy() for k, v in (sets or self.sets).items()}
         maps = np.zeros(self.original.shape[:2], np.uint8)
         for i, pixels in enumerate(arrays.values(), 1):
             maps[pixels[..., 3] > 0] = i
@@ -121,6 +121,32 @@ class CanvasOwnershipTests(unittest.TestCase):
         self.assertEqual(report['solid_alpha_normalization']['normalized_pixels'], 1)
         comparison = json.loads((parts / 'source_comparison.json').read_text())
         self.assertEqual(comparison['maxRGBA'], 0)
+
+    def test_nested_split_replays_ownership_and_rejects_a_wrong_parent_slot(self):
+        right = self.sets['right']
+        top, bottom = right.copy(), right.copy()
+        top[105:] = 0
+        bottom[:105] = 0
+        report, layers = self.import_fixture('descendant', 'right',
+            self.child.parent / 'canvas-originals/right.png', {'top': top, 'bottom': bottom}, self.child)
+        recipe = copy.deepcopy(self.recipe)
+        recipe['child_order'][1]['piece'] = None
+        recipe['descendant'] = dict(intake=dict(report=str(report), sha256=sha(report)), order=[
+            dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'],
+                residual_px=row['registration']['median_residual_px']))
+            for row in layers])
+        sets = {'other': self.sets['other'], 'left': self.sets['left'], 'top': top, 'bottom': bottom}
+        parts, _, result = self.prepare(recipe=recipe, sets=sets, directory=report.parent)
+        self.assertTrue(result['material_source_policy']['passed'])
+        self.assertEqual(json.loads((parts / 'source_comparison.json').read_text())['maxRGBA'], 0)
+
+        recipe['child_order'][0]['piece'] = None
+        recipe['child_order'][1]['piece'] = 'left'
+        from src.pipeline.canvas_ownership import replay_canvas_ownership
+        with self.assertRaisesRegex(ValueError, 'accepted parent registration'):
+            replay_canvas_ownership(recipe, original=self.original, source_sha256=sha(self.source),
+                                    root=self.root, cache={}, hashes={})
 
     def test_verified_canvas_backing_under_opaque_front(self):
         def add_underlap(layers):
