@@ -112,7 +112,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root):
                 texture.save(path)
                 digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
                 provenance['contour_backing_baseline_sha256'] = layer['sha256']
-                if provenance.get('operation') == 'local-direct-split':
+                if provenance.get('operation') in ('local-direct-split', 'canvas-source-attribution'):
                     provenance['result_asset_sha256'] = digest
         manifest['pieces'].append({
             'id': name, 'module_id': rear['moduleId'], 'kind': rear['kind'], 'parent': rear['parent'],

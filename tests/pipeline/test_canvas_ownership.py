@@ -1,0 +1,192 @@
+import copy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+from PIL import Image
+
+from scripts.canvas_handoff import import_layers, sha
+from src.pipeline.canvas_layer_cleanup import (
+    InvalidMaterialSourceError, check_material_source_policy, prepare_canvas_parts,
+)
+from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+from src.pipeline.contour_backing import prepare_contour_backing
+
+
+class CanvasOwnershipTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.root = Path(cls.folder.name) / 'task'
+        cls.root.mkdir()
+        cls.source = cls.root / 'source.png'
+        cls.source.write_bytes((Path(__file__).resolve().parents[1] /
+                                'fixtures/canvas-ownership/source.png').read_bytes())
+        cls.original = np.array(Image.open(cls.source))
+        parent_pixels = cls.original.copy()
+        parent_pixels[:, :101] = 0
+        other = cls.original.copy()
+        other[:, 101:] = 0
+        cls.parent, root_layers = cls.import_fixture(
+            'root', 'source', cls.source, {'other': other, 'body': parent_pixels})
+        first = parent_pixels.copy()
+        first[:, 200:] = 0
+        second = parent_pixels.copy()
+        second[:, :200] = 0
+        cls.child, children = cls.import_fixture('child', 'body',
+            cls.parent.parent / 'canvas-originals/body.png', {'left': cls.with_underlap(first), 'right': second}, cls.parent)
+        for row in root_layers + children:
+            assert row['status'] == 'aligned_pending_review', row
+        specs = {}
+        for row in root_layers + children:
+            matrix = row['transform']
+            specs[row['node_id']] = {
+                'node_id': row['node_id'], 'piece': None if row['node_id'] == 'body' else row['node_id'],
+                'registration': {'method': 'features', 'transform': matrix,
+                                 'residual_px': row['registration']['median_residual_px']},
+            }
+        cls.recipe = dict(version=1, source_sha256=sha(cls.source),
+            root=dict(report=str(cls.parent), sha256=sha(cls.parent)),
+            subsplit=dict(report=str(cls.child), sha256=sha(cls.child)),
+            root_order=[specs[n] for n in ('other', 'body')],
+            child_order=[specs[n] for n in ('left', 'right')])
+        cls.sets = {'other': other, 'left': first, 'right': second}
+
+    @staticmethod
+    def with_underlap(first):
+        result = first.copy()
+        # The left edge extends uniformly behind the opaque right rectangle.
+        result[18:189, 200:204] = [61, 82, 96, 255]
+        result[30, 205] = [15, 45, 180, 255]
+        return result
+
+    @classmethod
+    def import_fixture(cls, tag, source_id, source, layers, parent=None):
+        directory = cls.root / tag
+        assets = directory / 'assets'
+        assets.mkdir(parents=True)
+        Image.open(source).save(assets / 'base.png')
+        for name, rgba in layers.items():
+            Image.fromarray(rgba).save(assets / (name + '.png'))
+        receipt = directory / 'receipt.json'
+        receipt.write_text(json.dumps(dict(version=1, operation='split-layers', scene_id='fixture-scene',
+            task_id=tag, source_node_id=source_id, source_sha256=sha(source), base_node_id='base',
+            nodes=[dict(node_id=n, asset_sha256=sha(assets / (n + '.png'))) for n in ['base', *layers]])))
+        report = import_layers(receipt, source, cls.source, assets, directory / 'verified', parent_report=parent)
+        return directory / 'verified/import-report.json', report['layers']
+
+    def prepare(self, *, edit_recipe=None, edit_layers=None, edit_owner=None):
+        directory = self.child.parent
+        recipe = copy.deepcopy(self.recipe)
+        if edit_recipe:
+            edit_recipe(recipe)
+        arrays = {k: v.copy() for k, v in self.sets.items()}
+        maps = np.zeros(self.original.shape[:2], np.uint8)
+        for i, pixels in enumerate(arrays.values(), 1):
+            maps[pixels[..., 3] > 0] = i
+        if edit_owner:
+            edit_owner(maps)
+        if edit_layers:
+            edit_layers(arrays)
+        owner_path = directory / (self._testMethodName + '-owner.png')
+        Image.fromarray(maps).save(owner_path)
+        recipe['owner_map'] = dict(file=str(owner_path), sha256=sha(owner_path))
+        recipe_path = directory / (self._testMethodName + '.json')
+        recipe_path.write_text(json.dumps(recipe))
+        manifest = dict(version=1, material_mode='canvas_layers', image_size=[320, 210],
+                        source_image=str(self.source), source_sha256=sha(self.source), pieces=[])
+        plan = dict(general_rig=True, modules=[])
+        for i, (name, pixels) in enumerate(arrays.items(), 1):
+            path = directory / (self._testMethodName + '-' + name + '.png')
+            Image.fromarray(pixels).save(path)
+            provenance = dict(operation='canvas-source-attribution', source_asset_sha256=sha(self.source),
+                result_asset_sha256=sha(path), ownership=dict(file=str(recipe_path), sha256=sha(recipe_path)))
+            manifest['pieces'].append(dict(id=name, module_id=name, kind='rigid', parent=None,
+                pivot=[20., 20.], draw_order=i, image=str(path), sha256=sha(path), provenance=provenance))
+            plan['modules'].append(dict(id=name, role='ground'))
+        parts = self.root / (self._testMethodName + '-parts')
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=self.root)
+        return prepare_canvas_parts(parts, plan, self.root / (self._testMethodName + '-prepared'),
+                                    evidence_root=self.root)
+
+    def test_valid_canvas_parent_and_children(self):
+        _, _, report = self.prepare()
+        self.assertTrue(report['material_source_policy']['passed'])
+        self.assertEqual(report['material_source_policy']['canvas_layers'], ['other', 'left', 'right'])
+
+    def test_verified_canvas_backing_under_opaque_front(self):
+        def add_underlap(layers):
+            layers['left'] = self.with_underlap(layers['left'])
+
+        _, _, report = self.prepare(edit_layers=add_underlap)
+        self.assertTrue(report['material_source_policy']['passed'])
+
+    def test_tampered_child_sha(self):
+        path = self.child.parent / 'canvas-originals/left.png'
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        path.write_bytes(original + b'changed')
+        with self.assertRaises(InvalidMaterialSourceError):
+            self.prepare()
+
+    def test_missing_parent_receipt(self):
+        path = self.parent.parent / 'canvas-receipt.json'
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        path.unlink()
+        with self.assertRaises(InvalidMaterialSourceError):
+            self.prepare()
+
+    def test_verified_ownership_survives_contour_backing(self):
+        parts, plan, _ = self.prepare()
+        revised, report = prepare_contour_backing(parts, {'right': 2.0},
+            self.root / 'contour-backing', evidence_root=self.root)
+        self.assertNotEqual(revised, parts)
+        self.assertEqual(report['material_delta']['maxRGBA'], 0)
+        self.assertTrue(report['patches'])
+        manifest = json.loads((revised / 'parts.json').read_text())
+        entries = manifest['parts']
+
+        def recheck(material):
+            return check_material_source_policy(material, sha(self.source),
+                original=self.original, evidence_root=self.root)
+
+        policy = recheck(entries)
+        self.assertTrue(policy['passed'], policy['invalid_layers'])
+        _, _, cleaned = prepare_canvas_parts(revised, plan, self.root / 'rechecked-backing',
+                                             evidence_root=self.root)
+        self.assertTrue(cleaned['material_source_policy']['passed'])
+
+        changed = next(entry['canvasLayer'] for entry in entries
+                       if 'contour_backing_baseline_sha256' in entry['canvasLayer']['provenance'])
+        path = Path(changed['image'])
+        self.assertEqual(policy['canvas_intake_evidence'][str(path.resolve())], changed['sha256'])
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        path.write_bytes(original + b'changed')
+        self.assertFalse(recheck(entries)['passed'])
+        path.write_bytes(original)
+
+        outside = self.root.parent / 'outside-backing.png'
+        outside.write_bytes(original)
+        changed['image'] = str(outside)
+        self.assertFalse(recheck(entries)['passed'])
+
+    def test_visible_ai_pixel(self):
+        with self.assertRaises(InvalidMaterialSourceError):
+            self.prepare(edit_layers=lambda layers: layers['right'].__setitem__((30, 220), [1, 2, 3, 255]))
+
+    def test_overlapping_unverified_layer(self):
+        with self.assertRaises(InvalidMaterialSourceError):
+            self.prepare(edit_layers=lambda layers: layers['right'].__setitem__((30, 115), [1, 2, 3, 255]))
+
+    def test_gap_in_owner_map(self):
+        with self.assertRaises(InvalidMaterialSourceError):
+            self.prepare(edit_owner=lambda owner: owner.__setitem__((30, 220), 0))
+
+    def test_registration_residual_too_large(self):
+        with self.assertRaises(InvalidMaterialSourceError):
+            self.prepare(edit_recipe=lambda recipe: recipe['child_order'][0]['registration'].update(residual_px=4.0))

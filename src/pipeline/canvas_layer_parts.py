@@ -87,6 +87,12 @@ def validate_material_provenance(provenance, *, source_sha256, result_sha256):
         parent_sha = derivation.get('parent_aligned_sha256') or derivation.get('source_sha256')
         if parent_sha != source_sha256:
             raise ValueError('Local direct split parent SHA mismatch')
+    elif op == 'canvas-source-attribution':
+        if provenance.get('source_asset_sha256') != source_sha256:
+            raise ValueError('Canvas ownership source SHA mismatch')
+        if provenance.get('result_asset_sha256') != result_sha256:
+            raise ValueError('Canvas ownership result SHA mismatch')
+        return
     elif op in ('split-layers', 'edit-image', 'remove-background'):
         for key in ('scene_id', 'node_id', 'task_id'):
             if not isinstance(provenance.get(key), str) or not provenance[key].strip():
@@ -115,7 +121,7 @@ def _registration_matrix(value):
     return matrix
 
 
-def verify_canvas_intake(provenance, *, source_sha256, original, root, cache, hashes):
+def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, hashes, parent_ref=None):
     from scripts.canvas_handoff import _downsample_rgba, assess_canvas_split_quality, warp_rgba
     from .canvas_layer_cleanup import clean_layer
 
@@ -136,9 +142,13 @@ def verify_canvas_intake(provenance, *, source_sha256, original, root, cache, ha
                 raise ValueError('Expected original Canvas PNG')
             return np.array(image), image.mode
 
-    path = resolve_evidence_path(provenance.get('import_report'), root=root)
+    path = resolve_evidence_path(path, root=root)
     directory = path.parent
-    key = (path, provenance.get('import_report_sha256'))
+    key = (path, digest)
+    if parent_ref is not None and not isinstance(parent_ref, dict):
+        raise ValueError('Invalid Canvas parent reference')
+    if key in cache and cache[key][3] != parent_ref:
+        raise ValueError('Canvas intake used with inconsistent ancestry')
     size = [original.shape[1], original.shape[0]]
     if key not in cache:
         if path.name != 'import-report.json' or any((directory / marker).exists() for marker in
@@ -149,7 +159,7 @@ def verify_canvas_intake(provenance, *, source_sha256, original, root, cache, ha
                                            directory, 2 * 1024 * 1024))
         operation = receipt['operation']
         if (report['version'] != 1 or receipt['version'] != 1 or report['status'] != 'needs_layer_review'
-                or report.get('lineage') is not None or operation not in ('split-layers', 'edit-image')
+                or operation not in ('split-layers', 'edit-image')
                 or report['operation'] != operation or report['input_sha256'] != source_sha256
                 or report['image_size'] != size or report['source_asset_sha256'] != receipt['source_sha256']
                 or report['canvas_scene_id'] != receipt['scene_id'] or report['source_node_id'] != receipt['source_node_id']
@@ -157,6 +167,26 @@ def verify_canvas_intake(provenance, *, source_sha256, original, root, cache, ha
                        for key in ('scene_id', 'source_node_id', 'task_id'))):
             raise ValueError('Canvas receipt does not belong to this intake or working image')
         read_raw(directory / 'canvas-input.png', receipt['source_sha256'], directory)
+        lineage = report.get('lineage')
+        if lineage is not None:
+            if parent_ref is None or operation != 'split-layers':
+                raise ValueError('Canvas subsplit requires its parent receipt')
+            parent_path, parent_digest = parent_ref['report'], parent_ref['sha256']
+            parent_report, parent_entries, parent_receipt, _ = load_canvas_intake(
+                parent_path, parent_digest, source_sha256=source_sha256, original=original,
+                root=root, cache=cache, hashes=hashes)
+            parent = parent_entries.get(receipt['source_node_id'])
+            if (lineage != {'parent_report_sha256': parent_digest, 'source_node_id': receipt['source_node_id'],
+                            'root_source_asset_sha256': parent_receipt['source_sha256']}
+                    or report.get('root_source_asset_sha256') != parent_receipt['source_sha256']
+                    or parent_report['operation'] != 'split-layers'
+                    or parent_report['canvas_scene_id'] != report['canvas_scene_id']
+                    or parent_receipt['task_id'] == receipt['task_id']
+                    or parent is None or parent['status'] != 'aligned_pending_review'
+                    or parent['raw_sha256'] != receipt['source_sha256']):
+                raise ValueError('Canvas subsplit does not match the verified parent layer')
+        elif parent_ref is not None:
+            raise ValueError('Canvas root input does not match the working source')
         nodes = receipt['nodes']
         base = receipt.get('base_node_id')
         count_ok = 2 <= len(nodes) <= 100 if operation == 'split-layers' else len(nodes) == 1
@@ -192,10 +222,18 @@ def verify_canvas_intake(provenance, *, source_sha256, original, root, cache, ha
             aligned_for_gate.append((ident, _downsample_rgba(cleaned)))
         if operation == 'split-layers' and (report['quality_gate']['passed'] is not True
                 or report['quality_gate']['verdict'] != 'pass'
-                or not assess_canvas_split_quality(report['layers'], aligned_for_gate, original)['passed']):
+                or not assess_canvas_split_quality(report['layers'], aligned_for_gate, original,
+                                                  is_subsplit=lineage is not None)['passed']):
             raise ValueError('Canvas split failed intake quality checks')
-        cache[key] = (report, entries)
-    report, entries = cache[key]
+        cache[key] = (report, entries, receipt, parent_ref)
+    return cache[key]
+
+
+def verify_canvas_intake(provenance, *, source_sha256, original, root, cache, hashes):
+    report, entries, _, _ = load_canvas_intake(
+        provenance.get('import_report'), provenance.get('import_report_sha256'),
+        source_sha256=source_sha256, original=original, root=root, cache=cache, hashes=hashes,
+    )
     layer = entries.get(provenance['node_id'])
     if (report['operation'] != provenance['operation'] or report['canvas_scene_id'] != provenance['scene_id']
             or report['source_asset_sha256'] != provenance['source_asset_sha256'] or layer is None
