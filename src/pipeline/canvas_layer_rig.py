@@ -222,18 +222,28 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
     if general_rig:
         import cv2
         static_opaque = np.zeros((h, w), dtype=bool)
-        for part in sorted(material['parts'], key=lambda row: row['drawOrder']):
-            if not part.get('enabled', True):
-                continue
+        ordered = sorted((p for p in material['parts'] if p.get('enabled', True)), key=lambda row: row['drawOrder'])
+        occupancy = np.zeros((h, w), np.uint16)
+        for part in ordered:
+            occupancy += arrays[part['name']]
+        for part in ordered:
             name = part['name']
             owner = by_id[part['moduleId']]
             if owner.get('parent') is None and owner['motion_type'] == 'static':
                 static_opaque |= alphas[name] == 255
-            elif (owner.get('parent') is None and owner['role'] == 'effect_group'
-                  and static_opaque.any()):
-                distance = cv2.distanceTransform(np.pad(static_opaque.astype(np.uint8), 1),
-                                                 cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
-                drift_margins[name] = max(0., float(distance[arrays[name]].min()) - 1.)
+            elif owner.get('parent') is None and owner['role'] == 'effect_group':
+                mask = arrays[name]
+                if static_opaque.any():
+                    distance = cv2.distanceTransform(np.pad(static_opaque.astype(np.uint8), 1),
+                                                     cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
+                    drift_margins[name] = max(0., float(distance[mask].min()) - 1.)
+                # A truly detached island can also translate in empty space. The
+                # viewport and all other setup layers bound the allowed sweep.
+                clear = occupancy == mask.astype(np.uint16)
+                if np.all(clear[mask]):
+                    distance = cv2.distanceTransform(np.pad(np.uint8(clear), 1),
+                                                     cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
+                    drift_margins[name] = max(drift_margins.get(name, 0.), float(distance[mask].min()) - 1.)
     bones = [{'name': 'root', 'pos': [w/2., float(h)], 'role': 'root'}]
     chains, skin, projection, centerline_warnings = {}, {}, [], []
     for m in modules:

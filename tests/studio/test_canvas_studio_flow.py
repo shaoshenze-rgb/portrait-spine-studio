@@ -90,7 +90,10 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 path = '/api/jobs/' + job['job_id']
                 before = job['rig_build_count']
                 with patch('src.pipeline.canvas_layer_cleanup.prepare_canvas_parts', return_value=(parts, plan, {})), \
-                     patch('src.pipeline.contour_backing.measure_slot_travel', return_value={'head': 40., 'flame': flame_travel}):
+                     patch('src.pipeline.contour_backing.measure_slot_travel', return_value={'head': 40., 'flame': flame_travel}), \
+                     patch('src.pipeline.contour_backing.measure_contact_travel', return_value={
+                         ('body', 'head'): {'relative_travel_px': 40.},
+                         ('body', 'flame'): {'relative_travel_px': flame_travel}}):
                     status, failure = self.post(path + '/apply-canvas-layers',
                                                {'parts_dir': str(self.parts), 'plan': str(self.planpath)})
                 self.assertEqual((status, failure.get('errorCode')), (400, 'CONTOUR_BACKING_LIMIT'), failure)
@@ -143,7 +146,9 @@ class CanvasStudioFlowTests(unittest.TestCase):
         _, job = self.post('/api/jobs', {'filename': 'distant-seam.png',
             'image_base64': base64.b64encode(self.source.read_bytes()).decode()})
         with patch('src.pipeline.canvas_layer_cleanup.prepare_canvas_parts', return_value=(parts, plan, {})), \
-             patch('src.pipeline.contour_backing.measure_slot_travel', return_value={'head': 40.}):
+             patch('src.pipeline.contour_backing.measure_slot_travel', return_value={'head': 40.}), \
+             patch('src.pipeline.contour_backing.measure_contact_travel', return_value={
+                 ('body', 'head'): {'relative_travel_px': 40.}}):
             status, failure = self.post(f"/api/jobs/{job['job_id']}/apply-canvas-layers",
                                        {'parts_dir': str(self.parts), 'plan': str(self.planpath)})
         self.assertEqual((status, failure.get('errorCode')), (400, 'CONTOUR_BACKING_LIMIT'), failure)
@@ -153,7 +158,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.assertFalse(list(output.glob('*-preview-*.mp4')))
         report = json.loads((output / 'contour-backing/limit-report.json').read_text())
         self.assertEqual(report['patches'], [])
-        self.assertEqual(report['needs_review'], [{'front': 'head', 'rear': 'body', 'required_width_px': 42}])
+        self.assertEqual(report['needs_review'], [{'front': 'head', 'rear': 'body', 'required_width_px': 42, 'relative_travel_px': 40.}])
 
     def test_general_review_requires_two_people_and_invalidates_old_revision(self):
         from src.gates.human_preview import general_rig_review_gates

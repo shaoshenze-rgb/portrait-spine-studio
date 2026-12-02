@@ -30,6 +30,106 @@ def measure_slot_travel(skeleton, duration, fps):
     return {slot['name']: peak for slot, peak in zip(slots, peaks)}
 
 
+def _contact_weights(points, rest, triangles):
+    """Locate native image pixel centers in the rest triangles."""
+    vertices = np.full((len(points), 3), -1, dtype=np.int32)
+    weights = np.zeros((len(points), 3))
+    for triangle in triangles:
+        corners = rest[triangle]
+        low, high = corners.min(axis=0), corners.max(axis=0)
+        inside = np.flatnonzero((vertices[:, 0] < 0) &
+            np.all((points >= low - 1e-6) & (points <= high + 1e-6), axis=1))
+        if not len(inside):
+            continue
+        system = (corners[1:] - corners[0]).T
+        if abs(np.linalg.det(system)) < 1e-9:
+            continue
+        uv = (points[inside] - corners[0]) @ np.linalg.inv(system).T
+        barycentric = np.column_stack((1 - uv.sum(axis=1), uv))
+        valid = (barycentric >= -1e-6).all(axis=1)
+        vertices[inside[valid]] = triangle
+        weights[inside[valid]] = barycentric[valid]
+    if (vertices < 0).any():
+        return None
+    return vertices, weights
+
+
+def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel):
+    """Measure paired opaque seam samples in the baked loop, in source pixels."""
+    from scipy.ndimage import distance_transform_edt
+
+    material = json.loads((parts_dir / 'parts.json').read_text())
+    parts = sorted((p for p in material['parts'] if p.get('enabled', True)), key=lambda p: p['drawOrder'])
+    slots = {slot['name']: slot for slot in skeleton.slots}
+    if set(travel) != set(slots):
+        raise ValueError('Slot measurements do not match the baked rig')
+    skeleton.apply('idle', 0.)
+    rest = {name: skeleton.attachment_vertices(slot) for name, slot in slots.items()}
+    tracks = {name: [] for name in slots}
+    for frame in range(1, math.ceil(duration * fps * 2) + 1):
+        skeleton.apply('idle', min(duration, frame / (fps * 2)))
+        for name, slot in slots.items():
+            tracks[name].append(skeleton.attachment_vertices(slot)[0] - rest[name][0])
+    alphas = {}
+    for part in parts:
+        with Image.open(part['canvasLayer']['image']) as image:
+            alphas[part['name']] = np.array(image.getchannel('A'))
+    pairs = {}
+    for i, rear in enumerate(parts):
+        name = rear['name']
+        rx, ry, rw, rh = rear['bbox']
+        for front in parts[i+1:]:
+            other = front['name']
+            peak = travel[name] + travel[other]
+            if peak < .01:
+                continue
+            fx, fy, fw, fh = front['bbox']
+            reach = math.ceil(peak) + ANTIALIAS_PX
+            x0, y0 = max(0, fx-reach, rx-reach), max(0, fy-reach, ry-reach)
+            x1, y1 = min(material['canvas'][0], fx+fw+reach, rx+rw+reach), min(material['canvas'][1], fy+fh+reach, ry+rh+reach)
+            if x0 >= x1 or y0 >= y1:
+                continue
+            box = np.s_[y0:y1, x0:x1]
+            donors = alphas[name][box] == 255
+            targets = (alphas[other][box] == 255) & (alphas[name][box] == 0)
+            if not donors.any() or not targets.any():
+                continue
+            distance, indices = distance_transform_edt(~donors, return_indices=True)
+            # Include every disjoint contour within reach; a nearer seam does
+            # not bound the motion at any other seam of the same pair.
+            boundary = targets & ~cv2.erode(targets.astype('uint8'), np.ones((3, 3), np.uint8)).astype(bool)
+            y, x = np.where(boundary & (distance <= reach))
+            if not len(x):
+                continue
+            paired = indices[:, y, x]
+            front_points = np.column_stack((x+x0, y+y0))
+            rear_points = np.column_stack((paired[1]+x0, paired[0]+y0))
+            def weights_for(slot_name, points):
+                vertices, _, triangles, _ = rest[slot_name]
+                world = (points + .5) * [1, -1] + [-origin[0], origin[1]]
+                return _contact_weights(world, vertices, triangles)
+            f = weights_for(other, front_points)
+            r = weights_for(name, rear_points)
+            if f is None or r is None:
+                pairs[name, other] = dict(relative_travel_px=peak, measurement='conservative_vertex_bound',
+                    contact_bbox=[int(x.min())+x0, int(y.min())+y0, int(x.max())+x0+1, int(y.max())+y0+1])
+                continue
+            fr, fw = f
+            rr, rear_weights = r
+            maximum, sample, frame_at = 0., 0, 0
+            for frame, (a, b) in enumerate(zip(tracks[other], tracks[name]), 1):
+                delta = np.sum(a[fr] * fw[..., None], axis=1) - np.sum(b[rr] * rear_weights[..., None], axis=1)
+                square = np.sum(delta * delta, axis=1)
+                at = int(square.argmax())
+                if square[at] > maximum:
+                    maximum, sample, frame_at = float(square[at]), at, frame
+            pairs[name, other] = dict(relative_travel_px=math.sqrt(maximum), measurement='paired_seam',
+                front_point=front_points[sample].tolist(), rear_point=rear_points[sample].tolist(),
+                time_s=frame_at/(fps*2),
+                contact_bbox=[int(x.min())+x0, int(y.min())+y0, int(x.max())+x0+1, int(y.max())+y0+1])
+    return pairs
+
+
 def extend_under_contour(rear, front_alpha, width):
     """Copy nearest opaque rear material into empty areas under the opaque front."""
     donors = rear[..., 3] == 255
@@ -45,7 +145,7 @@ def extend_under_contour(rear, front_alpha, width):
     return patch
 
 
-def prepare_contour_backing(parts_dir, travel, out, *, evidence_root):
+def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_travel=None):
     """Create separate material. Rest-visible pixels and existing rear pixels are immutable."""
     material = json.loads((parts_dir / 'parts.json').read_text())
     size = material['canvas']
@@ -76,7 +176,13 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root):
                 rear_travel = travel.get(name, 0.)
                 if not front.get('enabled', True) or max(front_travel, rear_travel) < .01:
                     continue
-                width = math.ceil(front_travel + rear_travel) + ANTIALIAS_PX
+                contact = {} if contact_travel is None else contact_travel.get((name, front_name))
+                if contact is None:
+                    continue
+                relative = contact.get('relative_travel_px', front_travel + rear_travel)
+                if relative < .01:
+                    continue
+                width = math.ceil(relative) + ANTIALIAS_PX
                 fx, fy, fw, fh = front['bbox']
                 reach = width
                 x0, y0 = max(0, fx - reach, rx - reach), max(0, fy - reach, ry - reach)
@@ -94,7 +200,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root):
                         distance = cv2.distanceTransform((~donors).astype(np.uint8), cv2.DIST_L2,
                                                          cv2.DIST_MASK_PRECISE)
                         if np.any(target & (distance <= width)):
-                            needs_review.append({'front': front_name, 'rear': name, 'required_width_px': width})
+                            needs_review.append({'front': front_name, 'rear': name, 'required_width_px': width, **contact})
                     continue
                 patch = extend_under_contour(region, alpha, width)
                 if not patch.any():
@@ -106,7 +212,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root):
                     texture.paste(Image.fromarray(updated), box[:2])
                     changed = True
                     patches.append({'front': front_name, 'rear': name, 'width_px': width,
-                                    'pixels': int(patch.sum())})
+                                    'pixels': int(patch.sum()), **contact})
             if changed:
                 assets = out / 'layers'
                 assets.mkdir(parents=True, exist_ok=True)

@@ -218,14 +218,16 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
 
 
 def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain):
-    from src.pipeline.contour_backing import measure_slot_travel, prepare_contour_backing
+    from src.pipeline.contour_backing import measure_contact_travel, measure_slot_travel, prepare_contour_backing
     from src.studio.vision_schema import VisionReviewRequired
 
     rig = out / 'rig'
     renderer = SpineRenderer(rig)
     travel = measure_slot_travel(renderer.sk, spec['duration'], spec['fps'])
     folder = out / 'contour-backing'
-    parts, report = prepare_contour_backing(parts_dir, travel, folder, evidence_root=root)
+    contacts = measure_contact_travel(renderer.sk, (renderer.origin_x, renderer.origin_y),
+                                      spec['duration'], spec['fps'], parts_dir, travel)
+    parts, report = prepare_contour_backing(parts_dir, travel, folder, evidence_root=root, contact_travel=contacts)
     report['slot_travel_px'] = travel
     if report['needs_review']:
         folder.mkdir(parents=True, exist_ok=True)

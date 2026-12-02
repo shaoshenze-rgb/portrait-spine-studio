@@ -152,6 +152,44 @@ class CanvasLayerRigTests(unittest.TestCase):
                 alpha = renderer.frame(frame / 30, slot_names=slots)[..., 3]
                 self.assertEqual(np.count_nonzero(alpha < baseline), 0, (margin, frame))
 
+    def test_detached_effect_moves_in_clear_air(self):
+        plan = copy.deepcopy(self.plan)
+        plan['general_rig'] = True
+        flame = next(m for m in plan['modules'] if m['id'] == 'flame')
+        flame.update(parent=None, motion_type='rigid', motion='sway', pivot=[.80, .69])
+        flame.pop('locked_root')
+        flame.pop('centerline')
+        plan['connections'] = [c for c in plan['connections'] if c['b'] != 'flame']
+        parts = json.loads((self.parts / 'parts.json').read_text())
+        source = Path(parts['originalSource'])
+        manifest = dict(version=1, material_mode='canvas_layers', source_image=str(source),
+                        source_sha256=sha(source), image_size=parts['canvas'], pieces=[])
+        for part in parts['parts']:
+            layer = part['canvasLayer']
+            name = part['name']
+            path = Path(layer['image'])
+            if name == 'flame':
+                path = self.root / 'detached.png'
+                image = Image.new('RGBA', (64, 64))
+                image.paste((245, 85, 5, 200), (48, 41, 55, 49))
+                image.save(path)
+            manifest['pieces'].append(dict(id=name, module_id=name,
+                kind='rigid', parent=None if name == 'flame' else part['parent'],
+                pivot=[.8*64, .69*64] if name == 'flame' else part['pivot'],
+                draw_order=part['drawOrder'], image=str(path), sha256=sha(path),
+                provenance={**layer['provenance'], 'result_asset_sha256':sha(path)}))
+        target = self.root / 'detached-parts'
+        materialize_canvas_layer_parts(manifest, target, evidence_root=self.root)
+        spec = compile_canvas_layer_bindings(target, plan, self.root / 'detached-spec',
+            evidence_root=self.root, strict_placement=False)
+        rig = self.root / 'detached-rig'
+        build_rig(target, spec, rig)
+        renderer = SpineRenderer(rig)
+        rest = renderer.frame(0, slot_names={'flame'})
+        end = renderer.frame(8, slot_names={'flame'})
+        self.assertGreater(np.count_nonzero(rest[...,3] != renderer.frame(3, slot_names={'flame'})[...,3]), 0)
+        np.testing.assert_array_equal(rest, end)
+
     def assert_rgb_pulse_preserves_alpha(self, renderer, slot):
         animation = renderer.sk.json['animations']['idle']
         self.assertEqual(set(animation['slots'][slot]), {'rgb'})
@@ -292,6 +330,98 @@ class CanvasLayerRigTests(unittest.TestCase):
                                                 self.root / 'wide-backing', evidence_root=ROOT)
         self.assertEqual(wide, parts)
         self.assertEqual(report['needs_review'][0]['required_width_px'], 42)
+
+    def test_local_contour_measures_relative_travel_and_blocks_over_limit(self):
+        from src.pipeline.contour_backing import (measure_contact_travel, measure_slot_travel,
+                                                   prepare_contour_backing)
+
+        parts = self.root / 'local-seam-parts'
+        manifest = self.contour_fixture_manifest()
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=ROOT)
+
+        class BakedSeam:
+            slots = [{'name': 'body'}, {'name': 'head'}]
+
+            def apply(self, animation, time):
+                self.time = time
+
+            def attachment_vertices(self, slot):
+                world = np.array([[0., 0.], [64., 0.], [64., -64.], [0., -64.]])
+                if slot['name'] == 'head':
+                    world[:, 0] += self.time * self.peak
+                else:
+                    world[:, 0] += self.time * self.rear
+                return world, None, [[0, 1, 2], [0, 2, 3]], None
+
+        rig = BakedSeam()
+        rig.peak, rig.rear = 40., 36.
+        for relative in (4., 40.):
+            rig.rear = rig.peak - relative
+            travel = measure_slot_travel(rig, 1., 4)
+            contacts = measure_contact_travel(rig, (0., 0.), 1., 4, parts, travel)
+            self.assertAlmostEqual(contacts['body', 'head']['relative_travel_px'], relative)
+            _, report = prepare_contour_backing(parts, travel, self.root / f'local-{relative}',
+                evidence_root=ROOT, contact_travel=contacts)
+            if relative < 24:
+                self.assertFalse(report['needs_review'])
+                self.assertEqual(report['patches'][0]['width_px'], 6)
+            else:
+                self.assertEqual(report['needs_review'][0]['required_width_px'], 42)
+
+    def test_disjoint_far_contact_is_measured_and_recorded_as_over_limit(self):
+        from src.pipeline.contour_backing import (measure_contact_travel, measure_slot_travel,
+                                                   prepare_contour_backing)
+
+        manifest = self.contour_fixture_manifest()
+        for piece in manifest['pieces']:
+            image = Image.new('RGBA', (64, 64))
+            if piece['id'] == 'body':
+                for top in (5, 44):
+                    image.paste((20, 40, 80, 255), (2, top, 15, top + 9))
+            else:
+                image.paste((90, 40, 10, 255), (15, 5, 25, 14))
+                image.paste((90, 40, 10, 255), (24, 44, 34, 53))
+            path = self.root / (piece['id'] + '-disjoint.png')
+            image.save(path)
+            piece.update(image=str(path), sha256=sha(path))
+            piece['provenance']['result_asset_sha256'] = piece['sha256']
+        parts = self.root / 'disjoint-parts'
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=ROOT)
+
+        class TwoSeams:
+            slots = [{'name': 'body'}, {'name': 'head'}]
+
+            def apply(self, animation, time):
+                self.time = time
+
+            def attachment_vertices(self, slot):
+                points = np.array([[0., 0.], [64., 0.], [64., -32.], [0., -32.],
+                                   [64., -64.], [0., -64.]])
+                if slot['name'] == 'head':
+                    points[4:, 0] += 60 * self.time
+                return points, None, [[0, 1, 2], [0, 2, 3], [3, 2, 4], [3, 4, 5]], None
+
+        rig = TwoSeams()
+        travel = measure_slot_travel(rig, 1., 4)
+        contacts = measure_contact_travel(rig, (0., 0.), 1., 4, parts, travel)
+        contact = contacts['body', 'head']
+        self.assertGreater(contact['relative_travel_px'], 24)
+        self.assertGreaterEqual(contact['front_point'][1], 44)
+        self.assertEqual(contact['front_point'][0] - contact['rear_point'][0], 10)
+        # The formal preview path rejects the measured over-limit contact and persists its evidence.
+        from scripts.canvas_to_spine import build_contour_candidate
+        from src.studio.vision_schema import VisionReviewRequired
+
+        out = self.root / 'disjoint-preview'
+        with patch('scripts.canvas_to_spine.SpineRenderer') as render:
+            render.return_value.sk = rig
+            render.return_value.origin_x = render.return_value.origin_y = 0.
+            with self.assertRaises(VisionReviewRequired) as caught:
+                build_contour_candidate(parts, {}, {'duration': 1., 'fps': 4}, out, ROOT, 'agile_full', 1.)
+        self.assertEqual(caught.exception.code, 'CONTOUR_BACKING_LIMIT')
+        report = json.loads((out / 'contour-backing/limit-report.json').read_text())
+        self.assertEqual(report['needs_review'][0]['front_point'], contact['front_point'])
+        self.assertGreater(report['needs_review'][0]['required_width_px'], 24)
 
     def test_general_hardware_rejects_combined_ancestor_rotation_after_bake(self):
         from src.studio.vision_schema import VisionReviewRequired

@@ -75,6 +75,9 @@ def measure_screen_track(anchor, proximal, tip, visible=None):
 
 
 def _support_kind(module, pose_type):
+    if (module.get('generalRig') and pose_type == 'grounded' and module['role'] == 'lower_body'
+            and not module.get('parent') and _is_static(module)):
+        return 'planted_lower_body'
     if module['role'] == 'ground':
         return 'ground_or_contact_shadow'
     if module['role'] == 'foot' and _is_static(module):
@@ -84,6 +87,31 @@ def _support_kind(module, pose_type):
 
 def _is_static(module):
     return module.get('motion') == 'static' or module.get('motionProfile') == 'static'
+
+
+def _general_support_exemptions(rig_spec, modules):
+    contract = rig_spec.get('moduleContract', {})
+    if not contract.get('generalRig'):
+        return False, False
+    active = {row['id']: row for row in modules if row.get('pieces') and not _is_static(row)}
+    integrated = False
+    for contact in contract.get('contacts', []):
+        if contact.get('type') != 'grip':
+            continue
+        parent = active.get(contact['a']['module'], {})
+        weapon = active.get(contact['b']['module'], {})
+        if (parent.get('role') in {'torso', 'body'} and weapon.get('role') == 'weapon'
+                and weapon.get('parent') == parent['id'] and weapon.get('shape') == 'rigid'
+                and weapon.get('motionProfile') == 'follow'):
+            integrated = True
+            break
+    grounded = rig_spec.get('pose_type') == 'grounded' and any(
+        row.get('pieces') and row.get('role') == 'lower_body'
+        and row.get('parent') is None and _is_static(row)
+        and any(child.get('parent') == row['id'] and child.get('role') in {'torso', 'body'}
+                for child in active.values())
+        for row in modules)
+    return integrated, grounded
 
 
 def motion_structure_issues(rig_spec, modules, inventory):
@@ -103,13 +131,14 @@ def motion_structure_issues(rig_spec, modules, inventory):
     def active(role, side):
         return [row for row in by_role.get((role, side), []) if not _is_static(row)]
 
+    integrated, grounded_support = _general_support_exemptions(rig_spec, modules)
     check('head', any(active(role, side) for role in HEAD_ROLES for side in (None, 'L', 'R')))
     fish_tail = any(row.get('role') == 'fish_tail' and row.get('category') == 'limbs'
                     for row in inventory.get('substitutions', []))
     for side in ('L', 'R'):
         arms = {row['id'] for row in active('upper_arm', side)}
-        check('arm_' + side, any(row.get('parent') in arms for row in active('forearm', side)))
-        if fish_tail:
+        check('arm_' + side, integrated or any(row.get('parent') in arms for row in active('forearm', side)))
+        if fish_tail or grounded_support:
             continue
         thighs = active('upper_leg', side)
         shins = active('lower_leg', side)
@@ -208,7 +237,7 @@ def _trace_modules(skeleton, image_dir, modules, active_slots, duration, canvas,
     picked = []
     for module in modules:
         bone = skeleton.by_name.get(module.get('bone'))
-        if not bone or not _category(module['role']) or _support_kind(module, pose_type):
+        if not bone or not (_category(module['role']) or module.get('generalRig')) or _support_kind(module, pose_type):
             continue
         pivot = bone.matrix()[:, 2]
         candidates = [point for name in module['pieces'] if name in slots
@@ -257,7 +286,7 @@ def _trace_modules(skeleton, image_dir, modules, active_slots, duration, canvas,
     return measured
 
 
-def evaluate_motion_floor(modules, measurements, body_height, policy, inventory, exposure_proof=None, *, pose_type=None):
+def evaluate_motion_floor(modules, measurements, body_height, policy, inventory, exposure_proof=None, *, pose_type=None, anchored_grip=False):
     """Evaluate metrics and source-bound applicability independently of the renderer."""
     diagnostics = {'status': 'pass', 'sample_gain': 1.0, 'sample_hz': 60, 'body_height_px': body_height,
                    'categories': {}, 'modules': [], 'issues': []}
@@ -292,13 +321,20 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
                'support': support,
                'angle_peak_to_peak_deg': None, 'tip_peak_from_rest_px': None,
                'tip_peak_from_rest_height_pct': None, 'moving': False, 'meets_reference': False}
-        if metric and level:
+        if metric and (level or module.get('generalRig')):
             tracks = metric if isinstance(metric, list) else [metric]
-            floor = policy['categories'][level]
+            floor = policy['categories'].get(level)
+            general = module.get('generalRig')
             def moving(track):
+                if general and level == 'effects':
+                    return not static and (track['absolute_tip_peak_px'] >= 1.0 or module.get('rgb_pulse', False))
+                if general and (level is None or module.get('motionProfile') == 'follow'):
+                    return not static and track['absolute_tip_peak_px'] >= 1.0
                 return not static and track['relative_to_torso_px'] > EPSILON and track['absolute_tip_peak_px'] > EPSILON
 
             def qualifies(track):
+                if floor is None:
+                    return moving(track) and effective >= policy['healthy_scale_min']
                 return not conflicts.keys() & set(module.get('pieces', [])) and moving(track) and (effective >= floor['minimum_motion_scale'] if level == 'effects' else
                     track['angle_peak_to_peak_deg'] >= floor['angle_peak_to_peak_deg'] and
                     track['tip_peak_from_rest_px'] * 100 / body_height >= floor['tip_peak_from_rest_height_pct'])
@@ -308,6 +344,8 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
             row.update(angle_peak_to_peak_deg=_round(best['angle_peak_to_peak_deg']), tip_peak_from_rest_px=_round(shift),
                        tip_peak_from_rest_height_pct=_round(shift * 100 / body_height), moving=moving(best),
                        meets_reference=qualifies(best), visible_samples=best.get('visible_samples'))
+        if module.get('generalRig') and not support and (not row['meets_reference'] or effective < policy['healthy_scale_min']):
+            issues.append({'code': 'active_module_below_floor', 'module': module_id})
         diagnostics['modules'].append(row)
         if level:
             by_class[level].append(row)
@@ -322,7 +360,9 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
         row = {'label': LABELS[key], 'status': 'pass', 'moving_modules': sum(item['moving'] for item in rows),
                'qualified_modules': passing, 'minimum_moving_modules': necessary, 'modules': [item['id'] for item in rows],
                'angle_floor_deg': floor['angle_peak_to_peak_deg'], 'displacement_floor_height_pct': floor['tip_peak_from_rest_height_pct']}
-        if absent and not rows:
+        if key == 'limbs' and not rows and anchored_grip:
+            row.update(status='not_applicable', reason='双手与武器共用握持组，站地固定下盘按支撑验收')
+        elif absent and not rows:
             row.update(status='not_applicable', reason=declaration['reason'])
         elif absent or passing < necessary:
             row.update(status='fail', reason='原图不适用声明与现有部件冲突' if absent else '没有足够的可测达标模块')
@@ -434,7 +474,8 @@ def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=
     ratios = rig_spec.get('canvas_motion_ratios', {})
     skeleton_path = Path(skeleton_path)
     build = _read(skeleton_path.parent / 'rig-build-report.json')
-    modules = [dict(module, effective_scale=build['gain'] * module.get('motion_scale', 1.) * ratios.get(module['id'], 1.))
+    general = bool(rig_spec.get('moduleContract', {}).get('generalRig'))
+    modules = [dict(module, generalRig=general, effective_scale=build['gain'] * module.get('motion_scale', 1.) * ratios.get(module['id'], 1.))
                for module in modules]
     source = Path(parts['originalSource'])
     source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -449,11 +490,23 @@ def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=
     active = {part['name'] for part in parts['parts'] if part.get('enabled', True)}
     pose_type = rig_spec.get('pose_type')
     metrics = _trace_modules(skeleton, images, modules, active, float(rig_spec['duration']), build['canvas'], build['origin'], pose_type)
+    if general:
+        slots = skeleton.json['animations']['idle'].get('slots', {})
+        for module in modules:
+            if module['role'] == 'effect_group':
+                pulse = any(len({key['color'] for key in slots.get(piece, {}).get('rgb', [])}) > 1
+                            for piece in module['pieces'] if piece in active)
+                module['rgb_pulse'] = pulse
+                if pulse and not metrics.get(module['id']):
+                    metrics[module['id']] = dict(angle_peak_to_peak_deg=0., tip_peak_from_rest_px=0.,
+                        absolute_tip_peak_px=0., relative_to_torso_px=0.)
     binding = motion_binding(rig_spec, parts, source_sha)
     proof = _verify_exposure_proof(plan, modules, parts, source_sha, binding, build['preset'], evidence_root, parts_root=parts_root)
     inventory = _source_inventory(source_sha)
-    result = evaluate_motion_floor(modules, metrics, height, policy, inventory, proof, pose_type=pose_type)
     active_modules = [module for module in modules if active.intersection(module['pieces'])]
+    integrated, grounded = _general_support_exemptions(rig_spec, active_modules)
+    result = evaluate_motion_floor(modules, metrics, height, policy, inventory, proof,
+                                   pose_type=pose_type, anchored_grip=integrated and grounded)
     structure = motion_structure_issues(rig_spec, active_modules, inventory)
     required_groups = {'head', 'arm_L', 'arm_R', 'legs', 'weapon', 'soft'}
     for group, category in (('weapon', 'weapon'), ('soft', 'soft')):
@@ -465,6 +518,10 @@ def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=
             required_groups.discard(group)
     if all(absent.get(side, {}).get('status') == 'not_applicable' and absent[side].get('reason', '').strip()
            for side in ('leg_L', 'leg_R')):
+        required_groups.discard('legs')
+    if integrated:
+        required_groups -= {'arm_L', 'arm_R', 'weapon'}
+    if grounded:
         required_groups.discard('legs')
     grouping = inspect_contact_motion(skeleton.json, active_modules, float(rig_spec['duration']), required=required_groups,
                                       contacts=rig_spec.get('moduleContract', {}).get('contacts', []))

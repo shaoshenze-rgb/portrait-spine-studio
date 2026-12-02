@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from src.gates.motion_floor import (REFERENCE, evaluate_motion_floor, measure_screen_track, motion_binding, motion_structure_issues, requires_motion_floor,
-                                    _same_patched_pixels, _verify_exposure_proof, _visibility)
+                                    _general_support_exemptions, _same_patched_pixels, _verify_exposure_proof, _visibility)
 from src.studio.server import StudioJobManager
 
 
@@ -32,6 +32,77 @@ class MotionFloorTests(unittest.TestCase):
                'canvas_diagnostics': {'motion_floor': report, 'exposure_stress': {'status': 'pass'}}}
         self.assertEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'needs_fix'}, job)[0], 'red')
         self.assertNotEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'approved_locked', 'locked': True}, job)[0], 'red')
+
+    def test_general_held_hardware_requires_real_amplitude(self):
+        modules = {row['id']: dict(row, generalRig=True, pieces=[row['id']])
+                   for row in self.modules if row['role'] != 'arm'}
+        modules['torso'].update(parent='lower_body', shape='rigid', motionProfile='sway')
+        modules['weapon'].update(parent='torso', shape='rigid', motionProfile='follow')
+        modules['lower_body'] = dict(id='lower_body', role='lower_body', parent=None,
+            pieces=['lower_body'], shape='rigid', motion='static', motionProfile='static',
+            generalRig=True, effective_scale=1.)
+        modules['head'] = dict(modules['torso'], id='head', role='head', parent='torso', pieces=['head'])
+        rig = dict(pose_type='grounded', moduleContract=dict(generalRig=True, modules=list(modules.values()),
+            contacts=[dict(type='grip', a={'module': 'torso'}, b={'module': 'weapon'})]))
+        metrics = copy.deepcopy(self.measurements)
+        metrics['head'] = metrics['torso']
+        metrics['weapon']['relative_to_torso_px'] = 0.
+
+        def evaluate(spec, expected_exemptions):
+            parts = spec['moduleContract']['modules']
+            exemptions = _general_support_exemptions(spec, parts)
+            self.assertEqual(exemptions, expected_exemptions)
+            report = evaluate_motion_floor(parts, metrics, 1000, self.policy, {},
+                pose_type=spec['pose_type'], anchored_grip=all(exemptions))
+            return report, motion_structure_issues(spec, parts, {})
+
+        report, issues = evaluate(rig, (True, True))
+        self.assertEqual(issues, [])
+        self.assertEqual(report['status'], 'pass')
+        self.assertEqual(report['categories']['limbs']['status'], 'not_applicable')
+        self.assertEqual(report['categories']['weapon']['status'], 'pass')
+
+        weapon = modules['weapon']
+        for key, value in (('effective_scale', .115), ('absolute_tip_peak_px', 0.),
+                           ('tip_peak_from_rest_px', 1.)):
+            with self.subTest(below_floor=key):
+                target = weapon if key == 'effective_scale' else metrics['weapon']
+                prior = target[key]
+                target[key] = value
+                report, _ = evaluate(rig, (True, True))
+                self.assert_red(report, 'active_module_below_floor')
+                target[key] = prior
+
+        cases = ('wrong_parent', 'weapon_sway', 'airborne', 'missing_lower', 'disconnected_lower')
+        for case in cases:
+            with self.subTest(invalid_structure=case):
+                invalid = copy.deepcopy(rig)
+                rows = invalid['moduleContract']['modules']
+                by_id = {row['id']: row for row in rows}
+                if case == 'wrong_parent':
+                    by_id['weapon']['parent'] = 'lower_body'
+                elif case == 'weapon_sway':
+                    by_id['weapon']['motionProfile'] = 'sway'
+                elif case == 'airborne':
+                    invalid['pose_type'] = 'airborne'
+                elif case == 'missing_lower':
+                    rows.remove(by_id['lower_body'])
+                else:
+                    by_id['torso']['parent'] = None
+                missing_arms = case in ('wrong_parent', 'weapon_sway')
+                report, issues = evaluate(invalid, (not missing_arms, missing_arms))
+                self.assertEqual({issue['part'] for issue in issues},
+                                 {'arm_L', 'arm_R'} if missing_arms else {'leg_L', 'leg_R'})
+                self.assert_red(report, 'category_below_floor')
+                self.assertEqual(report['categories']['limbs']['status'], 'fail')
+
+    def test_general_missing_weapon_is_not_automatically_exempt(self):
+        self.modules = [dict(row, generalRig=True) for row in self.modules if row['role'] != 'weapon']
+        for inventory in ({}, {'categories': {'weapon': {'status': 'present'}}}):
+            with self.subTest(inventory=inventory):
+                report = self.evaluate(inventory=inventory)
+                self.assert_red(report, 'category_below_floor')
+                self.assertEqual(report['categories']['weapon']['status'], 'fail')
 
     def test_full_scale(self):
         self.assertEqual(self.evaluate()['status'], 'pass')
