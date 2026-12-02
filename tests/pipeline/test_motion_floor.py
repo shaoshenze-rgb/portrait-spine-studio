@@ -62,18 +62,16 @@ class MotionFloorTests(unittest.TestCase):
         self.assertEqual(report['categories']['limbs']['status'], 'not_applicable')
         self.assertEqual(report['categories']['weapon']['status'], 'pass')
 
-        weapon = modules['weapon']
-        for key, value in (('effective_scale', .115), ('absolute_tip_peak_px', 0.),
-                           ('tip_peak_from_rest_px', 1.)):
+        for key, value in (('absolute_tip_peak_px', 0.), ('tip_peak_from_rest_px', 1.)):
             with self.subTest(below_floor=key):
-                target = weapon if key == 'effective_scale' else metrics['weapon']
+                target = metrics['weapon']
                 prior = target[key]
                 target[key] = value
                 report, _ = evaluate(rig, (True, True))
                 self.assert_red(report, 'active_module_below_floor')
                 target[key] = prior
 
-        cases = ('wrong_parent', 'weapon_sway', 'airborne', 'missing_lower', 'disconnected_lower')
+        cases = ('wrong_parent', 'weapon_soft', 'airborne', 'missing_lower', 'disconnected_lower')
         for case in cases:
             with self.subTest(invalid_structure=case):
                 invalid = copy.deepcopy(rig)
@@ -81,20 +79,39 @@ class MotionFloorTests(unittest.TestCase):
                 by_id = {row['id']: row for row in rows}
                 if case == 'wrong_parent':
                     by_id['weapon']['parent'] = 'lower_body'
-                elif case == 'weapon_sway':
-                    by_id['weapon']['motionProfile'] = 'sway'
+                elif case == 'weapon_soft':
+                    by_id['weapon']['shape'] = 'soft'
                 elif case == 'airborne':
                     invalid['pose_type'] = 'airborne'
                 elif case == 'missing_lower':
                     rows.remove(by_id['lower_body'])
                 else:
                     by_id['torso']['parent'] = None
-                missing_arms = case in ('wrong_parent', 'weapon_sway')
+                missing_arms = case in ('wrong_parent', 'weapon_soft')
                 report, issues = evaluate(invalid, (not missing_arms, missing_arms))
                 self.assertEqual({issue['part'] for issue in issues},
                                  {'arm_L', 'arm_R'} if missing_arms else {'leg_L', 'leg_R'})
                 self.assert_red(report, 'category_below_floor')
                 self.assertEqual(report['categories']['limbs']['status'], 'fail')
+
+    def test_general_uses_measured_soft_and_grip_motion_with_global_floor(self):
+        modules = [dict(row, generalRig=True) for row in self.modules]
+        scarf = next(row for row in modules if row['role'] == 'hair')
+        scarf['effective_scale'] = .36
+        weapon = next(row for row in modules if row['role'] == 'weapon')
+        weapon.update(motionProfile='sway', integrated_sway=True)
+        self.measurements['weapon']['angle_peak_to_peak_deg'] = 2.1
+
+        def evaluate(gain):
+            return evaluate_motion_floor(modules, self.measurements, 1000, self.policy, {}, bake_gain=gain)
+
+        self.assertEqual(evaluate(1.)['status'], 'pass')
+        self.assert_red(evaluate(.79), 'bake_gain_below_floor')
+        self.measurements['hair']['angle_peak_to_peak_deg'] = 1.
+        self.assert_red(evaluate(1.), 'active_module_below_floor')
+        self.measurements['hair']['angle_peak_to_peak_deg'] = 4.
+        self.measurements['weapon']['tip_peak_from_rest_px'] = 2.
+        self.assert_red(evaluate(1.), 'active_module_below_floor')
 
     def test_general_missing_weapon_is_not_automatically_exempt(self):
         self.modules = [dict(row, generalRig=True) for row in self.modules if row['role'] != 'weapon']

@@ -102,7 +102,7 @@ def _general_support_exemptions(rig_spec, modules):
         weapon = active.get(contact['b']['module'], {})
         if (parent.get('role') in {'torso', 'body'} and weapon.get('role') == 'weapon'
                 and weapon.get('parent') == parent['id'] and weapon.get('shape') == 'rigid'
-                and weapon.get('motionProfile') == 'follow'):
+                and weapon.get('motionProfile') in {'follow', 'sway'}):
             integrated = True
             break
     grounded = rig_spec.get('pose_type') == 'grounded' and any(
@@ -286,11 +286,13 @@ def _trace_modules(skeleton, image_dir, modules, active_slots, duration, canvas,
     return measured
 
 
-def evaluate_motion_floor(modules, measurements, body_height, policy, inventory, exposure_proof=None, *, pose_type=None, anchored_grip=False):
+def evaluate_motion_floor(modules, measurements, body_height, policy, inventory, exposure_proof=None, *, pose_type=None, anchored_grip=False, bake_gain=1.):
     """Evaluate metrics and source-bound applicability independently of the renderer."""
     diagnostics = {'status': 'pass', 'sample_gain': 1.0, 'sample_hz': 60, 'body_height_px': body_height,
                    'categories': {}, 'modules': [], 'issues': []}
     issues = diagnostics['issues']
+    if any(row.get('generalRig') for row in modules) and bake_gain < policy['healthy_scale_min']:
+        issues.append({'code': 'bake_gain_below_floor', 'gain': bake_gain})
     by_class = {key: [] for key in ROLES}
     piece_classes = {}
     for module in modules:
@@ -309,7 +311,7 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
         level = _category(module['role']) if not support else None
         static = _is_static(module)
         healthy = not support and not static and module.get('motionProfile') != 'follow'
-        if healthy and effective < 1 - EPSILON:
+        if healthy and not module.get('generalRig') and effective < 1 - EPSILON:
             tuned.append(module_id)
             low, high = policy['single_joint_tweak']
             if effective < policy['healthy_scale_min'] - EPSILON:
@@ -334,7 +336,16 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
 
             def qualifies(track):
                 if floor is None:
-                    return moving(track) and effective >= policy['healthy_scale_min']
+                    if not general:
+                        return moving(track) and effective >= policy['healthy_scale_min']
+                    if module['role'] in HEAD_ROLES:
+                        return (moving(track) and track['angle_peak_to_peak_deg'] >= 2.5
+                                and track['absolute_tip_peak_px'] * 100 / body_height >= .1)
+                    return moving(track) and track['absolute_tip_peak_px'] * 100 / body_height >= .05
+                if general and module.get('integrated_sway'):
+                    return (moving(track) and track['angle_peak_to_peak_deg'] >= 1.
+                            and track['tip_peak_from_rest_px'] * 100 / body_height
+                            >= floor['tip_peak_from_rest_height_pct'])
                 return not conflicts.keys() & set(module.get('pieces', [])) and moving(track) and (effective >= floor['minimum_motion_scale'] if level == 'effects' else
                     track['angle_peak_to_peak_deg'] >= floor['angle_peak_to_peak_deg'] and
                     track['tip_peak_from_rest_px'] * 100 / body_height >= floor['tip_peak_from_rest_height_pct'])
@@ -344,7 +355,7 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
             row.update(angle_peak_to_peak_deg=_round(best['angle_peak_to_peak_deg']), tip_peak_from_rest_px=_round(shift),
                        tip_peak_from_rest_height_pct=_round(shift * 100 / body_height), moving=moving(best),
                        meets_reference=qualifies(best), visible_samples=best.get('visible_samples'))
-        if module.get('generalRig') and not support and (not row['meets_reference'] or effective < policy['healthy_scale_min']):
+        if module.get('generalRig') and not support and not row['meets_reference']:
             issues.append({'code': 'active_module_below_floor', 'module': module_id})
         diagnostics['modules'].append(row)
         if level:
@@ -474,8 +485,11 @@ def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=
     ratios = rig_spec.get('canvas_motion_ratios', {})
     skeleton_path = Path(skeleton_path)
     build = _read(skeleton_path.parent / 'rig-build-report.json')
-    general = bool(rig_spec.get('moduleContract', {}).get('generalRig'))
-    modules = [dict(module, generalRig=general, effective_scale=build['gain'] * module.get('motion_scale', 1.) * ratios.get(module['id'], 1.))
+    from src.pipeline.module_rig import integrated_sway_weapons
+    contract = rig_spec.get('moduleContract', {})
+    general = bool(contract.get('generalRig'))
+    sway = integrated_sway_weapons(contract)
+    modules = [dict(module, generalRig=general, integrated_sway=module['id'] in sway, effective_scale=build['gain'] * module.get('motion_scale', 1.) * ratios.get(module['id'], 1.))
                for module in modules]
     source = Path(parts['originalSource'])
     source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -506,7 +520,7 @@ def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=
     active_modules = [module for module in modules if active.intersection(module['pieces'])]
     integrated, grounded = _general_support_exemptions(rig_spec, active_modules)
     result = evaluate_motion_floor(modules, metrics, height, policy, inventory, proof,
-                                   pose_type=pose_type, anchored_grip=integrated and grounded)
+                                   pose_type=pose_type, anchored_grip=integrated and grounded, bake_gain=build['gain'])
     structure = motion_structure_issues(rig_spec, active_modules, inventory)
     required_groups = {'head', 'arm_L', 'arm_R', 'legs', 'weapon', 'soft'}
     for group, category in (('weapon', 'weapon'), ('soft', 'soft')):

@@ -142,7 +142,7 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         'modules': modules, 'connections': copy.deepcopy(plan.get('connections', [])),
         'occlusions': declared_occlusions, 'uncertainties': plan.get('uncertainties', []),
     }, input_sha256=material['sourceSHA256'], image_size=(w, h), material_mode='canvas_layers',
-        allow_partial_preview=motion_floor_required and not strict_placement)
+        allow_partial_preview=motion_floor_required and not strict_placement, general_rig=general_rig)
     modules = _topological(contract['modules'])
     body = np.zeros((h, w), bool)
     for m in modules:

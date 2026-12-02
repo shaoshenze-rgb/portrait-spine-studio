@@ -678,7 +678,27 @@ def validate_expanded_soft_chains(contract: dict, parent_of: dict) -> None:
         _validate_soft_bone_graph(module, parent_of, require_present=True)
 
 
-def _validate_typed_motion(module: dict, by_id: dict) -> None:
+def integrated_sway_weapons(contract):
+    """Find the general-rig rigid grip groups eligible for local sway."""
+    from src.studio.module_contract import is_integrated_grip_host
+
+    if not contract.get('generalRig'):
+        return set()
+    modules = {row['id']: row for row in contract['modules']}
+    eligible = set()
+    for row in contract.get('contacts', []):
+        if row.get('type') != 'grip':
+            continue
+        parent = modules.get(row['a']['module'], {})
+        weapon = modules.get(row['b']['module'], {})
+        if (is_integrated_grip_host(parent.get('role'), parent.get('motionProfile'))
+                and weapon.get('parent') == parent['id'] and weapon.get('role') == 'weapon'
+                and weapon.get('shape') == 'rigid' and weapon.get('motionProfile') == 'sway'):
+            eligible.add(weapon['id'])
+    return eligible
+
+
+def _validate_typed_motion(module: dict, by_id: dict, *, integrated_sway=False) -> None:
     role, shape, profile = module.get("role"), module.get("shape"), module.get("motionProfile")
     motion_field = module.get("motion")
     if motion_field not in ("required", "static"):
@@ -705,7 +725,7 @@ def _validate_typed_motion(module: dict, by_id: dict) -> None:
         raise VisionReviewRequired("effect_group软链必须lockedRoot。")
     if role == "armor" and (shape != "rigid" or profile not in ("sway", "follow")):
         raise VisionReviewRequired("护甲必须是rigid且motion为sway或follow。")
-    if role == "weapon" and (shape != "rigid" or profile != "follow"):
+    if role == "weapon" and (shape != "rigid" or (profile != "follow" and not integrated_sway)):
         raise VisionReviewRequired("武器必须是rigid且motion为follow。")
 
 
@@ -722,6 +742,8 @@ def validate_module_rig_spec(rig: dict) -> None:
     for c in rig.get("ik",[]):
         if c.get("stretch") or c.get("compress") or c.get("softness") or c.get("mix",1)!=1:
             raise VisionReviewRequired("硬模块IK不得伸缩或软混合。")
+    by_id = {m["id"]: m for m in contract["modules"]}
+    permitted_sway = integrated_sway_weapons(contract)
     for module in contract["modules"]:
         driver = module["bone"]
         if driver not in bones:
@@ -745,7 +767,7 @@ def validate_module_rig_spec(rig: dict) -> None:
                     raise VisionReviewRequired("软模块只能使用本模块的受限链。")
         if module["shape"]=="soft":
             _validate_soft_bones(module, rig, bones)
-        _validate_typed_motion(module, {m["id"]: m for m in contract["modules"]})
+        _validate_typed_motion(module, by_id, integrated_sway=module["id"] in permitted_sway)
 
 
 def _motion_family(role: str) -> str:
@@ -854,6 +876,7 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
             out.append((amp * factor, harmonic, phase(lag, harmonic)))
         return out
     modules = list(rig["moduleContract"]["modules"])
+    sway_weapons = integrated_sway_weapons(rig["moduleContract"])
     signs, slots = _assign_lateral_signs(modules)
     torso_mod = next((m for m in modules if m.get("parent") is None and _motion_family(m.get("role") or "") == "torso"), None)
     if torso_mod is None:
@@ -932,6 +955,12 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
                 "tx": terms((sign * 6.5, 1, lag + 0.12), (-sign * 3.0, 3, lag + 0.25)),
                 "ty": terms((9.5, 2, lag + 0.10), (4.0, 3, lag + 0.28)),
             }
+            continue
+        if m["id"] in sway_weapons:
+            motion[bn] = {"rotate": [(1.45, 2, 0.)]}
+            continue
+        if family == "head" and rig["moduleContract"].get("generalRig"):
+            motion[bn] = {"rotate": [(1.55, 2, 0.)]}
             continue
         if family == "head":
             motion[bn] = {

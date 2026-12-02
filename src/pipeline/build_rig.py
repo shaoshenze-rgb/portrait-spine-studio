@@ -44,10 +44,15 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None):
     modules = _hardware_modules(contract)
     if not modules:
         return []
+    from .module_rig import integrated_sway_weapons
+
+    sway = integrated_sway_weapons(contract)
     runtime = Skeleton(skeleton)
     targets = {mid: runtime.by_name[module["bone"]] for mid, module in modules.items()}
     runtime.apply("idle", 0.)
     rest = {mid: math.atan2(bone.c, bone.a) for mid, bone in targets.items()}
+    rest_matrix = {mid: bone.matrix().copy() for mid, bone in targets.items()}
+    rest_inverse = {mid: np.linalg.inv(matrix[:, :2]) for mid, matrix in rest_matrix.items()}
     contours = contours or {}
     points = []
     for name, item in contours.items():
@@ -56,7 +61,7 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None):
         world = np.asarray(item["world"])
         local = np.linalg.solve(origin[:, :2], (world - origin[:, 2]).T).T
         points.append((item["module"], bone, local, world))
-    angles, travel = {}, {}
+    angles, travel, distortion = {}, {}, {}
     for index in range(1, math.ceil(duration * fps * 4) + 1):
         time = min(duration, index / (fps * 4))
         runtime.apply("idle", time)
@@ -64,12 +69,26 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None):
             angle = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - rest[mid]), 360.))
             if angle > HARDWARE_WORLD_LIMIT_DEG + 1e-6 and angle > angles.get(mid, (0., 0.))[0]:
                 angles[mid] = (angle, time)
+            matrix = bone.matrix()
+            relative = matrix[:, :2] @ rest_inverse[mid]
+            error = float(np.max(np.abs(relative.T @ relative - np.eye(2))))
+            if error > 1e-5 or np.linalg.det(relative) <= 0:
+                distortion.setdefault(mid, time)
+            if mid in sway:
+                # Angular arc travel grows with the weapon length. Its grip pivot
+                # still obeys the same translation limit as other rigid hardware.
+                distance = float(np.linalg.norm(matrix[:, 2] - rest_matrix[mid][:, 2]))
+                if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
+                    travel[mid] = distance, time
         for mid, bone, local, world in points:
+            if mid in sway:
+                continue
             matrix = bone.matrix()
             distance = float(np.linalg.norm(local @ matrix[:, :2].T + matrix[:, 2] - world, axis=1).max())
             if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
                 travel[mid] = (distance, time)
-    return ([{"module": mid, "degrees": round(angle, 6), "time": time}
+    return ([{"module": mid, "deformation": True, "time": time} for mid, time in distortion.items()] +
+            [{"module": mid, "degrees": round(angle, 6), "time": time}
              for mid, (angle, time) in angles.items()] +
             [{"module": mid, "pixels": round(distance, 6), "time": time}
              for mid, (distance, time) in travel.items()])
@@ -122,11 +141,12 @@ def _bake_grips_with_hardware_limits(skel, module_contract, duration, fps, hardw
         if not violations:
             break
         first = violations[0]
-        if "degrees" in first or attempt == 3:
+        if "pixels" not in first or attempt == 3:
             from src.studio.vision_schema import VisionReviewRequired
             error = VisionReviewRequired(
                 f"硬件或握持组 {first['module']} 在 {first['time']:.3f}s 超过世界角度或轮廓位移上限。")
-            error.code = "HARDWARE_WORLD_ROTATION" if "degrees" in first else "HARDWARE_WORLD_TRAVEL"
+            error.code = ("HARDWARE_WORLD_DEFORMATION" if "deformation" in first else
+                          "HARDWARE_WORLD_ROTATION" if "degrees" in first else "HARDWARE_WORLD_TRAVEL")
             error.details = {"violations": violations}
             raise error
         base = copy.deepcopy(base)
@@ -809,7 +829,7 @@ def build_rig(
             for b in sk.bones
         }
         if module_contract:
-            from .module_rig import resolve_module_motion
+            from .module_rig import integrated_sway_weapons, resolve_module_motion
             motion = resolve_module_motion(rig_spec, preset, duration=duration)
             if module_contract.get("generalRig"):
                 by_id = {module["id"]: module for module in module_contract["modules"]}
@@ -818,11 +838,14 @@ def build_rig(
                 for module in by_id.values():
                     if module["role"] == "weapon" and module.get("parent") in by_id:
                         hardware.add(by_id[module["parent"]]["bone"])
-                for bone in hardware:
+                sway = {by_id[mid]["bone"] for mid in integrated_sway_weapons(module_contract)}
+                heads = {row["bone"] for row in by_id.values() if row["role"] in {"head", "face"}}
+                for bone in (hardware - sway) | heads:
                     rotation = motion.get(bone, {}).get("rotate", [])
                     bound = 2 * gain * sum(abs(amplitude) for amplitude, _, _ in rotation)
-                    if bound > HARDWARE_WORLD_LIMIT_DEG:
-                        motion[bone]["rotate"] = [(amplitude * HARDWARE_WORLD_LIMIT_DEG / bound, harmonic, phase)
+                    limit = HARDWARE_WORLD_LIMIT_DEG if bone in hardware else 3.5
+                    if bound > limit:
+                        motion[bone]["rotate"] = [(amplitude * limit / bound, harmonic, phase)
                                                    for amplitude, harmonic, phase in rotation]
         else:
             motion = resolve_preset_motion(

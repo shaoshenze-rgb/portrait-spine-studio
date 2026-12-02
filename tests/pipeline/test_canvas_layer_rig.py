@@ -423,6 +423,61 @@ class CanvasLayerRigTests(unittest.TestCase):
         self.assertEqual(report['needs_review'][0]['front_point'], contact['front_point'])
         self.assertGreater(report['needs_review'][0]['required_width_px'], 24)
 
+    def test_integrated_weapon_sway_build_and_world_limits(self):
+        from src.pipeline.build_rig import hardware_world_violations
+        from src.studio.vision_schema import VisionReviewRequired
+
+        plan = copy.deepcopy(self.plan)
+        weapon = next(row for row in plan['modules'] if row['id'] == 'flame')
+        weapon.update(role='weapon', motion_type='rigid', motion='sway')
+        weapon.pop('locked_root')
+        weapon.pop('centerline')
+        plan['connections'][0]['type'] = 'grip'
+        manifest = json.loads((self.parts / 'parts.json').read_text())
+        material = dict(version=1, material_mode='canvas_layers', image_size=manifest['canvas'],
+            source_image=manifest['originalSource'], source_sha256=manifest['originalSourceSHA256'], pieces=[])
+        for part in manifest['parts']:
+            layer = part['canvasLayer']
+            material['pieces'].append(dict(id=part['name'], module_id=part['moduleId'],
+                kind='rigid', parent=part['parent'], pivot=part['pivot'], draw_order=part['drawOrder'],
+                image=layer['image'], sha256=layer['sha256'], provenance=layer['provenance']))
+        parts = self.root / 'weapon-parts'
+        materialize_canvas_layer_parts(material, parts, evidence_root=self.root)
+
+        def compile_plan():
+            return compile_canvas_layer_bindings(parts, plan, self.root / 'sway-spec', evidence_root=self.root)
+
+        with self.assertRaises(VisionReviewRequired):
+            compile_plan()
+        plan['general_rig'] = True
+        spec = compile_plan()
+        target = self.root / 'sway-rig'
+        build_rig(parts, spec, target)
+        runtime = SpineRenderer(target).sk
+        baked = runtime.json
+        contract = spec['moduleContract']
+        bone = next(row['bone'] for row in contract['modules'] if row['id'] == 'flame')
+        from src.pipeline.module_rig import resolve_module_motion
+
+        follow_spec = copy.deepcopy(spec)
+        follow_modules = {row['id']: row for row in follow_spec['moduleContract']['modules']}
+        follow_modules['flame']['motionProfile'] = 'follow'
+        follow_motion = resolve_module_motion(follow_spec, 'agile_full')
+        self.assertIn(follow_modules['body']['bone'], follow_motion)
+        self.assertNotIn(bone, follow_motion)
+
+        keys = baked['animations']['idle']['bones'][bone]['rotate']
+        self.assertGreater(max(abs(key['value']) for key in keys), 1.)
+        self.assertFalse(hardware_world_violations(baked, contract, 8., 30))
+
+        for field, limit in (('rotate', 'degrees'), ('scale', 'deformation')):
+            invalid = copy.deepcopy(baked)
+            motion = invalid['animations']['idle']['bones'][bone]
+            values = {'value': 3.} if field == 'rotate' else {'x': 1.1, 'y': 1.}
+            motion[field] = [{'time': 0., **({'value': 0.} if field == 'rotate' else {'x': 1., 'y': 1.})},
+                             {'time': 1., **values}]
+            self.assertTrue(any(limit in issue for issue in hardware_world_violations(invalid, contract, 8., 30)))
+
     def test_general_hardware_rejects_combined_ancestor_rotation_after_bake(self):
         from src.studio.vision_schema import VisionReviewRequired
 

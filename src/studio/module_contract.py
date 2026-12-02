@@ -191,9 +191,13 @@ def validate_hidden_attachment_region(parent_mask, targets, point):
     return region
 
 
+def is_integrated_grip_host(role, profile):
+    return role in ('torso', 'body') and profile in ('breath', 'sway')
+
+
 def validate_module_contract(payload: Any, *, input_sha256: str,
                              image_size: Sequence[int], material_mode: str = 'source_sliced',
-                             allow_partial_preview: bool = False) -> Dict[str, Any]:
+                             allow_partial_preview: bool = False, general_rig: bool = False) -> Dict[str, Any]:
     allow_partial_preview = allow_partial_preview and material_mode == 'canvas_layers'
     if material_mode not in ('source_sliced', 'canvas_layers'):
         raise VisionValidationError('未知内部材质验证模式。')
@@ -321,8 +325,8 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
             if kind != "rigid" or profile not in ("sway", "follow"):
                 raise VisionReviewRequired(mid + " 护甲必须是rigid且motion为sway或follow。")
         if role == "weapon":
-            if kind != "rigid" or profile != "follow":
-                raise VisionReviewRequired(mid + " 武器必须是rigid且motion为follow。")
+            if kind != "rigid" or profile not in (('follow', 'sway') if general_rig else ('follow',)):
+                raise VisionReviewRequired(mid + " 武器必须为刚性，并使用获准的握持动作。")
         if "locked_root" in module:
             if type(module["locked_root"]) is not bool:
                 raise VisionValidationError("locked_root必须是布尔值。")
@@ -474,8 +478,12 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
         edge_map[a, b] = kind
         if math.dist(conn["point"], by_id[b]["pivot"]) > 1e-6:
             raise VisionReviewRequired("连接点须与子模块pivot一致。")
-        if kind == "grip" and (by_id[b]["motion"] != "follow" or by_id[b]["motion_type"] != "rigid"):
-            raise VisionReviewRequired("刚性握持子件必须follow，共同变换保持接触。")
+        if kind == "grip":
+            host, child = by_id[a], by_id[b]
+            integrated_sway = (general_rig and child['role'] == 'weapon' and child['motion'] == 'sway'
+                               and is_integrated_grip_host(host['role'], host['motion']))
+            if child['motion_type'] != 'rigid' or (child['motion'] != 'follow' and not integrated_sway):
+                raise VisionReviewRequired("握持摆动只允许用于活动躯干下的合体刚性武器。")
     for mid, m in by_id.items():
         if m["parent"] is not None and (m["parent"], mid) not in edge_map:
             raise VisionReviewRequired(mid + " 缺少显式父子接触声明。")
