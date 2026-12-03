@@ -163,7 +163,7 @@ def _verified_canvas_air(material, root, source_parts_dir):
         return {}
     provenance = attributed[0]['canvasLayer']['provenance']
     recipe = resolve_evidence_path(provenance['ownership']['file'], root=root)
-    if recipe.stat().st_size > 2 * 1024 * 1024 or not json.loads(recipe.read_text()).get('occluded_backing'):
+    if recipe.stat().st_size > 2 * 1024 * 1024:
         return {}
     if source_parts_dir is not None:
         # Cleanup may reattribute tiny visible fragments. Reverify the intake

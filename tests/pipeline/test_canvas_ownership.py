@@ -250,7 +250,10 @@ class CanvasOwnershipTests(unittest.TestCase):
     def test_mixed_psd_partition_replays_verified_crop(self):
         self.check_mixed_psd_partition(cropped=True)
 
-    def check_mixed_psd_partition(self, *, cropped=False):
+    def test_mixed_psd_partition_marks_artist_blank_backing_as_reviewed(self):
+        self.check_mixed_psd_partition(hole=True)
+
+    def check_mixed_psd_partition(self, *, cropped=False, hole=False):
         from psd_tools import PSDImage
         from psd_tools.api.layers import PixelLayer
         from psd_tools.constants import BlendMode
@@ -258,17 +261,30 @@ class CanvasOwnershipTests(unittest.TestCase):
         from src.pipeline.psd_layer_split import PsdPartSpec, split_from_psd
 
         tag = 'blended-crop' if cropped else 'blended-psd'
+        tag += '-hole' if hole else ''
         directory = self.root / tag
         directory.mkdir()
         parent = self.sets['left'] | self.sets['right']
         front = np.zeros_like(parent)
         covered = np.s_[75:125, 152:179] if cropped else np.s_[88:118, 158:180]
         front[covered] = [29, 51, 173, 255]
+        hole_area = np.s_[98:108, 162:170]
+        if hole:
+            # The painter leaves authored blank background inside the opaque front leaf.
+            parent = parent.copy()
+            parent[hole_area] = 0
+        native_layer = self.sets['other']
+        faint = (100, 166)
+        if hole:
+            # A faint painter stroke (alpha 15) is dropped by split output under
+            # the opaque front but must never become reviewed backing air.
+            native_layer = native_layer.copy()
+            native_layer[faint] = [200, 30, 200, 15]
         glow = np.zeros_like(parent)
         glow[70:132, 131:239] = [145, 45, 22, 150]
         rim = np.zeros_like(parent)
         rim[81:107, 136:195] = [40, 180, 200, 220]
-        authored = [self.sets['other'], parent, front, glow, rim]
+        authored = [native_layer, parent, front, glow, rim]
         psd = PSDImage.new('RGBA', (320, 210), color=(0, 0, 0, 0))
         names = ['Native', 'Combined', 'Front', 'Glow', 'Rim']
         for index, (name, rgba) in enumerate(zip(names, authored)):
@@ -322,6 +338,8 @@ class CanvasOwnershipTests(unittest.TestCase):
         owner = np.zeros(visible.shape[:2], np.uint8)
         owner[self.sets['left'][..., 3] > 0] = 1
         owner[self.sets['right'][..., 3] > 0] = 2
+        if hole:
+            owner[hole_area] = 0
         recipe_path = report.parent / 'ownership.json'
         recipe = dict(version=1, source_sha256=sha(parent_path), root=dict(report=str(report), sha256=sha(report)),
             root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
@@ -362,6 +380,23 @@ class CanvasOwnershipTests(unittest.TestCase):
 
         self.assertTrue(rest_difference_pass(diff(composite)))
         self.assertTrue(validate(rows)['passed'])
+        if hole:
+            from src.pipeline.canvas_ownership import verify_canvas_ownership
+            air = verify_canvas_ownership(rows[1:3], source_sha256=sha(original_path), original=visible,
+                                          root=self.root, cache={}, hashes={}, native_entries=[rows[0], rows[3]])
+            # The opaque front leaf guarantees painter-blank background under it.
+            self.assertTrue(air['native'][100, 165])
+            self.assertFalse(split.rgba['native'][faint][3])
+            self.assertFalse(air['native'][faint])
+            self.assertTrue(air['left'][102, 164])
+            self.assertTrue(air['right'][102, 164])
+            # Authored pixels and semi-transparent overlay-only coverage stay unreviewed.
+            native_opaque = np.argwhere(split.rgba['native'][..., 3] == 255)[0]
+            self.assertFalse(air['native'][tuple(native_opaque)])
+            self.assertFalse(air['left'][100, 159])
+            # Outside every higher solid leaf nothing is reviewed.
+            self.assertFalse(air['native'][5, 160])
+            self.assertFalse(air['native'][200, 160])
         if cropped:
             def validate_recipe(candidate):
                 recipe_path.write_text(json.dumps(candidate))
@@ -692,6 +727,111 @@ class CanvasOwnershipTests(unittest.TestCase):
         material = json.loads((parts/'parts.json').read_text())
         verified = _verified_canvas_air(material, self.root, parts)
         np.testing.assert_array_equal(verified['left'], safe == 255)
+
+    def prepare_occluded_backing_parts(self, painter):
+        """Paint verified deep backing into the left texture under the opaque right piece."""
+        directory = self.child.parent
+        input_path = directory / 'deep-edit-input.png'
+        input_path.write_bytes(self.source.read_bytes())
+        output_path = directory / 'deep-edit-output.png'
+        backing = np.s_[18:189, 200:240]
+        edit = self.original.copy()
+        edit[backing] = [200, 30, 200, 255]
+        Image.fromarray(edit).save(output_path)
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+        receipt = directory / 'deep-edit-receipt.json'
+        receipt.write_text(json.dumps(dict(version=1, operation='occluded-backing', purpose='left',
+            canvas_scene='fixture-scene', task_id='deep-edit', input_node_id='deep-input',
+            node_id='deep-output', parents=[['left', sha(directory/'canvas-originals/left.png'), 'child']],
+            input=ref(input_path), output=ref(output_path), crop_bbox=[0, 0, 320, 210])))
+        from src.pipeline.canvas_edit_patch import register_edit_to_source
+        _, metrics = register_edit_to_source(np.array(Image.open(output_path).convert('RGBA')), self.original)
+        safe = np.zeros(self.original.shape[:2], np.uint8)
+        safe[backing] = 255
+        mask = directory / 'deep-edit-mask.png'
+        Image.fromarray(safe).save(mask)
+
+        def record(recipe):
+            recipe['occluded_backing'] = {'left': dict(receipt=ref(receipt), mask=ref(mask),
+                registration=dict(method='sift_affine', residual_px=metrics['median_residual_px']))}
+
+        from src.pipeline.canvas_edit_patch import estimate_edit_foreground_alpha
+        aligned, _ = register_edit_to_source(np.array(Image.open(output_path).convert('RGBA')), self.original)
+        opacity, _ = estimate_edit_foreground_alpha(aligned, np.zeros_like(self.original), self.original,
+                                                    safe == 255)
+        patch = aligned.copy()
+        patch[~((safe == 255) & (opacity == 255))] = 0
+
+        def apply_patch_pixels(layers):
+            # Materialized backing must match the replayed registration pixel-for-pixel.
+            painted = layers['left'].copy()
+            covered = (patch[..., 3] > 0) & (layers['right'][..., 3] == 255)
+            painted[covered] = patch[covered]
+            painter(layers, painted)
+
+        parts, _, result = self.prepare(edit_recipe=record, edit_layers=apply_patch_pixels)
+        self.assertTrue(result['material_source_policy']['passed'])
+        return parts
+
+    def contour_report(self, parts, name, width=40.):
+        contact = {('left', 'right'): {'relative_travel_px': width}}
+        return prepare_contour_backing(parts, {'right': width}, self.root / name,
+                                       evidence_root=self.root, contact_travel=contact)
+
+    def test_complete_canvas_backing_extends_verified_air_beyond_the_hem(self):
+        def paint(layers, painted):
+            layers['left'] = painted
+
+        parts = self.prepare_occluded_backing_parts(paint)
+        material = json.loads((parts / 'parts.json').read_text())
+        from src.pipeline.contour_backing import _verified_canvas_air
+        air = _verified_canvas_air(material, self.root, parts)
+        # The natural underlap is painted deep; empty rows beyond it are reviewed air.
+        self.assertTrue(air['left'][100, 250])
+        self.assertTrue(air['left'][30, 300])
+        # Painted backing, visible piece pixels and the underlap itself stay unreviewed.
+        self.assertFalse(air['left'][100, 220])
+        self.assertFalse(air['left'][100, 150])
+        self.assertFalse(air['left'][100, 202])
+        self.assertFalse(air['left'][5, 250])
+        revised, report = self.contour_report(parts, 'hem-air-positive')
+        self.assertEqual(revised, parts)
+        self.assertEqual(report['needs_review'], [])
+        self.assertEqual(report['patches'], [])
+
+    def test_unpainted_canvas_texture_keeps_contour_needs_review(self):
+        def unpainted(layers, painted):
+            pass
+
+        parts = self.prepare_occluded_backing_parts(unpainted)
+        material = json.loads((parts / 'parts.json').read_text())
+        from src.pipeline.contour_backing import _verified_canvas_air
+        air = _verified_canvas_air(material, self.root, parts)
+        self.assertFalse(air.get('left', np.zeros((210, 320), bool))[100, 250])
+        self.assertEqual(len(self.contour_report(parts, 'hem-air-unpainted')[1]['needs_review']), 1)
+
+    def test_shallow_canvas_backing_keeps_contour_needs_review(self):
+        def shallow(layers, painted):
+            painted[:, 208:] = layers['left'][:, 208:]
+            layers['left'] = painted
+
+        parts = self.prepare_occluded_backing_parts(shallow)
+        self.assertEqual(len(self.contour_report(parts, 'hem-air-shallow')[1]['needs_review']), 1)
+
+    def test_hollowed_canvas_backing_keeps_contour_needs_review(self):
+        def hollowed(layers, painted):
+            # A hollowed strip loses even the authored underlap, dropping seam coverage below 90%.
+            painted[18:100, 200:205] = 0
+            layers['left'] = painted
+
+        parts = self.prepare_occluded_backing_parts(hollowed)
+        material = json.loads((parts / 'parts.json').read_text())
+        from src.pipeline.contour_backing import _verified_canvas_air
+        air = _verified_canvas_air(material, self.root, parts)
+        self.assertFalse(air.get('left', np.zeros((210, 320), bool))[150, 250])
+        self.assertEqual(len(self.contour_report(parts, 'hem-air-hollowed')[1]['needs_review']), 1)
 
     def test_contour_preserves_verified_blank_backing_and_blocks_outside_its_mask(self):
         directory = self.child.parent
