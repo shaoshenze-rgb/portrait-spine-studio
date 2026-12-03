@@ -253,6 +253,246 @@ class CanvasOwnershipTests(unittest.TestCase):
     def test_mixed_psd_partition_marks_artist_blank_backing_as_reviewed(self):
         self.check_mixed_psd_partition(hole=True)
 
+    def test_mixed_psd_front_boosted_edges_admit_painter_blank_air(self):
+        """A front PSD leaf interior at alpha 245 is lifted opaque by the
+        verified normalization: the painter-blank background beneath those
+        boosted edges counts as reviewed backing air for both the parent-split
+        canvas rows and the rear native row."""
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        from src.pipeline.solid_alpha import normalize_solid_interior_alpha, write_normalization
+
+        directory = self.root / 'norm-psd-boosted-front'
+        directory.mkdir()
+        parent = self.sets['left'] | self.sets['right']
+        native_layer = self.sets['other']
+        # The front leaf: a small plate over a blank patch of the parent,
+        # interior at alpha 245 so normalization lifts it opaque.
+        front = np.zeros_like(parent)
+        plate = np.s_[96:116, 158:184]
+        front[plate] = [29, 51, 173, 245]
+        hole_area = np.s_[100:112, 162:180]
+        parent = parent.copy()
+        parent[hole_area] = 0
+        psd = PSDImage.new('RGBA', (320, 210), color=(0, 0, 0, 0))
+        PixelLayer.frompil(Image.fromarray(native_layer), psd, name='Native')
+        PixelLayer.frompil(Image.fromarray(parent), psd, name='Combined')
+        PixelLayer.frompil(Image.fromarray(front), psd, name='Front')
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+        # The visible artwork shows the front plate composited over the blank
+        # parent patch; nothing else covers the hole area.
+        visible = self.original.copy()
+        visible[hole_area] = 0
+        plate_alpha = normalize_solid_interior_alpha(front)[..., 3]
+        plate_fill = np.zeros((210, 320, 4), np.uint8)
+        plate_fill[plate] = [29, 51, 173, 245]
+        plate_fill[..., 3][plate_alpha == 0] = 0
+        comp = Image.fromarray(visible)
+        comp.alpha_composite(Image.fromarray(plate_fill))
+        visible = np.array(comp)
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        original_path = directory / 'matted.png'
+        Image.fromarray(visible).save(original_path)
+        parent_path = directory / 'parent.png'
+        Image.fromarray(parent).save(parent_path)
+        # Canvas rows are splits of the parent leaf: where the painter left the
+        # leaf blank the rows carry no pixels either. Rows retaining paint inside
+        # the painter-blank hole would be Canvas-invented content and must be
+        # rejected, so the fixture blanks them exactly like production splits.
+        blanked = {}
+        for name in ('left', 'right'):
+            pixels = self.sets[name].copy()
+            pixels[hole_area] = 0
+            blanked[name] = pixels
+        report, layers = self.import_fixture('norm-psd-boost', 'artist-combined', parent_path,
+            blanked, working=parent_path)
+        owner = np.zeros(visible.shape[:2], np.uint8)
+        owner[self.sets['left'][..., 3] > 0] = 1
+        owner[self.sets['right'][..., 3] > 0] = 2
+        owner[hole_area] = 0
+        owner_path = report.parent / 'owner.png'
+        Image.fromarray(owner).save(owner_path)
+        recipe_path = report.parent / 'ownership.json'
+        recipe = dict(version=1, source_sha256=sha(parent_path),
+            root=dict(report=str(report), sha256=sha(report)),
+            root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'],
+                residual_px=row['registration']['median_residual_px'])) for row in layers],
+            owner_map=ref(owner_path),
+            psd_parent=dict(mode='partition', psd=ref(psd_path),
+                            layer=dict(index=1, path='Root / Combined'), image=ref(parent_path)))
+        recipe_path.write_text(json.dumps(recipe))
+        # Material rows: native bottom, canvas parent split (left/right), front top.
+        # A pre-normalized intake carries the byte gauge the normalization
+        # produces: replay the partition to mint the exact native textures.
+        from src.pipeline.psd_layer_split import PsdPartSpec, split_from_psd
+        normalized_visible = normalize_solid_interior_alpha(visible)
+        replay_specs = [PsdPartSpec('parent', (1,), 1), PsdPartSpec('native', (0,), 0),
+                        PsdPartSpec('front', (2,), 3)]
+        replay = split_from_psd(normalized_visible, str(psd_path), replay_specs,
+                                auto_exclude_overlays=True, defringe=False)
+        front_texture = replay.rgba['front'].copy()
+        native_texture = replay.rgba['native'].copy()
+        rows = []
+        import itertools
+        draw = itertools.count()
+        composite = Image.new('RGBA', (320, 210))
+        for name, rgba, is_native in (
+            ('native', native_texture, True), ('left', blanked['left'], False),
+            ('right', blanked['right'], False), ('front', front_texture, True)):
+            path = directory / (name + '.png')
+            Image.fromarray(rgba).save(path)
+            provenance = dict(operation='canvas-source-attribution',
+                              source_asset_sha256=sha(original_path), result_asset_sha256=sha(path),
+                              ownership=ref(recipe_path))
+            indices = None
+            if is_native:
+                indices = [0] if name == 'native' else [2]
+                paths = ['Root / Native'] if name == 'native' else ['Root / Front']
+                provenance.update(operation='psd-native-layer', psd_indices=indices, psd_paths=paths)
+            rows.append(dict(name=name, drawOrder=next(draw),
+                             canvasLayer=dict(image=str(path), sha256=sha(path), provenance=provenance)))
+            composite.alpha_composite(Image.fromarray(rgba))
+        normalized = normalize_solid_interior_alpha(visible)
+        record = write_normalization(visible, normalized, sha(original_path),
+                                     directory / 'normalized.png')
+        from src.pipeline.canvas_ownership import verify_canvas_ownership
+        air = verify_canvas_ownership(rows[1:3], source_sha256=sha(original_path), original=visible,
+                                      root=self.root, cache={}, hashes={},
+                                      native_entries=[rows[0], rows[3]], normalization=record)
+        # Painter-blank pixels under the boosted front plate count as reviewed
+        # backing air for the rear native row and the parent-split rows alike.
+        self.assertTrue(air['native'][104, 166])
+        self.assertTrue(air['left'][104, 166])
+        self.assertTrue(air['right'][104, 166])
+        # Outside every higher solid leaf nothing is admitted.
+        self.assertFalse(air['native'][5, 166])
+
+    def test_mixed_psd_front_boosted_edges_admit_painter_blank_air_cropped(self):
+        """Non-zero-origin input_crop plus a normalization-boosted front PSD
+        leaf: boosted solidity lives in the complete artwork frame and must
+        neither broadcast-crash nor be silently dropped from front occlusion."""
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        from src.pipeline.canvas_ownership import _bounds
+        from src.pipeline.solid_alpha import normalize_solid_interior_alpha, write_normalization
+
+        directory = self.root / 'norm-psd-boosted-crop'
+        directory.mkdir()
+        parent = self.sets['left'] | self.sets['right']
+        native_layer = self.sets['other']
+        front = np.zeros_like(parent)
+        plate = np.s_[96:116, 158:184]
+        front[plate] = [29, 51, 173, 245]
+        hole_area = np.s_[100:112, 162:180]
+        parent = parent.copy()
+        parent[hole_area] = 0
+        psd = PSDImage.new('RGBA', (320, 210), color=(0, 0, 0, 0))
+        PixelLayer.frompil(Image.fromarray(native_layer), psd, name='Native')
+        PixelLayer.frompil(Image.fromarray(parent), psd, name='Combined')
+        PixelLayer.frompil(Image.fromarray(front), psd, name='Front')
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+        visible = self.original.copy()
+        visible[hole_area] = 0
+        plate_alpha = normalize_solid_interior_alpha(front)[..., 3]
+        plate_fill = np.zeros((210, 320, 4), np.uint8)
+        plate_fill[plate] = [29, 51, 173, 245]
+        plate_fill[..., 3][plate_alpha == 0] = 0
+        comp = Image.fromarray(visible)
+        comp.alpha_composite(Image.fromarray(plate_fill))
+        visible = np.array(comp)
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        original_path = directory / 'matted.png'
+        Image.fromarray(visible).save(original_path)
+        parent_path = directory / 'parent.png'
+        Image.fromarray(parent).save(parent_path)
+        # Non-zero-origin crop: the intake carries only the parent bbox pixels.
+        ys, xs = np.where(parent[..., 3] > 0)
+        crop = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+        self.assertGreater(crop[0], 0)
+        slices = _bounds(crop, parent.shape[1::-1])
+        cropped_input = directory / 'input-crop.png'
+        Image.fromarray(parent[slices]).save(cropped_input)
+        blanked = {}
+        for name in ('left', 'right'):
+            pixels = self.sets[name].copy()
+            pixels[hole_area] = 0
+            blanked[name] = pixels
+        cropped_rows = {name: pixels[slices] for name, pixels in blanked.items()}
+        report, layers = self.import_fixture('norm-psd-boost-crop', 'artist-combined', cropped_input,
+                                             cropped_rows, working=cropped_input)
+        for row in layers:
+            row['transform'][0][2] += crop[0]
+            row['transform'][1][2] += crop[1]
+        owner = np.zeros(visible.shape[:2], np.uint8)
+        owner[self.sets['left'][..., 3] > 0] = 1
+        owner[self.sets['right'][..., 3] > 0] = 2
+        owner[hole_area] = 0
+        owner_path = report.parent / 'owner.png'
+        Image.fromarray(owner).save(owner_path)
+        recipe_path = report.parent / 'ownership.json'
+        recipe = dict(version=1, source_sha256=sha(parent_path),
+            root=dict(report=str(report), sha256=sha(report)),
+            root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'],
+                residual_px=row['registration']['median_residual_px'])) for row in layers],
+            owner_map=ref(owner_path),
+            psd_parent=dict(mode='partition', psd=ref(psd_path),
+                            layer=dict(index=1, path='Root / Combined'), image=ref(parent_path),
+                            input_crop=crop))
+        recipe_path.write_text(json.dumps(recipe))
+        from src.pipeline.psd_layer_split import PsdPartSpec, split_from_psd
+        normalized_visible = normalize_solid_interior_alpha(visible)
+        replay_specs = [PsdPartSpec('parent', (1,), 1), PsdPartSpec('native', (0,), 0),
+                        PsdPartSpec('front', (2,), 3)]
+        replay = split_from_psd(normalized_visible, str(psd_path), replay_specs,
+                                auto_exclude_overlays=True, defringe=False)
+        front_texture = replay.rgba['front'].copy()
+        native_texture = replay.rgba['native'].copy()
+        rows = []
+        import itertools
+        draw = itertools.count()
+        composite = Image.new('RGBA', (320, 210))
+        for name, rgba, is_native in (
+            ('native', native_texture, True), ('left', blanked['left'], False),
+            ('right', blanked['right'], False), ('front', front_texture, True)):
+            path = directory / (name + '.png')
+            Image.fromarray(rgba).save(path)
+            provenance = dict(operation='canvas-source-attribution',
+                              source_asset_sha256=sha(original_path), result_asset_sha256=sha(path),
+                              ownership=ref(recipe_path))
+            indices = None
+            if is_native:
+                indices = [0] if name == 'native' else [2]
+                paths = ['Root / Native'] if name == 'native' else ['Root / Front']
+                provenance.update(operation='psd-native-layer', psd_indices=indices, psd_paths=paths)
+            rows.append(dict(name=name, drawOrder=next(draw),
+                             canvasLayer=dict(image=str(path), sha256=sha(path), provenance=provenance)))
+            composite.alpha_composite(Image.fromarray(rgba))
+        normalized = normalize_solid_interior_alpha(visible)
+        record = write_normalization(visible, normalized, sha(original_path),
+                                     directory / 'normalized.png')
+        from src.pipeline.canvas_ownership import verify_canvas_ownership
+        # Must not raise: no broadcasting error from cropped boost frames.
+        air = verify_canvas_ownership(rows[1:3], source_sha256=sha(original_path), original=visible,
+                                      root=self.root, cache={}, hashes={},
+                                      native_entries=[rows[0], rows[3]], normalization=record)
+        # The boosted front plate admits painter-blank backing air exactly as
+        # in the uncropped case: psd_front_solid merged the boosted occlusion.
+        self.assertTrue(air['native'][104, 166])
+        self.assertTrue(air['left'][104, 166])
+        self.assertTrue(air['right'][104, 166])
+        # Outside every higher solid leaf nothing is admitted.
+        self.assertFalse(air['native'][5, 166])
+
     def test_mixed_psd_partition_normalization_verifies_against_artwork_digest(self):
         """The normalization record is produced against the full artwork digest;
         rebinding source_sha256 to the parent leaf during PSD verification must
@@ -351,11 +591,16 @@ class CanvasOwnershipTests(unittest.TestCase):
             parent[hole_area] = 0
         native_layer = self.sets['other']
         faint = (100, 166)
+        faint_stroke = (104, 168)
         if hole:
-            # A faint painter stroke (alpha 15) is dropped by split output under
-            # the opaque front but must never become reviewed backing air.
+            # Photoshop eraser dust at alpha 15 is dropped by split output under
+            # the opaque front and counts as painter-blank reviewed air, using
+            # the same <=15 threshold as the structural-gap gauge. A genuine
+            # faint stroke at alpha 20 is preserved in the split texture and
+            # must never become reviewed backing air.
             native_layer = native_layer.copy()
             native_layer[faint] = [200, 30, 200, 15]
+            native_layer[faint_stroke] = [200, 30, 200, 20]
         glow = np.zeros_like(parent)
         glow[70:132, 131:239] = [145, 45, 22, 150]
         rim = np.zeros_like(parent)
@@ -462,14 +707,27 @@ class CanvasOwnershipTests(unittest.TestCase):
                                           root=self.root, cache={}, hashes={}, native_entries=[rows[0], rows[3]])
             # The opaque front leaf guarantees painter-blank background under it.
             self.assertTrue(air['native'][100, 165])
+            # Eraser dust at alpha 15 is cleared from the texture and counts as air.
             self.assertFalse(split.rgba['native'][faint][3])
-            self.assertFalse(air['native'][faint])
+            self.assertTrue(air['native'][faint])
+            # A genuine alpha-20 stroke survives in the texture and stays out of air.
+            self.assertEqual(int(split.rgba['native'][faint_stroke][3]), 20)
+            self.assertFalse(air['native'][faint_stroke])
             self.assertTrue(air['left'][102, 164])
             self.assertTrue(air['right'][102, 164])
             # Authored pixels and semi-transparent overlay-only coverage stay unreviewed.
             native_opaque = np.argwhere(split.rgba['native'][..., 3] == 255)[0]
             self.assertFalse(air['native'][tuple(native_opaque)])
             self.assertFalse(air['left'][100, 159])
+            # Overlay-blend layers (Glow LINEAR_DODGE, Rim SCREEN) never join
+            # structural ownership in split output, and they must never mark
+            # structural authored paint either: painter-blank hole pixels
+            # covered only by overlay glow still count as reviewed backing air.
+            self.assertTrue(air['native'][107, 164])
+            self.assertTrue(air['native'][107, 168])
+            # The same glow/screen coverage must not pollute the parent rows either.
+            self.assertTrue(air['left'][107, 166])
+            self.assertTrue(air['right'][107, 166])
             # Outside every higher solid leaf nothing is reviewed.
             self.assertFalse(air['native'][5, 160])
             self.assertFalse(air['native'][200, 160])

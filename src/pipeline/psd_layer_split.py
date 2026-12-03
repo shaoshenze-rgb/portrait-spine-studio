@@ -628,7 +628,7 @@ def split_from_psd(
 
         # 1. Genuine artist-painted hidden pixels under opaque front parts
         occluded = (ownership > order_idx) & (art[..., 3] == 255)
-        artist_hidden = (authored[..., 3] > 30) & occluded
+        artist_hidden = (authored[..., 3] > 15) & occluded
         image[artist_hidden] = authored[artist_hidden]
         artist_hidden_px = int(artist_hidden.sum())
 

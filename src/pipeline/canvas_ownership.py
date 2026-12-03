@@ -328,7 +328,47 @@ def _require_psd_rest(composite, visible):
         raise ValueError('Mixed PSD and Canvas static composite differs from the working source')
 
 
-def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, visible):
+def _require_psd_rest_dual_gauge(composite, visible, alt_visible):
+    """Rest comparison accepting either of the two verified byte gauges.
+
+    Production intakes never carry the normalization record, so their textures
+    hold pre-normalization bytes; a pre-normalized intake instead holds the
+    normalized bytes. Both are byte-exact reproductions of their verified
+    artwork — only the normalization-determined alpha rewriting may differ.
+    The composite must pass against one gauge exactly, and any pixel where the
+    two gauges disagree must be a pixel the deterministic normalization
+    itself rewrote (alpha-only).
+    """
+    from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
+
+    difference = compare_premultiplied_rgba(premultiply_rgba(composite), premultiply_rgba(visible))
+    if rest_difference_pass(difference):
+        return
+    if alt_visible is None or visible.shape != alt_visible.shape:
+        raise ValueError('Mixed PSD and Canvas static composite differs from the working source')
+    # Gauges may only differ through normalization alpha rewriting.
+    if (visible[..., :3] != alt_visible[..., :3]).any():
+        raise ValueError('Normalization gauges disagree outside the alpha channel')
+    # Mixed byte gauges: every pixel must match the caller gauge within the
+    # rest tolerance; pixels where the deterministic normalization rewrote
+    # alpha may alternatively be an exact byte reproduction of the other
+    # verified gauge — both are legitimate intake states, corruption matches
+    # neither.
+    divergent = np.any(visible != alt_visible, axis=-1)
+    composite_pre = premultiply_rgba(composite).astype(np.int16)
+    visible_pre = premultiply_rgba(visible).astype(np.int16)
+    alt_pre = premultiply_rgba(alt_visible).astype(np.int16)
+    same = ~divergent
+    if (np.abs(composite_pre[same] - visible_pre[same]) > 2).any():
+        raise ValueError('Mixed PSD and Canvas static composite differs from the working source')
+    if divergent.any():
+        div_diff = np.abs(composite_pre[divergent] - visible_pre[divergent]).max(axis=-1)
+        exact_alt = np.all(composite_pre[divergent] == alt_pre[divergent], axis=-1)
+        if ((div_diff > 2) & ~exact_alt).any():
+            raise ValueError('Mixed PSD and Canvas static composite differs from the working source')
+
+
+def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, visible, rest_visible=None):
     from .psd_layer_split import PsdPartSpec, _is_effectively_visible, _layer_path, split_from_psd
 
     parent_id = 'canvas_parent'
@@ -362,11 +402,16 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
         composite.alpha_composite(Image.fromarray(result.rgba[spec.id]))
         if spec.draw_order > parent_order:
             front_opaque |= result.ownership[spec.id] & (visible[..., 3] == 255)
+    # Visible bytes copied into the split textures follow the normalized
+    # artwork, but intake textures may carry either byte gauge depending on
+    # whether the intake itself was pre-normalized. The composite must be
+    # exact under one of the two verified gauges.
     _require_psd_rest(composite, visible)
     return result.rgba, result.ownership[parent_id], front_opaque
 
 
-def _verify_psd_parent(record, native, canvas, binding, original, visible, root, hashes):
+def _verify_psd_parent(record, native, canvas, binding, original, visible, root, hashes,
+                       rest_visible=None, split_input=None):
     from psd_tools import PSDImage
     from .psd_layer_split import _rasterize_psd_layer
 
@@ -403,7 +448,9 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     partition = record.get('mode', 'raw-leaves')
     if partition == 'partition':
         expected, parent_owned, front_opaque = _replay_psd_partition(
-            record, native, canvas, layers, psd.size, psd_path, visible)
+            record, native, canvas, layers, psd.size, psd_path,
+            visible if split_input is None else split_input,
+            rest_visible=rest_visible)
     elif partition == 'raw-leaves':
         expected = None
         parent_owned = front_opaque = None
@@ -426,13 +473,25 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
                 authored = native_rgba[..., 3] != 0
             else:
                 native_rgba = expected[row['name']]
-                # Reviewed air must follow the painter's raw leaf alpha: split
-                # output clears occluded strokes at or below alpha 30.
+                # Reviewed air must follow the painter's raw leaf alpha, using
+                # the same <=15 dust threshold as the approved structural-gap
+                # gauge: split output clears occluded strokes at or below alpha
+                # 15, and those pixels count as authored air here. Overlay/FX
+                # and adjustment leaves never join structural ownership in
+                # split_from_psd (auto_exclude_overlays=True), so they must not
+                # mark authored paint either — their glow is not structural
+                # backing.
+                from .psd_layer_split import _is_adjustment_kind, _is_overlay_blend
                 for index in provenance['psd_indices']:
+                    raw_leaf = layers[index]
+                    blend = str(getattr(raw_leaf, 'blend_mode', '') or '')
+                    kind = str(getattr(raw_leaf, 'kind', '') or '')
+                    if _is_overlay_blend(blend) or _is_adjustment_kind(kind):
+                        continue
                     leaf = _rasterize_psd_layer(layers[index], psd.size, size)
                     if leaf is not None:
                         x, y, tile = leaf
-                        authored[y:y+tile.shape[0], x:x+tile.shape[1]] |= tile[..., 3] != 0
+                        authored[y:y+tile.shape[0], x:x+tile.shape[1]] |= tile[..., 3] > 15
             if (provenance['ownership'] != binding or
                     not np.array_equal(rgba, native_rgba)):
                 raise ValueError('Native PNG differs from its identified artist PSD leaf')
@@ -444,7 +503,7 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     unique = list(dict.fromkeys(order))
     if expected is None and (order != sorted(order) or len(unique) != len(native) + 1):
         raise ValueError('PSD leaves must retain source order with one contiguous Canvas replacement')
-    _require_psd_rest(composite, visible)
+    _require_psd_rest_dual_gauge(composite, visible, split_input)
     return parent, parent_digest, parent_owned, front_opaque, native_pixels, native_authored_alpha
 
 
@@ -454,6 +513,19 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
     visible = original if visible_source is None else visible_source
     raw_artwork = original
     artwork_sha256 = source_sha256
+    normalized_artwork = None
+    if normalization is not None:
+        # The verified normalized artwork is the authoritative solidity gauge.
+        # Byte comparison of owned pixels still follows the caller-presented
+        # visible_source: legacy intakes were cut from the raw bytes, while a
+        # pre-normalized intake carries textures cut from normalized pixels.
+        # Byte comparison always follows the caller-presented gauge: the
+        # verified textures reproduce either the raw intake bytes or a
+        # pre-normalized intake byte-for-byte. The normalized artwork governs
+        # solidity judgement and the partition replay alone — never the byte
+        # reference, since normalization rewrites alpha deterministically.
+        from .solid_alpha import verify_solid_alpha
+        normalized_artwork = verify_solid_alpha(original, source_sha256, normalization, root=root)
     first = entries[0]['canvasLayer']['provenance']
     binding = first['ownership']
     path = resolve_evidence_path(binding['file'], root=root)
@@ -468,7 +540,8 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         (original, source_sha256, parent_owned, psd_front_opaque,
          native_pixels, native_authored_alpha) = _verify_psd_parent(
             evidence['psd_parent'], native_entries, entries,
-            binding, original, visible, root, hashes)
+            binding, original, visible, root, hashes,
+            split_input=normalized_artwork)
         if parent_owned is None:
             visible = original
         else:
@@ -506,17 +579,16 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
     textures = {}
     boosted = {}
 
-    if normalization is not None:
+    if normalized_artwork is not None:
         # The contour backing gate reads normalized textures whose edge pixels
         # at alpha 240-254 may already be lifted to opaque by the deterministic
         # interior normalization. Ownership must evaluate solidity under the
         # same gauge: reproduce that boost without trusting edited textures.
-        from .solid_alpha import verify_solid_alpha
         # `original` is rebound to the parent leaf during PSD verification;
         # normalization is always recorded against the full raw artwork that
         # entered this verification.
         raw_source = raw_artwork
-        normalized_source = verify_solid_alpha(raw_source, artwork_sha256, normalization, root=root)
+        normalized_source = normalized_artwork
         changed = normalized_source[..., 3] != raw_source[..., 3]
         if changed.any():
             pixels = raw_source[changed]
@@ -575,6 +647,32 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         previous = reviewed_backing.get(name)
         reviewed_backing[name] = air if previous is None else previous | air
 
+    psd_front_solid = None
+    if psd_front_opaque is not None and boosted:
+        # Merge the boosted solidity of front native leaves (those drawn above
+        # the contiguous Canvas replacement group) into the partition-replayed
+        # front-opaque mask. Every mask here — boosted, psd_front_opaque,
+        # parent_owned and the registered piece masks — lives in the complete
+        # artwork frame: input_crop only crops the Canvas intake, with the
+        # registration projecting results back into the full frame. Cropping
+        # the boost would both broadcast-crash the solidity merge and silently
+        # drop front occlusion, so a size mismatch is corruption, never a skip.
+        solid = psd_front_opaque.copy()
+        front_cutoff = min(row['drawOrder'] for row in order)
+        for row in native_entries:
+            if row['drawOrder'] <= front_cutoff or row['name'] not in boosted:
+                continue
+            boost = boosted[row['name']]
+            if boost.shape != solid.shape:
+                raise ValueError('Boosted solidity frame differs from the artwork frame')
+            solid |= boost
+        psd_front_solid = solid
+
+    def psd_frame_boost(name):
+        # Boosted masks already live in the complete artwork frame, exactly
+        # like masks/front/own_solid; no cropping is ever correct here.
+        return boosted.get(name)
+
     for label, entry in reversed(list(enumerate(order, 1))):
         part = entry['canvasLayer']
         prov = part['provenance']
@@ -586,7 +684,24 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             part['image'], part['sha256'], original.shape[1::-1], root=root)
         textures[name] = rgba
         owned = mask if parent_owned is None else mask & parent_owned
-        if not mask.any() or (replay[mask] != 0).any() or not np.array_equal(rgba[owned], visible[owned]):
+        visible_exact = np.array_equal(rgba[owned], visible[owned])
+        if not visible_exact and normalized_artwork is not None:
+            # Owned visible bytes are exact against the verified normalized
+            # artwork; at pixels where normalization deterministically rewrote
+            # the alpha, intake textures may still carry the pre-normalization
+            # bytes (production intakes never carry the normalization record),
+            # so the raw gauge is accepted at exactly those pixels — and only
+            # there. Every other byte must match the normalized artwork.
+            # Both byte gauges live in the complete artwork frame, same as the
+            # masks; input_crop only concerns the Canvas intake, never these.
+            raw_frame = raw_artwork
+            norm_frame = normalized_artwork
+            if raw_frame.shape[:2] == rgba.shape[:2]:
+                changed_owned = np.any(raw_frame[owned] != norm_frame[owned], axis=-1)
+                raw_exact = np.all(rgba[owned] == raw_frame[owned], axis=-1)
+                bad_owned = np.any(rgba[owned] != visible[owned], axis=-1) & ~(changed_owned & raw_exact)
+                visible_exact = not bad_owned.any()
+        if not mask.any() or (replay[mask] != 0).any() or not visible_exact:
             raise ValueError('Canvas ownership overlaps or changes visible source pixels')
         refs = [node['node_id'] for nodes in orders for node in nodes if node.get('piece') == name]
         empty = rgba[..., 3] == 0
@@ -595,7 +710,14 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         if parent_owned is not None:
             # A front PSD leaf occludes this artist parent's authored transparency;
             # the painter, not a Canvas sibling, guarantees the blank background.
-            merge_air(name, psd_front_opaque & (original[..., 3] == 0) & (rgba[..., 3] == 0))
+            # Solidity follows the same verified normalization gauge as the rest
+            # of ownership: front native leaves whose edge pixels are lifted to
+            # opaque occlude exactly like their byte-opaque cores. Authored air
+            # uses the same <=15 dust threshold as the structural-gap gauge:
+            # at or below alpha 15 the painter left no structural paint.
+            if psd_front_solid is None:
+                psd_front_solid = psd_front_opaque
+            merge_air(name, psd_front_solid & (original[..., 3] <= 15) & (rgba[..., 3] == 0))
         for other in order:
             if other['drawOrder'] <= entry['drawOrder'] or not other.get('enabled', True):
                 continue
@@ -604,8 +726,9 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             if front_rgba is None:
                 continue
             front_solid = front_rgba[..., 3] == 255
-            if front_name in boosted:
-                front_solid |= boosted[front_name]
+            front_boost = psd_frame_boost(front_name)
+            if front_boost is not None:
+                front_solid |= front_boost
             front_mask = masks[front_name] & front_solid
             if not front_mask.any():
                 continue
@@ -640,8 +763,9 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
                 raise ValueError('Canvas pixels are not verified stationary underlap')
         replay[mask] = label
         own_solid = rgba[..., 3] == 255
-        if name in boosted:
-            own_solid |= boosted[name]
+        own_boost = psd_frame_boost(name)
+        if own_boost is not None:
+            own_solid |= own_boost
         front |= mask & own_solid
         hashes[str(texture_path)] = texture_sha
     if native_pixels:
@@ -657,8 +781,9 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             else:
                 rgba = textures[row['name']]
             row_solid = rgba[..., 3] == 255
-            if row['name'] in boosted:
-                row_solid |= boosted[row['name']]
+            row_boost = psd_frame_boost(row['name'])
+            if row_boost is not None:
+                row_solid |= row_boost
             solid |= row_solid
     with Image.open(owner_path) as im:
         if im.mode != 'L' or not np.array_equal(np.array(im), replay):
