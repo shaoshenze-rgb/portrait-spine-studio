@@ -244,6 +244,131 @@ class CanvasOwnershipTests(unittest.TestCase):
         different[100, 220] = [12, 34, 56, 255]
         self.assertFalse(validate(source=different)['passed'])
 
+    def test_mixed_psd_partition_replays_blended_visibility_and_artist_underlap(self):
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        from psd_tools.constants import BlendMode
+        from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
+        from src.pipeline.psd_layer_split import PsdPartSpec, split_from_psd
+
+        directory = self.root / 'blended-psd'
+        directory.mkdir()
+        parent = self.sets['left'] | self.sets['right']
+        front = np.zeros_like(parent)
+        covered = np.s_[88:118, 158:180]
+        front[covered] = [29, 51, 173, 255]
+        glow = np.zeros_like(parent)
+        glow[70:132, 131:239] = [145, 45, 22, 150]
+        rim = np.zeros_like(parent)
+        rim[81:107, 136:195] = [40, 180, 200, 220]
+        authored = [self.sets['other'], parent, front, glow, rim]
+        psd = PSDImage.new('RGBA', (320, 210), color=(0, 0, 0, 0))
+        names = ['Native', 'Combined', 'Front', 'Glow', 'Rim']
+        for index, (name, rgba) in enumerate(zip(names, authored)):
+            layer = PixelLayer.frompil(Image.fromarray(rgba), psd, name=name)
+            if index >= 3:
+                layer.blend_mode = [BlendMode.LINEAR_DODGE, BlendMode.SCREEN][index - 3]
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+        visible = np.array(PSDImage.open(psd_path).composite(force=True).convert('RGBA'))
+        normal = Image.new('RGBA', (320, 210))
+        for rgba in authored:
+            normal.alpha_composite(Image.fromarray(rgba))
+
+        def diff(image):
+            return compare_premultiplied_rgba(premultiply_rgba(image), premultiply_rgba(visible))
+
+        self.assertFalse(rest_difference_pass(diff(normal)))
+        specs = [PsdPartSpec(name, indices, order) for order, (name, indices) in enumerate(
+            [('native', (0,)), ('parent', (1,)), ('front', (2, 3, 4))])]
+        split = split_from_psd(visible, psd_path, specs, auto_exclude_overlays=True, defringe=False)
+        self.assertEqual(split.stats['overlay_excluded_indices'], [3, 4])
+        self.assertTrue(np.any(split.ownership['parent'] & np.any(parent != visible, axis=2)))
+
+        def save_image(name, pixels, root=directory):
+            path = root / (name + '.png')
+            Image.fromarray(pixels).save(path)
+            return path
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        original_path = save_image('matted', visible)
+        parent_path = save_image('parent', parent)
+        report, layers = self.import_fixture('blended-split', 'artist-combined', parent_path,
+            {name: self.sets[name] for name in ('left', 'right')}, working=parent_path)
+        owner = np.zeros(visible.shape[:2], np.uint8)
+        owner[self.sets['left'][..., 3] > 0] = 1
+        owner[self.sets['right'][..., 3] > 0] = 2
+        recipe_path = report.parent / 'ownership.json'
+        recipe = dict(version=1, source_sha256=sha(parent_path), root=dict(report=str(report), sha256=sha(report)),
+            root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'], residual_px=row['registration']['median_residual_px']))
+                for row in layers], owner_map=ref(save_image('owner', owner, report.parent)),
+            psd_parent=dict(mode='partition', psd=ref(psd_path), layer=dict(index=1, path='Root / Combined'),
+                            image=ref(parent_path)))
+        recipe_path.write_text(json.dumps(recipe))
+        contents = {'native': split.rgba['native'], 'front': split.rgba['front']}
+        for label, name in ((1, 'left'), (2, 'right')):
+            pixels = np.zeros_like(parent)
+            owned = (owner == label) & split.ownership['parent']
+            hidden = (owner == label) & split.ownership['front'] & (visible[..., 3] == 255)
+            pixels[owned] = visible[owned]
+            pixels[hidden] = parent[hidden]
+            contents[name] = pixels
+        np.testing.assert_array_equal(contents['left'][covered], parent[covered])
+        rows = []
+        composite = Image.new('RGBA', (320, 210))
+        for order, name in enumerate(('native', 'left', 'right', 'front')):
+            rgba = contents[name]
+            path = save_image(name, rgba)
+            provenance = dict(operation='canvas-source-attribution', source_asset_sha256=sha(original_path),
+                              result_asset_sha256=sha(path), ownership=ref(recipe_path))
+            if name in ('native', 'front'):
+                indices = [0] if name == 'native' else [2, 3, 4]
+                provenance.update(operation='psd-native-layer', psd_indices=indices,
+                                  psd_paths=['Root / '+names[index] for index in indices])
+            rows.append(dict(name=name, drawOrder=order,
+                             canvasLayer=dict(image=str(path), sha256=sha(path), provenance=provenance)))
+            composite.alpha_composite(Image.fromarray(rgba))
+
+        def validate(candidate):
+            return check_material_source_policy(candidate, sha(original_path), original=visible,
+                                                evidence_root=self.root)
+
+        self.assertTrue(rest_difference_pass(diff(composite)))
+        self.assertTrue(validate(rows)['passed'])
+        for label, index, mask in [
+            ('native', 0, split.ownership['native']),
+            ('visible', 1, (owner == 1) & split.ownership['parent'] & (visible[..., 3] == 255)),
+            ('hidden', 1, (owner == 1) & split.ownership['front'] & (visible[..., 3] == 255)),
+        ]:
+            with self.subTest(tampered=label):
+                bad = copy.deepcopy(rows)
+                layer = bad[index]['canvasLayer']
+                pixels = np.array(Image.open(layer['image']))
+                y, x = np.argwhere(mask)[0]
+                self.assertGreater(pixels[y, x, 3], 0)
+                pixels[y, x, 0] ^= 1
+                path = save_image('altered-' + label, pixels)
+                layer.update(image=str(path), sha256=sha(path))
+                layer['provenance']['result_asset_sha256'] = sha(path)
+                self.assertFalse(validate(bad)['passed'])
+        bad = copy.deepcopy(rows)
+        bad[2]['drawOrder'], bad[3]['drawOrder'] = bad[3]['drawOrder'], bad[2]['drawOrder']
+        self.assertFalse(validate(bad)['passed'])
+        bad = copy.deepcopy(rows)
+        bad[3]['canvasLayer']['provenance']['psd_indices'] = [0, 2, 3]
+        self.assertFalse(validate(bad)['passed'])
+        local = copy.deepcopy(rows[1])
+        local.update(name='local_fragment', drawOrder=9)
+        layer = local['canvasLayer']
+        layer['provenance'] = dict(operation='local-direct-split', source_asset_sha256=sha(original_path),
+            result_asset_sha256=layer['sha256'], transform=[[1, 0, 0], [0, 1, 0]],
+            local_derivation=dict(method='geometric_split', parent_aligned_sha256=sha(original_path)))
+        self.assertTrue(validate([local])['passed'])
+        self.assertFalse(validate([*rows, local])['passed'])
+
     def test_replayed_child_order_rejects_a_backing_above_the_true_foreground(self):
         from src.pipeline.canvas_ownership import replay_canvas_ownership
 
