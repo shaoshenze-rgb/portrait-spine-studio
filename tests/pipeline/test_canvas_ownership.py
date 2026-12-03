@@ -298,6 +298,47 @@ class CanvasOwnershipTests(unittest.TestCase):
                 rebind_receipt()
                 self.assertFalse(check())
 
+    def test_enclosed_checkerboard_becomes_verified_air_during_replay(self):
+        from src.pipeline.canvas_edit_patch import register_edit_to_source
+        from src.pipeline.contour_backing import _verified_canvas_air
+
+        directory = self.child.parent
+        ys, xs = np.indices(self.original.shape[:2])
+        tones = np.where((xs // 5 + ys // 5) % 2 == 0, 246, 202)
+        edit = self.original[..., :3].copy()
+        exterior = self.original[..., 3] == 0
+        edit[exterior] = tones[exterior, None]
+        enclosed = np.s_[65:85, 213:233]
+        edit[61:89, 209:237] = [60, 90, 130]
+        edit[enclosed] = tones[enclosed][..., None]
+        output = directory / 'checker-edit.png'
+        Image.fromarray(edit).save(output)
+        _, metrics = register_edit_to_source(np.array(Image.open(output).convert('RGBA')), self.original)
+        safe = np.zeros(self.original.shape[:2], np.uint8)
+        safe[enclosed] = 255
+        mask = directory / 'checker-edit-mask.png'
+        Image.fromarray(safe).save(mask)
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        receipt = directory / 'checker-edit-receipt.json'
+        receipt.write_text(json.dumps(dict(version=1, operation='occluded-backing',
+            purpose='left', canvas_scene='fixture-scene', task_id='checker-edit',
+            input_node_id='checker-input', node_id='checker-output',
+            parents=[['left', sha(directory/'canvas-originals/left.png'), 'child']],
+            input=ref(self.source), output=ref(output), crop_bbox=[0, 0, 320, 210])))
+
+        def record(recipe):
+            recipe['occluded_backing'] = {'left': dict(receipt=ref(receipt), mask=ref(mask),
+                registration=dict(method='sift_affine', residual_px=metrics['median_residual_px']))}
+
+        parts, _, result = self.prepare(edit_recipe=record)
+        self.assertTrue(result['material_source_policy']['passed'])
+        material = json.loads((parts/'parts.json').read_text())
+        verified = _verified_canvas_air(material, self.root, parts)
+        np.testing.assert_array_equal(verified['left'], safe == 255)
+
     def test_contour_preserves_verified_blank_backing_and_blocks_outside_its_mask(self):
         directory = self.child.parent
         input_path = directory / 'contour-edit-input.png'
