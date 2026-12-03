@@ -245,17 +245,24 @@ class CanvasOwnershipTests(unittest.TestCase):
         self.assertFalse(validate(source=different)['passed'])
 
     def test_mixed_psd_partition_replays_blended_visibility_and_artist_underlap(self):
+        self.check_mixed_psd_partition()
+
+    def test_mixed_psd_partition_replays_verified_crop(self):
+        self.check_mixed_psd_partition(cropped=True)
+
+    def check_mixed_psd_partition(self, *, cropped=False):
         from psd_tools import PSDImage
         from psd_tools.api.layers import PixelLayer
         from psd_tools.constants import BlendMode
         from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
         from src.pipeline.psd_layer_split import PsdPartSpec, split_from_psd
 
-        directory = self.root / 'blended-psd'
+        tag = 'blended-crop' if cropped else 'blended-psd'
+        directory = self.root / tag
         directory.mkdir()
         parent = self.sets['left'] | self.sets['right']
         front = np.zeros_like(parent)
-        covered = np.s_[88:118, 158:180]
+        covered = np.s_[75:125, 152:179] if cropped else np.s_[88:118, 158:180]
         front[covered] = [29, 51, 173, 255]
         glow = np.zeros_like(parent)
         glow[70:132, 131:239] = [145, 45, 22, 150]
@@ -295,8 +302,23 @@ class CanvasOwnershipTests(unittest.TestCase):
 
         original_path = save_image('matted', visible)
         parent_path = save_image('parent', parent)
-        report, layers = self.import_fixture('blended-split', 'artist-combined', parent_path,
-            {name: self.sets[name] for name in ('left', 'right')}, working=parent_path)
+        canvas_input = parent_path
+        returns = {name: self.sets[name].copy() for name in ('left', 'right')}
+        if cropped:
+            from src.pipeline.canvas_ownership import _bounds
+            ys, xs = np.where(parent[..., 3] > 0)
+            crop = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+            slices = _bounds(crop, parent.shape[1::-1])
+            canvas_input = save_image('input-crop', parent[slices])
+            returns['left'][covered][..., :3] = 255 - returns['left'][covered][..., :3]
+            returns = {name: pixels[slices] for name, pixels in returns.items()}
+        report, layers = self.import_fixture(tag + '-split', 'artist-combined', canvas_input,
+                                             returns, working=canvas_input)
+        if cropped:
+            self.assertIn('original_rgb_fidelity_drift', json.loads(report.read_text())['quality_gate']['reasons'])
+            for row in layers:
+                row['transform'][0][2] += crop[0]
+                row['transform'][1][2] += crop[1]
         owner = np.zeros(visible.shape[:2], np.uint8)
         owner[self.sets['left'][..., 3] > 0] = 1
         owner[self.sets['right'][..., 3] > 0] = 2
@@ -307,6 +329,8 @@ class CanvasOwnershipTests(unittest.TestCase):
                 for row in layers], owner_map=ref(save_image('owner', owner, report.parent)),
             psd_parent=dict(mode='partition', psd=ref(psd_path), layer=dict(index=1, path='Root / Combined'),
                             image=ref(parent_path)))
+        if cropped:
+            recipe['psd_parent']['input_crop'] = crop
         recipe_path.write_text(json.dumps(recipe))
         contents = {'native': split.rgba['native'], 'front': split.rgba['front']}
         for label, name in ((1, 'left'), (2, 'right')):
@@ -338,6 +362,28 @@ class CanvasOwnershipTests(unittest.TestCase):
 
         self.assertTrue(rest_difference_pass(diff(composite)))
         self.assertTrue(validate(rows)['passed'])
+        if cropped:
+            def validate_recipe(candidate):
+                recipe_path.write_text(json.dumps(candidate))
+                updates = copy.deepcopy(rows)
+                for row in updates:
+                    row['canvasLayer']['provenance']['ownership'] = ref(recipe_path)
+                return validate(updates)
+
+            bad = copy.deepcopy(recipe)
+            bad['psd_parent']['input_crop'][0] += 1
+            self.assertFalse(validate_recipe(bad)['passed'])
+            bad = copy.deepcopy(recipe)
+            bad['root_order'][0]['registration']['transform'][0][2] -= crop[0]
+            self.assertFalse(validate_recipe(bad)['passed'])
+            self.assertTrue(validate_recipe(recipe)['passed'])
+            imported = report.parent / 'canvas-input.png'
+            original_bytes = imported.read_bytes()
+            tampered = np.array(Image.open(imported))
+            tampered[0, 0, 0] ^= 1
+            Image.fromarray(tampered).save(imported)
+            self.assertFalse(validate(rows)['passed'])
+            imported.write_bytes(original_bytes)
         for label, index, mask in [
             ('native', 0, split.ownership['native']),
             ('visible', 1, (owner == 1) & split.ownership['parent'] & (visible[..., 3] == 255)),
@@ -480,6 +526,67 @@ class CanvasOwnershipTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'accepted parent registration'):
             replay_canvas_ownership(recipe, original=self.original, source_sha256=sha(self.source),
                                     root=self.root, cache={}, hashes={})
+
+    def test_cropped_psd_parent_replays_nested_split_in_the_root_intake_frame(self):
+        from src.pipeline.canvas_ownership import replay_canvas_ownership
+
+        parent = self.sets['left'] | self.sets['right']
+        y, x = np.where(parent[..., 3] > 0)
+        x0, y0, x1, y1 = int(x.min()), int(y.min()), int(x.max()) + 1, int(y.max()) + 1
+        self.assertGreater(min(x0, y0), 0)
+        crop = np.s_[y0:y1, x0:x1]
+        full_path = self.root / 'nested-psd-parent.png'
+        crop_path = self.root / 'nested-psd-crop.png'
+        Image.fromarray(parent).save(full_path)
+        Image.fromarray(parent[crop]).save(crop_path)
+        left, right = (self.sets[name][crop] for name in ('left', 'right'))
+        right_start = 200 - x0
+        # The immediate Canvas parent also has its own nonzero offset in the intake.
+        right = right[:, right_start:]
+        root_report, root_rows = self.import_fixture('cropped-psd-root', 'psd-crop', crop_path,
+            {'left': left, 'right': right}, working=crop_path)
+        top, bottom = right.copy(), right.copy()
+        split_y = 105 - y0
+        top[split_y:] = 0
+        bottom[:split_y] = 0
+        child_report, child_rows = self.import_fixture('cropped-psd-child', 'right',
+            root_report.parent / 'canvas-originals/right.png', {'top': top, 'bottom': bottom},
+            root_report, working=crop_path)
+
+        def nodes(rows, unresolved=None):
+            result = []
+            for row in rows:
+                name = row['node_id']
+                matrix = np.array(row['transform'])
+                matrix[:, 2] += (x0, y0)
+                result.append(dict(node_id=name, piece=None if name == unresolved else name,
+                    registration=dict(method='features', transform=matrix.tolist(),
+                                      residual_px=row['registration']['median_residual_px'])))
+            return result
+
+        recipe = dict(version=1, source_sha256=sha(full_path),
+            psd_parent=dict(mode='partition', input_crop=[x0, y0, x1, y1]),
+            root=dict(report=str(root_report), sha256=sha(root_report)), root_order=nodes(root_rows, 'right'),
+            subsplit=dict(report=str(child_report), sha256=sha(child_report)), child_order=nodes(child_rows))
+
+        def replay():
+            return replay_canvas_ownership(recipe, original=parent, source_sha256=sha(full_path),
+                                           parent_owned=parent[..., 3] > 0, root=self.root, cache={}, hashes={})
+
+        masks, aligned, _ = replay()
+        right_full = self.sets['right'][..., 3] > 0
+        expected_top = right_full.copy()
+        expected_top[105:] = False
+        np.testing.assert_array_equal(masks['top'], expected_top)
+        np.testing.assert_array_equal(masks['bottom'], right_full & ~expected_top)
+        outside = np.ones(parent.shape[:2], bool)
+        outside[crop] = False
+        self.assertFalse(aligned['top'][outside].any())
+
+        # An ownership declaration in crop coordinates omits the required full-image offset.
+        recipe['child_order'][0]['registration']['transform'] = child_rows[0]['transform']
+        with self.assertRaisesRegex(ValueError, 'registration transform or residual'):
+            replay()
 
     def test_rgb_canvas_edit_only_contributes_beneath_an_opaque_owner(self):
         directory = self.child.parent

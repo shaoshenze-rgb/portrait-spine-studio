@@ -14,6 +14,29 @@ ROOT=Path(__file__).resolve().parents[2]
 
 
 class CanvasHandoffTests(unittest.TestCase):
+    def test_psd_visibility_limits_rgb_checks_but_not_coverage(self):
+        source = np.full((100, 120, 4), 255, np.uint8)
+        source[..., :3] = 60
+        layers = [source.copy(), source.copy()]
+        layers[0][:, 60:] = 0
+        layers[1][:, :60] = 0
+        visibility = np.ones(source.shape[:2], bool)
+        visibility[20:80, 10:35] = False
+
+        def check(mask):
+            return handoff.assess_canvas_split_quality([{}, {}], list(zip(('left', 'right'), layers)),
+                                                       source, visible_mask=mask)
+
+        layers[0][~visibility, :3] = 180
+        self.assertIn('original_rgb_fidelity_drift', check(None)['reasons'])
+        self.assertTrue(check(visibility)['passed'])
+        layers[0][20:80, 36:50, :3] = 180
+        self.assertIn('original_rgb_fidelity_drift', check(visibility)['reasons'])
+        layers[0][20:80, 36:50, :3] = 60
+        layers[0][~visibility] = 0
+        self.assertIn('missing_original_coverage', check(visibility)['reasons'])
+        self.assertIn('empty_original_rgb_visibility', check(np.zeros_like(visibility))['reasons'])
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(dir=ROOT/'.studio-work',prefix='canvas-handoff-')
         self.addCleanup(self.tmp.cleanup);self.d=Path(self.tmp.name)

@@ -117,7 +117,7 @@ def _max_connected_area(mask, open_px=0):
         return int(counts[1:].max()) if len(counts) > 1 else 0
 
 
-def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=False):
+def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=False, visible_mask=None):
     """Balanced intake quality gate for Canvas split-layers outputs.
 
     Calibrated on real Mivo Canvas 2K splits vs 4K portraits to avoid both
@@ -137,6 +137,15 @@ def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=
 
     reasons = []
     warnings = []
+    rgb_fg = orig_fg
+    if visible_mask is not None:
+        if visible_mask.shape != source.shape[:2] or visible_mask.dtype != np.bool_:
+            raise ValueError('Invalid Canvas RGB visibility mask')
+        # Use the same sampling grid as RGBA, retaining boundary samples with visible pixels.
+        visible_rgba = np.broadcast_to((visible_mask.astype(np.uint8) * 255)[..., None], source.shape)
+        rgb_fg = orig_fg & (_downsample_rgba(visible_rgba)[..., 0] > 0)
+        if not rgb_fg.any():
+            reasons.append('empty_original_rgb_visibility')
 
     usable_thresh = max(64, int(0.005 * max(1, fg_area)))
     sliver_thresh = max(32, int(0.002 * max(1, fg_area)))
@@ -158,7 +167,7 @@ def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=
         src_rgb = src_s[..., :3].astype(np.int16)
         for _, rgba in layers_s:
             union_cov |= rgba[..., 3] >= 80
-            solid = orig_fg & (rgba[..., 3] >= 160)
+            solid = rgb_fg & (rgba[..., 3] >= 160)
             if solid.any():
                 diff = np.abs(rgba[..., :3].astype(np.int16) - src_rgb).mean(axis=2)
                 best_diff = np.minimum(best_diff, np.where(solid, diff, np.inf))
@@ -170,13 +179,13 @@ def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=
         elif uncovered_ratio > 0.06:
             warnings.append('minor_coverage_gap')
 
-        covered_solid = orig_fg & np.isfinite(best_diff)
+        covered_solid = rgb_fg & np.isfinite(best_diff)
         if covered_solid.any():
             vals = best_diff[covered_solid]
             min_rgb_mae = float(vals.mean())
             high_rgb_diff_ratio = float((vals > 40.0).mean())
             drift_mask = covered_solid & (best_diff > 45.0)
-            max_drift_patch_ratio = float(_max_connected_area(drift_mask, open_px=1) / fg_area)
+            max_drift_patch_ratio = float(_max_connected_area(drift_mask, open_px=1) / rgb_fg.sum())
         elif aligned_count > 0:
             min_rgb_mae = 255.0
             high_rgb_diff_ratio = 1.0

@@ -140,7 +140,8 @@ def _registration_matrix(value):
     return matrix
 
 
-def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, hashes, parent_ref=None):
+def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, hashes, parent_ref=None,
+                       visible_mask=None):
     from scripts.canvas_handoff import _downsample_rgba, assess_canvas_split_quality, warp_rgba
     from .canvas_layer_cleanup import clean_layer
 
@@ -163,7 +164,8 @@ def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, ha
 
     path = resolve_evidence_path(path, root=root)
     directory = path.parent
-    key = (path, digest)
+    visibility_digest = None if visible_mask is None else hashlib.sha256(visible_mask.tobytes()).digest()
+    key = (path, digest, source_sha256, original.shape, visibility_digest)
     if parent_ref is not None and not isinstance(parent_ref, dict):
         raise ValueError('Invalid Canvas parent reference')
     if key in cache and cache[key][3] != parent_ref:
@@ -193,7 +195,8 @@ def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, ha
             parent_path, parent_digest = parent_ref['report'], parent_ref['sha256']
             parent_report, parent_entries, parent_receipt, _ = load_canvas_intake(
                 parent_path, parent_digest, source_sha256=source_sha256, original=original,
-                root=root, cache=cache, hashes=hashes, parent_ref=parent_ref.get('parent'))
+                root=root, cache=cache, hashes=hashes, parent_ref=parent_ref.get('parent'),
+                visible_mask=visible_mask)
             parent = parent_entries.get(receipt['source_node_id'])
             if (lineage != {'parent_report_sha256': parent_digest, 'source_node_id': receipt['source_node_id'],
                             'root_source_asset_sha256': parent_report.get('root_source_asset_sha256', parent_receipt['source_sha256'])}
@@ -239,11 +242,16 @@ def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, ha
                 if mode != 'RGBA' or not np.array_equal(pixels, expected):
                     raise ValueError('Canvas layer does not match its registered original')
             aligned_for_gate.append((ident, _downsample_rgba(cleaned)))
-        if operation == 'split-layers' and (report['quality_gate']['passed'] is not True
-                or report['quality_gate']['verdict'] != 'pass'
-                or not assess_canvas_split_quality(report['layers'], aligned_for_gate, original,
-                                                  is_subsplit=lineage is not None)['passed']):
-            raise ValueError('Canvas split failed intake quality checks')
+        if operation == 'split-layers':
+            # A generic crop report has no PSD visibility context. Recompute its verdict
+            # from the verified assets when the calling PSD validator provides that context.
+            rgb_visibility = visible_mask if lineage is None else None
+            quality = assess_canvas_split_quality(report['layers'], aligned_for_gate, original,
+                                                  is_subsplit=lineage is not None, visible_mask=rgb_visibility)
+            stored = report['quality_gate']
+            if (not quality['passed'] or (rgb_visibility is None
+                    and (stored['passed'] is not True or stored['verdict'] != 'pass'))):
+                raise ValueError('Canvas split failed intake quality checks: ' + ', '.join(quality['reasons']))
         cache[key] = (report, entries, receipt, parent_ref)
     return cache[key]
 

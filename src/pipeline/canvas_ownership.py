@@ -29,7 +29,7 @@ def _read_png(path):
         return np.array(image.convert('RGBA'))
 
 
-def _registered_mask(node, layer, report_path, target, original, parent_matrix):
+def _registered_mask(node, layer, report_path, target, original, parent_matrix, *, intake_offset):
     """Validate a measured transform, including the recipe for local refinements."""
     import cv2
     from scipy.ndimage import distance_transform_edt
@@ -78,7 +78,10 @@ def _registered_mask(node, layer, report_path, target, original, parent_matrix):
         raise ValueError('Unknown Canvas registration method')
     if matrix is None:
         raise ValueError('Canvas registration could not be reproduced')
-    actual = (parent_matrix @ np.vstack((matrix, [0, 0, 1])))[:2]
+    # All intake reports store transforms in the root intake's working frame.
+    intake_matrix = (parent_matrix @ np.vstack((matrix, [0, 0, 1])))[:2]
+    actual = intake_matrix.copy()
+    actual[:, 2] += intake_offset
     declared = _registration_matrix(recipe['transform'])
     residual = recipe['residual_px']
     actual_residual = measured['median_residual_px'] * parent_scale
@@ -87,9 +90,11 @@ def _registered_mask(node, layer, report_path, target, original, parent_matrix):
             or not np.allclose(actual, declared, rtol=0, atol=.05)
             or abs(math.degrees(math.atan2(actual[1, 0], actual[0, 0]))) > 3):
         raise ValueError('Canvas registration transform or residual exceeds tolerance')
-    if method == 'features' and (layer.get('status') != 'aligned_pending_review'
-            or not np.allclose(actual, layer['transform'], rtol=0, atol=.05)):
-        raise ValueError('Canvas feature transform differs from the accepted import')
+    if method == 'features':
+        accepted = layer.get('transform')
+        if (layer.get('status') != 'aligned_pending_review'
+                or not np.allclose(intake_matrix, accepted, rtol=0, atol=.05)):
+            raise ValueError('Canvas feature transform differs from the accepted import')
     return warp_rgba(raw, actual, root_size)
 
 
@@ -192,11 +197,10 @@ def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None):
 
 
 def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, hashes,
-                            ownership_domain=None):
+                            ownership_domain=None, parent_owned=None):
     """Return piece masks and registered attachments from an archived recipe."""
     if (evidence['version'] != 1 or evidence['source_sha256'] != source_sha256):
         raise ValueError('Canvas attribution does not match the working source')
-    common = dict(source_sha256=source_sha256, original=original, root=root, cache=cache, hashes=hashes)
     root_ref = evidence['root']
     groups = [(root_ref, evidence['root_order'])]
     if 'psd_parent' not in evidence or 'subsplit' in evidence:
@@ -206,6 +210,26 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
         groups.append((descendant['intake'], descendant['order']))
     alpha, masks, supports = {}, {}, {}
     pending = original[..., 3] > 0 if ownership_domain is None else ownership_domain
+    crop = evidence.get('psd_parent', {}).get('input_crop')
+    crop_slice = None
+    intake_source, intake_sha = original, source_sha256
+    intake_offset = (0, 0)
+    if 'psd_parent' in evidence:
+        root_report = resolve_evidence_path(root_ref['report'], root=root)
+        input_path = resolve_evidence_path(root_report.parent / 'canvas-input.png', root=root_report.parent)
+        if crop is not None:
+            crop_slice = _bounds(crop, original.shape[1::-1])
+            if np.count_nonzero(pending[crop_slice]) != np.count_nonzero(pending):
+                raise ValueError('Canvas PSD crop excludes parent ownership pixels')
+            intake_source = original[crop_slice]
+            intake_sha = _sha(input_path)
+            intake_offset = crop[:2]
+            if parent_owned is not None:
+                parent_owned = parent_owned[crop_slice]
+        if not np.array_equal(_read_png(input_path), intake_source):
+            raise ValueError('Canvas root input differs from the verified PSD layer')
+    common = dict(source_sha256=intake_sha, original=intake_source, root=root, cache=cache,
+                  hashes=hashes, visible_mask=parent_owned)
     parent_ref = None
     for depth, (ref, nodes) in enumerate(groups):
         path = resolve_evidence_path(ref['report'], root=root)
@@ -215,12 +239,7 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
         ids = [node['node_id'] for node in nodes]
         if len(ids) != len(layers) or set(ids) != layers.keys():
             raise ValueError('Canvas attribution must account for each receipt layer exactly once')
-        target, transform = original, np.eye(3)
-        if depth == 0 and 'psd_parent' in evidence:
-            crop = evidence['psd_parent'].get('input_crop')
-            expected = original if crop is None else original[_bounds(crop, original.shape[1::-1])]
-            if not np.array_equal(_read_png(path.parent / 'canvas-input.png'), expected):
-                raise ValueError('Canvas root input differs from the verified PSD layer')
+        target, transform = intake_source, np.eye(3)
         if depth:
             parent_id = receipt['source_node_id']
             if previous.get(parent_id, {}).get('registration', {}).get('method') != 'features':
@@ -231,7 +250,13 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
             node_id = node['node_id']
             if node_id in alpha:
                 raise ValueError('Canvas ancestry reuses a node identity')
-            alpha[node_id] = _registered_mask(node, layers[node_id], path, target, original, transform)
+            aligned = _registered_mask(node, layers[node_id], path, target, original, transform,
+                                       intake_offset=intake_offset)
+            if crop_slice is not None:
+                y, x = crop_slice
+                aligned[:y.start] = aligned[y.stop:] = 0
+                aligned[:, :x.start] = aligned[:, x.stop:] = 0
+            alpha[node_id] = aligned
         threshold = 64 if depth else 16
         _check_foreground_order(pending, nodes, alpha, original)
         owners = _assign(pending, nodes, alpha, threshold,
@@ -398,7 +423,8 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
     elif native_entries:
         raise ValueError('Native PSD leaves require a verified Canvas parent recipe')
     masks, aligned, directory = replay_canvas_ownership(evidence, original=original,
-        source_sha256=source_sha256, root=root, cache=cache, hashes=hashes, ownership_domain=ownership_domain)
+        source_sha256=source_sha256, root=root, cache=cache, hashes=hashes,
+        ownership_domain=ownership_domain, parent_owned=parent_owned)
     if path.parent != directory or set(masks) != {entry['name'] for entry in entries}:
         raise ValueError('Canvas ownership pieces or evidence directory mismatch')
     owner_path = resolve_evidence_path(evidence['owner_map']['file'], root=directory)
