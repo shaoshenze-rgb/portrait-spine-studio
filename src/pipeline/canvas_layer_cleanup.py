@@ -304,7 +304,7 @@ def inspect_local_layer_warnings(layers, original_rgba):
         if not layer.get('enabled', True) or layer.get('effect_mode') == 'omit':
             continue
         opaque = layer['rgba'][..., 3] >= 120
-        if layer.get('kind') == 'soft':
+        if layer.get('kind') == 'soft' and layer.get('role') != 'effect_group':
             islands = separated_soft_islands(opaque)
             if islands:
                 warnings.append({'code': 'separated_soft_islands', 'layer': layer['id'],
@@ -924,10 +924,16 @@ def _checked_material_source(parts, original, root):
     return policy
 
 
-def inspect_canvas_parts_warnings(parts_dir, *, evidence_root):
+def inspect_canvas_parts_warnings(parts_dir, *, evidence_root, plan=None):
     parts, original = read_preview_material(parts_dir, evidence_root=evidence_root)
     source_policy = _checked_material_source(parts, original, evidence_root)
-    layers = [_read_cleanup_layer(part, parts['canvas'], evidence_root) for part in parts['parts']]
+    roles = {module['id']: module.get('role') for module in (plan or {}).get('modules', [])}
+    layers = []
+    for part in parts['parts']:
+        layer = _read_cleanup_layer(part, parts['canvas'], evidence_root)
+        if part.get('moduleId') in roles:
+            layer['role'] = roles[part['moduleId']]
+        layers.append(layer)
     warnings = inspect_local_layer_warnings(layers, original)
     canvas = Image.new('RGBA', tuple(parts['canvas']))
     for layer in sorted(layers, key=lambda item: item['draw_order']):

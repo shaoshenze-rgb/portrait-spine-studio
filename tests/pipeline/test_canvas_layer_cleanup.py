@@ -188,6 +188,92 @@ class CanvasCleanupTests(unittest.TestCase):
             self.assertEqual(warnings[0]['code'],'separated_soft_islands')
             self.assertEqual([island['pixels'] for island in warnings[0]['islands']],[660,810])
 
+    def test_scattered_effect_particles_never_flagged_but_soft_fins_still_flagged(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from src.pipeline.canvas_layer_cleanup import prepare_canvas_parts
+        from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+        root_dir=Path(__file__).resolve().parents[2]/'.studio-work'
+
+        def build_and_prepare(root,role):
+            original=np.full((75,120,4),255,np.uint8)
+            source=root/'original.png';Image.fromarray(original).save(source)
+            original_hash=hashlib.sha256(source.read_bytes()).hexdigest()
+            soft=np.zeros_like(original);soft[5:35,5:27]=255;soft[5:35,69:96]=255
+            pieces=[]
+            for index,(name,kind,rgba) in enumerate([('spray','soft',soft),('body','rigid',original)]):
+                path=root/(name+'.png');Image.fromarray(rgba).save(path)
+                pieces.append({'id':name,'module_id':name,'kind':kind,'parent':None,'pivot':[15,15],
+                               'draw_order':index,'image':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                               'provenance':{'operation':'local-direct-split',
+                                             'local_derivation':{'method':'test_fixture','source_sha256':original_hash},
+                                             'source_asset_sha256':original_hash,'result_asset_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                                             'transform':[[1,0,0],[0,1,0]]}})
+            parts=root/'base'
+            materialize_canvas_layer_parts({'version':1,'material_mode':'canvas_layers','image_size':[120,75],
+               'source_image':str(source),'source_sha256':original_hash,'pieces':pieces},parts,evidence_root=root)
+            plan={'modules':[{'id':'spray','role':role},{'id':'body','role':'torso'}]}
+            _,_,report=prepare_canvas_parts(parts,plan,root/'prepared',evidence_root=root,cleanup=False)
+            return report['warnings']
+
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            warnings=build_and_prepare(Path(tmp),'effect_group')
+            self.assertNotIn('separated_soft_islands',[w['code'] for w in warnings])
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            warnings=build_and_prepare(Path(tmp),'fin')
+            islands=[w for w in warnings if w['code']=='separated_soft_islands']
+            self.assertEqual(len(islands),1)
+            self.assertEqual(islands[0]['layer'],'spray')
+
+    def test_inspect_warnings_entrypoint_honors_plan_roles_for_effect_groups(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from src.pipeline.canvas_layer_cleanup import inspect_canvas_parts_warnings
+        from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+        root_dir=Path(__file__).resolve().parents[2]/'.studio-work'
+
+        def build(root):
+            original=np.full((75,120,4),255,np.uint8)
+            source=root/'original.png';Image.fromarray(original).save(source)
+            original_hash=hashlib.sha256(source.read_bytes()).hexdigest()
+            soft=np.zeros_like(original);soft[5:35,5:27]=255;soft[5:35,69:96]=255
+            pieces=[]
+            for index,(name,kind,rgba) in enumerate([('spray','soft',soft),('body','rigid',original)]):
+                path=root/(name+'.png');Image.fromarray(rgba).save(path)
+                pieces.append({'id':name,'module_id':name,'kind':kind,'parent':None,'pivot':[15,15],
+                               'draw_order':index,'image':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                               'provenance':{'operation':'local-direct-split',
+                                             'local_derivation':{'method':'test_fixture','source_sha256':original_hash},
+                                             'source_asset_sha256':original_hash,'result_asset_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                                             'transform':[[1,0,0],[0,1,0]]}})
+            parts=root/'base'
+            materialize_canvas_layer_parts({'version':1,'material_mode':'canvas_layers','image_size':[120,75],
+               'source_image':str(source),'source_sha256':original_hash,'pieces':pieces},parts,evidence_root=root)
+            return parts
+
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            root=Path(tmp);parts=build(root)
+            plan={'modules':[{'id':'spray','role':'effect_group'},{'id':'body','role':'torso'}]}
+            report=inspect_canvas_parts_warnings(parts,evidence_root=root,plan=plan)
+            self.assertNotIn('separated_soft_islands',[w['code'] for w in report['warnings']])
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            root=Path(tmp);parts=build(root)
+            plan={'modules':[{'id':'spray','role':'fin'},{'id':'body','role':'torso'}]}
+            report=inspect_canvas_parts_warnings(parts,evidence_root=root,plan=plan)
+            islands=[w for w in report['warnings'] if w['code']=='separated_soft_islands']
+            self.assertEqual(len(islands),1)
+            self.assertEqual(islands[0]['layer'],'spray')
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            # Backward compatibility: no plan means no role injection, the
+            # conservative default still flags scattered soft islands.
+            root=Path(tmp);parts=build(root)
+            report=inspect_canvas_parts_warnings(parts,evidence_root=root)
+            self.assertIn('separated_soft_islands',[w['code'] for w in report['warnings']])
+
     def test_forged_psd_artist_split_label_never_exempts_muddy_effect(self):
         import hashlib
         import json

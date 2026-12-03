@@ -192,7 +192,7 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
         parts_dir, plan, cleanup_report = prepare_canvas_parts(parts_dir, plan, out/'prepared',
             evidence_root=root, cleanup=cleanup, tweaks=material_tweaks, recover_missing=recover_missing)
     else:
-        cleanup_report = inspect_canvas_parts_warnings(parts_dir, evidence_root=root)
+        cleanup_report = inspect_canvas_parts_warnings(parts_dir, evidence_root=root, plan=plan)
     if auto_calibrate and plan.get('general_rig') is True:
         from src.pipeline.motion_calibrator import calibrate_general_plan
         plan, calibration_report = calibrate_general_plan(

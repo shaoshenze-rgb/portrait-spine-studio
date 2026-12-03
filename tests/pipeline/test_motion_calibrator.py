@@ -251,6 +251,43 @@ class DecideAdjustmentTests(unittest.TestCase):
         self.assertAlmostEqual(scales['cape'], round(1.08 / (6.0 / 1.9), 4), places=3)
         self.assertFalse(unresolved)
 
+    def test_effect_group_modules_are_never_seam_pressed_below_floor(self):
+        # Shape-preserved locked effects ride the parent chain: pressing their
+        # motion_scale does not reduce seam travel, so it must never be applied
+        # (it would only crush them below the motion floor).
+        modules = [module('spray', 'effect_group', motionProfile='soft_bend'),
+                   module('tail', 'tail')]
+        rows = [floor_row('spray', 'effect_group', 3.6, 56.0, True, category='effects'),
+                floor_row('tail', 'tail', 3.0, 30.0, True, category='soft', scale=1.0)]
+        seam = {'rear': 'spray', 'front': 'tail', 'required_width_px': 120}
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 48, 1000)
+        self.assertEqual(scales['spray'], 1.0)
+        self.assertNotIn('spray', actions)
+        self.assertEqual([a['kind'] for a in actions.get('tail', [])], ['seam_press'])
+        self.assertFalse(unresolved)
+
+        # When the only pressable side is the effect itself the seam stays
+        # unresolved instead of crushing the effect below its floor.
+        no_headroom = [floor_row('spray', 'effect_group', 2.5, 25.0, True, category='effects'),
+                       floor_row('tail', 'tail', 1.9, 19.5, True, category='soft')]
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=no_headroom, needs_review=[seam]), POLICY, 48, 1000)
+        self.assertEqual(scales['spray'], 1.0)
+        self.assertEqual(scales['tail'], 1.0)
+        self.assertEqual(unresolved[0]['reason'], 'no_side_pressable_above_floor')
+
+        # partClass-based effect rows are excluded the same way.
+        pieces = [module('mist', 'effect_group', motionProfile='soft_bend', partClass='effect')]
+        rows = [floor_row('mist', 'effect_group', 3.6, 56.0, True, category='effects')]
+        seam = {'rear': 'mist', 'front': 'tail', 'required_width_px': 120}
+        mods = pieces + [module('tail', 'tail')]
+        rows.append(floor_row('tail', 'tail', 1.9, 19.5, True, category='soft'))
+        scales, actions, unresolved = decide_adjustments(
+            state(mods, floor_modules=rows, needs_review=[seam]), POLICY, 48, 1000)
+        self.assertEqual(scales['mist'], 1.0)
+        self.assertNotIn('mist', actions)
+
     def test_static_and_follow_modules_are_never_adjusted(self):
         modules = [module('stand', 'lower_body', motionProfile='static', motion='static'),
                    module('weapon', 'weapon', motionProfile='follow', shape='rigid')]

@@ -80,6 +80,8 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
             return False
         if row.get('motionProfile') in STATIC_PROFILES or row.get('motion') == 'static':
             return False
+        if row.get('role') == 'effect_group' or row.get('partClass') == 'effect':
+            return False
         return True
 
     # 1. Hardware rigid-body protection: rotation and grip travel stay bounded.
