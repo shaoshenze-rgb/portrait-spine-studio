@@ -58,6 +58,117 @@ class CanvasLayerRigTests(unittest.TestCase):
     def compile(self, plan=None):
         return compile_canvas_layer_bindings(self.parts, plan or self.plan, self.root/'binding', evidence_root=self.root)
 
+    def _soft_chain_fixture(self):
+        """Four-piece contract-complete merfolk-style fixture: rigid torso root,
+        soft fish_tail chain, rigid head, and a locked soft effect riding the tail."""
+        source = self.root/'chain-original.png'
+        Image.new('RGBA', (64, 64), (30, 40, 50, 255)).save(source)
+        material = {'version': 1, 'material_mode': 'canvas_layers', 'source_image': str(source),
+                    'source_sha256': sha(source), 'image_size': [64, 64], 'pieces': []}
+        layout = [
+            ('torso', 'torso', 'rigid', None, (16, 4, 46, 34), (90, 120, 160, 255), [32, 12], 0),
+            ('tail', 'tail', 'soft', 'torso', (20, 16, 44, 54), (30, 110, 180, 255), [32, 32], 1),
+            ('flame', 'flame', 'soft', 'tail', (20, 31, 44, 54), (250, 90, 20, 128), [32, 41.6], 2),
+            ('head', 'head', 'rigid', 'torso', (24, 0, 40, 14), (150, 100, 90, 255), [32, 12], 3)]
+        for name, module_id, kind, parent, rect, color, pivot, order in layout:
+            rgba = np.zeros((64, 64, 4), np.uint8); x0, y0, x1, y1 = rect
+            rgba[y0:y1, x0:x1] = color; p = self.root/('chain-'+name+'.png'); Image.fromarray(rgba).save(p)
+            material['pieces'].append({'id': name, 'module_id': module_id, 'kind': kind,
+                'parent': parent, 'pivot': pivot, 'draw_order': order,
+                'image': str(p), 'sha256': sha(p), 'provenance': {'operation': 'local-direct-split',
+                    'local_derivation': {'method': 'test_fixture', 'source_sha256': sha(source)},
+                    'source_asset_sha256': sha(source), 'result_asset_sha256': sha(p),
+                    'transform': [[1, 0, 0], [0, 1, 0]]}})
+        parts = self.root/'chain-parts'
+        materialize_canvas_layer_parts(material, parts, evidence_root=self.root)
+        plan = {'pose_type': 'airborne', 'anatomy': 'merfolk', 'general_rig': True, 'uncertainties': [],
+            'modules': [
+                {'id': 'torso', 'role': 'torso', 'motion_type': 'rigid', 'parent': None,
+                 'pivot': [.5, 12/64], 'motion': 'breath', 'confidence': .95},
+                {'id': 'tail', 'role': 'fish_tail', 'motion_type': 'soft', 'parent': 'torso',
+                 'pivot': [.5, .5], 'centerline': [[.5, .5], [.5, .65], [.5, .8]],
+                 'motion': 'soft_bend', 'confidence': .95},
+                {'id': 'flame', 'role': 'effect_group', 'motion_type': 'soft', 'parent': 'tail',
+                 'pivot': [.5, .65], 'centerline': [[.5, .65], [.5, .75]],
+                 'motion': 'soft_bend', 'locked_root': True, 'confidence': .95},
+                {'id': 'head', 'role': 'head', 'motion_type': 'rigid', 'parent': 'torso',
+                 'pivot': [.5, 12/64], 'motion': 'sway', 'confidence': .95}],
+            'connections': [
+                {'id': 'waist', 'type': 'joint', 'a': 'torso', 'b': 'tail', 'point': [.5, .5]},
+                {'id': 'neck', 'type': 'joint', 'a': 'torso', 'b': 'head', 'point': [.5, 12/64]},
+                {'id': 'tail_flame', 'type': 'attachment', 'a': 'tail', 'b': 'flame', 'point': [.5, .65]}]}
+        return parts, plan
+
+    def test_locked_soft_effect_rides_soft_parent_chain_bone(self):
+        parts, plan = self._soft_chain_fixture()
+        spec = compile_canvas_layer_bindings(parts, plan, self.root/'binding',
+                                             evidence_root=self.root)
+        contract = spec['moduleContract']
+        flame = next(row for row in contract['modules'] if row['id'] == 'flame')
+        tail = next(row for row in contract['modules'] if row['id'] == 'tail')
+        # The shape-preserving locked effect must not grow bend bones of its own,
+        # while its driver bone rides the nearest soft link of the parent chain.
+        self.assertEqual(flame.get('softBones') or [], [])
+        self.assertEqual(flame['shape'], 'rigid')
+        self.assertTrue(tail.get('softBones'))
+        bones = {row['name']: row for row in spec['bones']}
+        driver_parent = bones[flame['bone']]['parent']
+        self.assertIn(driver_parent, tail['softBones'])
+        # build_rig validates the same rig end to end without a replanning error.
+        build_rig(parts, spec, self.root/'rig')
+        renderer = SpineRenderer(self.root/'rig')
+        renderer.frame(0)
+
+    def test_plain_rigid_module_on_soft_chain_is_still_rejected(self):
+        parts, plan = self._soft_chain_fixture()
+        from src.studio.vision_schema import VisionReviewRequired
+        # (a) compile-time: a plain rigid module must never inherit a soft parent chain.
+        rigid_plan = copy.deepcopy(plan)
+        flame = next(m for m in rigid_plan['modules'] if m['id'] == 'flame')
+        flame.update(motion_type='rigid', motion='sway')
+        flame.pop('locked_root'); flame.pop('centerline')
+        manifest = json.loads((parts/'parts.json').read_text())
+        for part in manifest['parts']:
+            if part['name'] == 'flame':
+                part['kind'] = 'rigid'
+        (parts/'parts.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
+        with self.assertRaises(VisionReviewRequired):
+            compile_canvas_layer_bindings(parts, rigid_plan, self.root/'binding-rigid',
+                                          evidence_root=self.root)
+
+    def test_rigid_child_bone_on_soft_chain_is_rejected_by_validate(self):
+        parts, plan = self._soft_chain_fixture()
+        spec = compile_canvas_layer_bindings(parts, plan, self.root/'binding',
+                                             evidence_root=self.root)
+        # (b) validate-time: strip lockedRoot from the projection so the same rigid
+        # effect driver bone sitting on the parent soft chain is strictly rejected.
+        from src.pipeline.module_rig import validate_module_rig_spec
+        from src.studio.vision_schema import VisionReviewRequired
+        broken = copy.deepcopy(spec)
+        flame = next(row for row in broken['moduleContract']['modules'] if row['id'] == 'flame')
+        flame.pop('lockedRoot', None)
+        with self.assertRaises(VisionReviewRequired):
+            validate_module_rig_spec(broken)
+
+    def test_non_general_rigid_locked_effect_is_still_rejected(self):
+        parts, plan = self._soft_chain_fixture()
+        spec = compile_canvas_layer_bindings(parts, plan, self.root/'binding',
+                                             evidence_root=self.root)
+        # Without the general-rig marker the same shape-preserved locked effect
+        # projection (rigid shape, no soft bones, driver on the parent chain)
+        # must stay strictly rejected: the exemption is general-rig only.
+        from src.pipeline.module_rig import validate_module_rig_spec
+        from src.studio.vision_schema import VisionReviewRequired
+        broken = copy.deepcopy(spec)
+        broken['moduleContract'].pop('generalRig', None)
+        self.assertFalse(bool(broken['moduleContract'].get('generalRig')))
+        flame = next(row for row in broken['moduleContract']['modules'] if row['id'] == 'flame')
+        self.assertEqual(flame['shape'], 'rigid')
+        self.assertTrue(flame.get('lockedRoot'))
+        self.assertEqual(flame.get('softBones') or [], [])
+        with self.assertRaises(VisionReviewRequired):
+            validate_module_rig_spec(broken)
+
     def test_general_edge_effect_expands_away_from_anchor_without_losing_coverage(self):
         parts_path = self.parts/'parts.json'
         manifest = json.loads(parts_path.read_bytes())

@@ -295,7 +295,7 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         label = labels.get(mid)
         if isinstance(label, str) and label.strip(): row['label'] = label.strip()[:60]
         if soft: row['centerline'] = [point(p) for p in m['centerline']]
-        if m.get('locked_root') and soft: row['lockedRoot'] = True
+        if m.get('locked_root') and row['parent'] is not None: row['lockedRoot'] = True
         if general_rig:
             row['partClass'] = category
             row['frameEdges'] = edges

@@ -737,7 +737,7 @@ def integrated_sway_weapons(contract):
     return eligible
 
 
-def _validate_typed_motion(module: dict, by_id: dict, *, integrated_sway=False) -> None:
+def _validate_typed_motion(module: dict, by_id: dict, *, integrated_sway=False, general_rig=False) -> None:
     role, shape, profile = module.get("role"), module.get("shape"), module.get("motionProfile")
     motion_field = module.get("motion")
     if motion_field not in ("required", "static"):
@@ -746,7 +746,10 @@ def _validate_typed_motion(module: dict, by_id: dict, *, integrated_sway=False) 
     if locked and motion_field != "required":
         raise VisionReviewRequired("lockedRoot模块的motion必须是required。")
     if locked:
-        if role != "effect_group" or shape != "soft" or profile != "soft_bend" or not module.get("parent"):
+        shape_preserved_effect = (general_rig and shape == "rigid" and module.get("partClass") == "effect"
+                                  and not module.get("softBones"))
+        if (role != "effect_group" or (shape != "soft" and not shape_preserved_effect)
+                or profile != "soft_bend" or not module.get("parent")):
             raise VisionReviewRequired("lockedRoot仅用于挂在活动宿主下的effect_group软链。")
         cur = module.get("parent")
         active = False
@@ -783,13 +786,17 @@ def validate_module_rig_spec(rig: dict) -> None:
             raise VisionReviewRequired("硬模块IK不得伸缩或软混合。")
     by_id = {m["id"]: m for m in contract["modules"]}
     permitted_sway = integrated_sway_weapons(contract)
+    general_rig = bool(contract.get("generalRig"))
     for module in contract["modules"]:
         driver = module["bone"]
         if driver not in bones:
             raise VisionReviewRequired("模块驱动骨缺失。")
         actual_parent = bones[driver].get("parent")
         parent_module = by_id.get(module.get("parent")) if module.get("parent") else None
-        if parent_module is not None and parent_module.get("shape") == "soft" and module.get("shape") == "soft":
+        locked_effect = (module.get("role") == "effect_group" or module.get("partClass") == "effect") \
+            and module.get("lockedRoot") is True and module.get("motionProfile") == "soft_bend" and general_rig
+        chain_rider = module.get("shape") == "soft" or locked_effect
+        if parent_module is not None and parent_module.get("shape") == "soft" and chain_rider:
             parent_links = list(parent_module.get("softBones") or [])
             if actual_parent != _bone(module["parent"]) and actual_parent not in parent_links:
                 raise VisionReviewRequired("软链子模块父骨被改写，需要重规划。")
@@ -813,7 +820,8 @@ def validate_module_rig_spec(rig: dict) -> None:
                     raise VisionReviewRequired("软模块只能使用本模块的受限链。")
         if module["shape"]=="soft":
             _validate_soft_bones(module, rig, bones)
-        _validate_typed_motion(module, by_id, integrated_sway=module["id"] in permitted_sway)
+        _validate_typed_motion(module, by_id, integrated_sway=module["id"] in permitted_sway,
+                               general_rig=general_rig)
 
 
 def _motion_family(role: str) -> str:
