@@ -1466,7 +1466,7 @@ class CanvasOwnershipTests(unittest.TestCase):
         for width in (8., 40.):
             revised, report = contour('inside', width)
             self.assertEqual(revised, parts)
-            self.assertEqual(report, {'patches': [], 'needs_review': []})
+            self.assertEqual(report, {'patches': [], 'needs_review': [], 'limit_px': 24})
         recipe_path = directory / (self._testMethodName + '.json')
         manifest = parts / 'parts.json'
         material = json.loads(manifest.read_text())

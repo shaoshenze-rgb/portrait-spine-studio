@@ -13,6 +13,19 @@ from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
 
 ANTIALIAS_PX = 2
 MAX_LOCAL_WIDTH_PX = 24
+MAX_LOCAL_WIDTH_RATIO = 0.012
+MAX_LOCAL_WIDTH_CAP_PX = 48
+
+
+def local_backing_limit_px(size) -> int:
+    """Resolution-adaptive backing width bound: 24px below 2000px, up to 48px at 4K+.
+
+    The width budget must cover legitimate silhouette swings of an animated
+    part; on high-resolution artwork a hard-coded 24px is smaller than a
+    normal limb swing, while still bounding unacceptable exposure.
+    """
+    long_side = max(int(size[0]), int(size[1]))
+    return min(MAX_LOCAL_WIDTH_CAP_PX, max(MAX_LOCAL_WIDTH_PX, round(long_side * MAX_LOCAL_WIDTH_RATIO)))
 
 
 def measure_slot_travel(skeleton, duration, fps):
@@ -213,6 +226,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
     """Create separate material. Rest-visible pixels and existing rear pixels are immutable."""
     material = json.loads((parts_dir / 'parts.json').read_text())
     size = material['canvas']
+    limit = local_backing_limit_px(size)
     reviewed_air = _verified_canvas_air(material, evidence_root, source_parts_dir)
     manifest = {'version': 1, 'material_mode': 'canvas_layers', 'image_size': size,
                 'source_image': material['originalSource'], 'source_sha256': material['originalSourceSHA256'],
@@ -259,7 +273,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                     alpha = np.asarray(front_image.crop(box).convert('RGBA'))[..., 3]
                 alpha = _exclude_reviewed_air(alpha, reviewed_air.get(name), np.s_[y0:y1, x0:x1])
                 region = np.array(original.crop(box))
-                if width > MAX_LOCAL_WIDTH_PX:
+                if width > limit:
                     donors = region[..., 3] == 255
                     target = (region[..., 3] == 0) & (alpha == 255)
                     if donors.any() and target.any():
@@ -294,7 +308,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
             'effect_mode': rear.get('effect_mode', 'keep'),
             'enabled': rear.get('enabled', True), 'image': path, 'sha256': digest, 'provenance': provenance,
         })
-    report = {'patches': patches, 'needs_review': needs_review}
+    report = {'patches': patches, 'needs_review': needs_review, 'limit_px': limit}
     if not patches:
         return parts_dir, report
     destination = out / 'material'

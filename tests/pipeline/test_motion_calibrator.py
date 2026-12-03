@@ -1,0 +1,255 @@
+"""Deterministic amplitude calibration: rules and iteration loop."""
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from src.pipeline.motion_calibrator import (calibrate_general_plan, decide_adjustments,
+                                            MAX_CALIBRATION_ROUNDS, WEAPON_TARGET_DEG)
+
+ROOT = Path(__file__).resolve().parents[2]
+POLICY = json.loads((ROOT / 'docs/contracts/torchlight-2d-motion-reference.json')
+                    .read_text())['acceptance']['motion_floor']
+
+
+def module(mid, role, **extra):
+    row = {'id': mid, 'role': role, 'motionProfile': 'sway', 'motion_scale': 1.0,
+           'pieces': [{'id': mid}], 'parent': 'torso'}
+    row.update(extra)
+    return row
+
+
+def floor_row(mid, role, angle, tip, meets, *, category=None, scale=1.0, support=False,
+              integrated=False):
+    return {'id': mid, 'role': role, 'category': category, 'motion_scale': scale,
+            'angle_peak_to_peak_deg': angle, 'tip_peak_from_rest_px': tip,
+            'support': support, 'meets_reference': meets, 'moving': True,
+            'integrated_sway': integrated}
+
+
+def state(modules, *, violations=None, floor_modules=None, needs_review=None, status='fail'):
+    floor = None
+    if floor_modules is not None:
+        floor = {'status': status, 'modules': floor_modules,
+                 'categories': {}, 'issues': [], 'body_height_px': 1000}
+    return {'modules': modules, 'hardware_violations': violations or [],
+            'needs_review': needs_review or [], 'floor': floor}
+
+
+class DecideAdjustmentTests(unittest.TestCase):
+    def test_weapon_over_rotation_presses_to_safe_band(self):
+        modules = [module('torso', 'torso', motionProfile='breath', parent=None),
+                   module('weapon', 'weapon', shape='rigid')]
+        snapshot = state(modules, violations=[{'module': 'weapon', 'degrees': 2.9, 'time': 1.}])
+        scales, actions, unresolved = decide_adjustments(snapshot, POLICY, 48, 1000)
+        self.assertAlmostEqual(scales['weapon'], round(WEAPON_TARGET_DEG / 2.9, 4), places=4)
+        self.assertFalse(unresolved)
+        self.assertEqual(actions['weapon'][0]['kind'], 'hardware_press')
+        # The torso keeps its amplitude; only the violating weapon is pressed.
+        self.assertEqual(scales['torso'], 1.0)
+
+    def test_below_floor_limb_and_soft_raise_with_margin(self):
+        modules = [module('arm', 'arm'), module('hair', 'hair')]
+        rows = [floor_row('arm', 'arm', 1.0, 1.4, False, category='limbs'),
+                floor_row('hair', 'hair', 0.9, 2.4, False, category='soft')]
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=rows), POLICY, 48, 1000)
+        limbs = POLICY['categories']['limbs']
+        expected = min(2.0, 1.12 * max(limbs['angle_peak_to_peak_deg'] / 1.0,
+                                       limbs['tip_peak_from_rest_height_pct'] / (1.4 / 10)))
+        self.assertAlmostEqual(scales['arm'], round(min(1.5, expected), 4), places=3)
+        self.assertEqual(actions['arm'][0]['kind'], 'floor_raise')
+        self.assertEqual(actions['hair'][0]['kind'], 'floor_raise')
+        self.assertGreater(scales['hair'], 1.0)
+        self.assertFalse(unresolved)
+
+    def test_integrated_sway_weapon_raise_is_capped_below_hardware_limit(self):
+        modules = [module('weapon', 'weapon', shape='rigid')]
+        rows = [floor_row('weapon', 'weapon', 0.5, 20.0, False, category='weapon',
+                          integrated=True)]
+        scales, _, _ = decide_adjustments(state(modules, floor_modules=rows), POLICY, 48, 1000,
+                                          sway_weapon_ids={'weapon'})
+        # 1.0deg floor with 1.12 margin would target 1.12/0.5 = 2.24x (1.12deg),
+        # but the raise must never aim beyond the 1.8deg hardware ceiling.
+        self.assertAlmostEqual(scales['weapon'], round(1.8 / 0.5, 4) if 1.8 / 0.5 < 1.5 else 1.5,
+                               places=4)
+        self.assertLessEqual(scales['weapon'] * 0.5, 1.8 + 1e-9)
+
+    def test_real_motion_floor_rows_drive_integrated_sway_via_contract_ids(self):
+        """inspect/evaluate_motion_floor rows never carry `integrated_sway`; the
+        calibrator must classify sway weapons from the contract id set."""
+        from src.gates.motion_floor import evaluate_motion_floor
+
+        def measured(angle, tip):
+            return dict(angle_peak_to_peak_deg=angle, tip_peak_from_rest_px=tip,
+                        relative_to_torso_px=10.0, absolute_tip_peak_px=max(tip, 1.0))
+
+        contract_modules = [dict(id='weapon', role='weapon', motion='required',
+                                 effective_scale=1.0, generalRig=True, integrated_sway=True,
+                                 pieces=['weapon'])]
+        weapons = {'weapon'}
+        # 1.5deg + sufficient tip: meets the 1.0deg integrated floor. A misread
+        # as a regular 2.9deg weapon would drag it upward toward the 2.0deg red line.
+        floor = evaluate_motion_floor(copy.deepcopy(contract_modules),
+                                      {'weapon': measured(1.5, 5.0)}, 1000, POLICY, {})
+        row = next(r for r in floor['modules'] if r['id'] == 'weapon')
+        self.assertTrue(row['meets_reference'])
+        self.assertNotIn('integrated_sway', row)
+        scales, actions, unresolved = decide_adjustments(
+            state([module('weapon', 'weapon', shape='rigid')], floor_modules=floor['modules']),
+            POLICY, 48, 1000, sway_weapon_ids=weapons)
+        self.assertEqual(scales['weapon'], 1.0)
+        self.assertNotIn('weapon', actions)
+
+        # Same 1.5deg angle but a tip deficit: raise is capped at 1.8deg ceiling,
+        # never pushed beyond the 2.0deg hardware red line.
+        floor = evaluate_motion_floor(copy.deepcopy(contract_modules),
+                                      {'weapon': measured(1.5, 2.0)}, 1000, POLICY, {})
+        row = next(r for r in floor['modules'] if r['id'] == 'weapon')
+        self.assertFalse(row['meets_reference'])
+        self.assertNotIn('integrated_sway', row)
+        scales, actions, _ = decide_adjustments(
+            state([module('weapon', 'weapon', shape='rigid')], floor_modules=floor['modules']),
+            POLICY, 48, 1000, sway_weapon_ids=weapons)
+        self.assertAlmostEqual(scales['weapon'], round(1.8 / 1.5, 4), places=4)
+        self.assertLessEqual(scales['weapon'] * 1.5, 1.8 + 1e-9)
+
+    def test_over_limit_seam_presses_lively_side_without_breaking_floor(self):
+        modules = [module('cape', 'cape'), module('arm', 'arm')]
+        rows = [floor_row('cape', 'cape', 3.9, 40.0, True, category='soft'),
+                floor_row('arm', 'arm', 2.1, 3.0, True, category='limbs')]
+        seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 40}
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
+        # cape margin = min(3.9/1.9, 40*100/1000/0.483) = min(2.05, 8.28) = 2.05
+        # arm margin = min(2.1/2.06, 3.0/2.83) = min(1.019, 1.06) = 1.019 -> barely pressable
+        target = 0.92 * 24 / 40
+        for mid in ('cape', 'arm'):
+            margin = {'cape': 2.0526, 'arm': 1.0194}[mid]
+            allowed = 1 / margin
+            if target >= allowed - 1e-9:
+                self.assertAlmostEqual(scales[mid], round(target, 4), places=3)
+                self.assertEqual(actions[mid][0]['kind'], 'seam_press')
+                self.assertAlmostEqual(scales[mid] / (1 / margin), target / allowed, places=3)
+        pressed = [mid for mid in ('cape', 'arm') if scales[mid] < 1.0]
+        self.assertEqual(len(pressed), 1)
+        self.assertFalse(unresolved)
+
+    def test_unpressable_seam_stays_unresolved_instead_of_breaking_floor(self):
+        modules = [module('cape', 'cape'), module('arm', 'arm')]
+        rows = [floor_row('cape', 'cape', 1.95, 5.0, True, category='soft'),
+                floor_row('arm', 'arm', 2.07, 2.9, True, category='limbs')]
+        seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 60}
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
+        self.assertEqual(scales['cape'], 1.0)
+        self.assertEqual(scales['arm'], 1.0)
+        self.assertEqual(len(unresolved), 1)
+        self.assertEqual(unresolved[0]['reason'], 'no_side_pressable_above_floor')
+
+    def test_static_and_follow_modules_are_never_adjusted(self):
+        modules = [module('stand', 'lower_body', motionProfile='static', motion='static'),
+                   module('weapon', 'weapon', motionProfile='follow', shape='rigid')]
+        rows = [floor_row('stand', 'lower_body', 0.1, 0.2, False, category='limbs'),
+                floor_row('weapon', 'weapon', 0.2, 1.0, False, category='weapon')]
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=rows), POLICY, 48, 1000)
+        self.assertNotIn('floor_raise', [a['kind'] for acts in actions.values() for a in acts])
+
+
+class CalibrateDriverTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT / '.studio-work', prefix='calibrate-test-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        parts = self.root / 'parts'
+        parts.mkdir()
+        (parts / 'parts.json').write_text(json.dumps(
+            {'materialMode': 'canvas_layers', 'canvas': [4096, 4096], 'parts': [],
+             'originalSource': str(self.root / 'src.png'), 'originalSourceSHA256': 'x'}))
+        self.parts = parts
+        self.plan = {'general_rig': True, 'pose_type': 'airborne',
+                     'modules': [dict(id='torso', role='torso', motionProfile='breath',
+                                      parent=None, pivot=[.5, .5], motion_scale=1.0),
+                                 dict(id='weapon', role='weapon', motionProfile='sway',
+                                      parent='torso', pivot=[.5, .5], motion_scale=1.0)]}
+
+    def driver(self, outcomes):
+        """Run the driver with compile/build/measure patched to scripted outcomes."""
+        from src.studio.vision_schema import VisionReviewRequired
+
+        contract_modules = [dict(m, pieces=[{'id': m['id']}], bone=m['id'], motionProfile=m['motionProfile'])
+                            for m in self.plan['modules']]
+        spec = {'moduleContract': {'generalRig': True, 'modules': contract_modules, 'contacts': []},
+                'duration': 8., 'fps': 30, 'character': 'test'}
+
+        calls = {'round': 0}
+
+        def fake_compile(parts_dir, plan, out_dir, **kwargs):
+            calls['round'] += 1
+            modules = copy.deepcopy(contract_modules)
+            scales = {m['id']: m.get('motion_scale', 1.) for m in plan['modules']}
+            for row in modules:
+                row['motion_scale'] = scales.get(row['id'], 1.)
+            compiled = dict(spec)
+            compiled['moduleContract'] = dict(spec['moduleContract'], modules=modules)
+            return compiled
+
+        def fake_build(parts_dir, spec_arg, rig_dir, **kwargs):
+            round_index = calls['round'] - 1
+            outcome = outcomes[min(round_index, len(outcomes) - 1)]
+            rig_dir.mkdir(parents=True, exist_ok=True)
+            (rig_dir / 'test.spine.json').write_text('{}')
+            if outcome.get('violation'):
+                error = VisionReviewRequired('hardware')
+                error.code = 'HARDWARE_WORLD_ROTATION'
+                error.details = {'violations': outcome['violation']}
+                raise error
+
+        pass_floor = {'status': 'pass', 'modules': [], 'categories': {}, 'issues': [],
+                      'body_height_px': 1000}
+
+        def fake_floor(*args, **kwargs):
+            return dict(pass_floor)
+
+        def fake_backing(*args, **kwargs):
+            return self.parts, {'needs_review': [], 'patches': []}
+
+        with patch('src.pipeline.canvas_layer_rig.compile_canvas_layer_bindings', side_effect=fake_compile), \
+             patch('src.pipeline.build_rig.build_rig', side_effect=fake_build), \
+             patch('src.pipeline.motion_calibrator.measure_slot_travel', return_value={}), \
+             patch('src.pipeline.motion_calibrator.measure_contact_travel', return_value={}), \
+             patch('src.pipeline.motion_calibrator.prepare_contour_backing', side_effect=fake_backing), \
+             patch('src.pipeline.motion_calibrator.inspect_motion_floor', side_effect=fake_floor), \
+             patch('src.pipeline.motion_calibrator.SpineRenderer') as renderer:
+            renderer.return_value.sk = None
+            renderer.return_value.origin_x = renderer.return_value.origin_y = 0.
+            return calibrate_general_plan(self.parts, self.plan, self.root / 'work',
+                evidence_root=self.root, character='test', preset='agile_full')
+
+    def test_weapon_violation_converges_and_plan_is_copied(self):
+        outcomes = [{'violation': [{'module': 'weapon', 'degrees': 2.9, 'time': 1.0}]}, {}]
+        calibrated, report = self.driver(outcomes)
+        self.assertTrue(report['converged'])
+        self.assertEqual(len(report['rounds']), 2)
+        weapon = next(m for m in calibrated['modules'] if m['id'] == 'weapon')
+        self.assertAlmostEqual(weapon['motion_scale'], round(1.5 / 2.9, 4), places=4)
+        # The caller's plan object is never mutated.
+        original = next(m for m in self.plan['modules'] if m['id'] == 'weapon')
+        self.assertEqual(original['motion_scale'], 1.0)
+        torso = next(m for m in calibrated['modules'] if m['id'] == 'torso')
+        self.assertEqual(torso.get('motion_scale', 1.0), 1.0)
+
+    def test_unresolvable_conflict_stops_fail_closed_within_four_rounds(self):
+        outcomes = [{'violation': [{'module': 'weapon', 'degrees': 2.9, 'time': 1.0}]}]
+        calibrated, report = self.driver(outcomes)
+        self.assertFalse(report['converged'])
+        self.assertLessEqual(len(report['rounds']), MAX_CALIBRATION_ROUNDS)
+        self.assertEqual(len(report['rounds']), MAX_CALIBRATION_ROUNDS)
+        self.assertNotIn('final_scales', report)
+
+
+if __name__ == '__main__':
+    unittest.main()

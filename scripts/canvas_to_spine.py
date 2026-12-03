@@ -166,7 +166,8 @@ class FrameSequence:
 
 def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                 character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
-                cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False):
+                cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False,
+                auto_calibrate=False):
     parts_dir, plan_path = Path(parts_dir).resolve(), Path(plan_path).resolve()
     out = Path(out_dir).resolve()
     if not isinstance(fps, int) or fps <= 0: raise ValueError('fps must be a positive integer')
@@ -192,6 +193,18 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
             evidence_root=root, cleanup=cleanup, tweaks=material_tweaks, recover_missing=recover_missing)
     else:
         cleanup_report = inspect_canvas_parts_warnings(parts_dir, evidence_root=root)
+    if auto_calibrate and plan.get('general_rig') is True:
+        from src.pipeline.motion_calibrator import calibrate_general_plan
+        plan, calibration_report = calibrate_general_plan(
+            parts_dir, plan, out / 'calibration', evidence_root=root, character=character,
+            preset=preset, source_parts_dir=source_parts_dir)
+        (out / 'calibration').mkdir(parents=True, exist_ok=True)
+        (out / 'calibration/calibration-report.json').write_text(
+            json.dumps(calibration_report, ensure_ascii=False, indent=2))
+        cleanup_report['auto_calibration'] = {
+            'converged': calibration_report['converged'],
+            'rounds': len(calibration_report['rounds']),
+            'report': 'calibration/calibration-report.json'}
     rig_spec = compile_canvas_layer_bindings(parts_dir, plan, out / 'rig-spec',
         evidence_root=root, character=character, strict_placement=False, motion_floor_required=motion_floor_required)
     baseline_rig = out / 'rig'
@@ -468,11 +481,13 @@ def main():
     parser.add_argument('--cleanup', action='store_true')
     parser.add_argument('--motion-floor', action='store_true', help='检查 P4 批次动作底线')
     parser.add_argument('--tweaks', type=Path, help='JSON layers/module settings')
+    parser.add_argument('--auto-calibrate', action='store_true',
+                        help='通用幅度自动校准（仅 general_rig，不写回原 plan）')
     args = parser.parse_args()
     result = run_preview(args.parts_dir, args.plan, args.out_dir, evidence_root=args.evidence_root,
                          character=args.character, preset=args.preset, fps=args.fps, gain=args.gain, cleanup=args.cleanup,
                          tweaks=json.loads(args.tweaks.read_text()) if args.tweaks else None,
-                         motion_floor_required=args.motion_floor)
+                         motion_floor_required=args.motion_floor, auto_calibrate=args.auto_calibrate)
     print(json.dumps({key: result[key] for key in ('character', 'files_complete', 'frame_count', 'loop_seam_max_diff')}, ensure_ascii=False))
 
 

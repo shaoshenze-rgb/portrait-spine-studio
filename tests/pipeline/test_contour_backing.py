@@ -1,0 +1,104 @@
+"""Resolution-adaptive local backing limit."""
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+from src.pipeline.contour_backing import (local_backing_limit_px, prepare_contour_backing,
+                                          MAX_LOCAL_WIDTH_PX, MAX_LOCAL_WIDTH_CAP_PX)
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def seam_manifest(root, size):
+    """Body rear sheet with a 1px gap; head front band overlapping the gap."""
+    width, height = size
+    scale = width / 64
+    def box(rect):
+        return [int(round(v * scale)) for v in rect]
+    source = root / f'source-{width}.png'
+    Image.new('RGBA', (width, height), (30, 40, 50, 255)).save(source)
+    manifest = {'version': 1, 'material_mode': 'canvas_layers', 'source_image': str(source),
+                'source_sha256': sha(source), 'image_size': list(size), 'pieces': []}
+    body_rect, head_rect = box((6, 6, 30, 58)), box((24, 6, 58, 58))
+    seam_x = int(round(24 * scale))
+    pieces = [
+        ('body', body_rect, (23, 61, 109, 255), 'rigid', 0),
+        ('head', head_rect, (150, 100, 90, 255), 'rigid', 1),
+    ]
+    for name, rect, color, kind, order in pieces:
+        x0, y0, x1, y1 = rect
+        rgba = np.zeros((height, width, 4), np.uint8)
+        rgba[y0:y1, x0:x1] = color
+        if name == 'body':
+            # Vertical transparent seam inside the front overlap zone: donors
+            # left of the seam, exposed targets at the seam columns.
+            rgba[y0:y1, seam_x - 2:seam_x] = 0
+        path = root / f'{name}-{width}.png'
+        Image.fromarray(rgba).save(path)
+        manifest['pieces'].append({'id': name, 'module_id': name, 'kind': kind,
+            'parent': None if order == 0 else 'body', 'pivot': [x0 + 10, y0 + 10],
+            'draw_order': order, 'image': str(path), 'sha256': sha(path),
+            'provenance': {'operation': 'local-direct-split',
+                'local_derivation': {'method': 'test_fixture', 'source_sha256': sha(source)},
+                'source_asset_sha256': sha(source), 'result_asset_sha256': sha(path),
+                'transform': [[1, 0, 0], [0, 1, 0]]}})
+    return manifest
+
+
+class AdaptiveBackingLimitTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT / '.studio-work', prefix='adaptive-backing-test-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def materialize(self, size, tag):
+        manifest = seam_manifest(self.root, size)
+        parts = self.root / f'parts-{tag}'
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=self.root)
+        return parts
+
+    def test_limit_scales_with_resolution_and_stays_capped(self):
+        self.assertEqual(local_backing_limit_px((64, 64)), MAX_LOCAL_WIDTH_PX)
+        self.assertEqual(local_backing_limit_px((2000, 2000)), MAX_LOCAL_WIDTH_PX)
+        self.assertEqual(local_backing_limit_px((3000, 2000)), 36)
+        self.assertEqual(local_backing_limit_px((4096, 4096)), MAX_LOCAL_WIDTH_CAP_PX)
+        self.assertEqual(local_backing_limit_px((8192, 8192)), MAX_LOCAL_WIDTH_CAP_PX)
+
+    def test_small_canvas_keeps_hard_24px_bound(self):
+        parts = self.materialize((64, 64), 'small')
+        # 64px canvas -> limit 24; width 25 must stay in needs_review.
+        report_dir = self.root / 'small-24'
+        _, report = prepare_contour_backing(parts, {'head': 23.0, 'body': 0.0}, report_dir,
+                                            evidence_root=self.root)
+        self.assertEqual(report['limit_px'], MAX_LOCAL_WIDTH_PX)
+        self.assertEqual(len(report['needs_review']), 1)
+        self.assertEqual(report['needs_review'][0]['required_width_px'], 25)
+        self.assertFalse(report['patches'])
+
+    def test_large_canvas_extends_backing_within_48px(self):
+        parts = self.materialize((4096, 4096), 'large')
+        _, report = prepare_contour_backing(parts, {'head': 34.0, 'body': 0.0},
+                                            self.root / 'large-36', evidence_root=self.root)
+        self.assertEqual(report['limit_px'], MAX_LOCAL_WIDTH_CAP_PX)
+        self.assertFalse(report['needs_review'])
+        self.assertTrue(report['patches'])
+        self.assertEqual(report['material_delta']['maxRGBA'], 0)
+        # width 51 > cap must still be rejected on the same 4K canvas.
+        _, wide = prepare_contour_backing(parts, {'head': 49.0, 'body': 0.0},
+                                          self.root / 'large-51', evidence_root=self.root)
+        self.assertEqual(len(wide['needs_review']), 1)
+        self.assertEqual(wide['needs_review'][0]['required_width_px'], 51)
+
+
+if __name__ == '__main__':
+    unittest.main()
