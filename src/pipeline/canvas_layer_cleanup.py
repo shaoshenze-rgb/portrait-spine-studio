@@ -339,8 +339,9 @@ def inspect_local_layer_warnings(layers, original_rgba):
     return warnings
 
 
-def cleanup_layers(layers, original_rgba, *, preserve_source_pixels=False):
+def cleanup_layers(layers, original_rgba, *, preserve_source_pixels=False, verified_psd_layer_ids=None):
     """Layers have id, rgba, role, draw_order, enabled and effect_mode."""
+    verified_psd_layer_ids = set(verified_psd_layer_ids or ())
     result = {}
     metrics = {}
     warnings = inspect_local_layer_warnings(layers, original_rgba)
@@ -365,7 +366,8 @@ def cleanup_layers(layers, original_rgba, *, preserve_source_pixels=False):
                 lower |= other['rgba'][...,3]>=120
         cover=(layer['rgba'][...,3]>=120)&lower
         stats['solid_overlap_ratio']=float(cover.sum()/max(1,(layer['rgba'][...,3]>=120).sum()))
-        if layer.get('role')=='effect_group' and (stats['outside_ratio_before']>.10 or stats['solid_overlap_ratio']>.25):
+        muddy_overlap = stats['solid_overlap_ratio']>.25 and layer['id'] not in verified_psd_layer_ids
+        if layer.get('role')=='effect_group' and (stats['outside_ratio_before']>.10 or muddy_overlap):
             warnings.append({'code':'MUDDY_EFFECT_LAYER_DETECTED','layer':layer['id'],
                              'suggestion':'omit or original_extract'})
         result[index] = {**layer, 'rgba': clean, 'enabled': enabled}
@@ -834,6 +836,8 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
     from .canvas_layer_parts import validate_material_provenance, verify_canvas_intake
 
     canvas_layers, psd_layers, sibling_transfer_layers, local_layers, invalid = [], [], [], [], []
+    verified_psd_native_layers = []
+    verified_psd_native_layers = []
     cache, evidence = {}, {}
     attributed, native = [], []
     for part in parts_entries if isinstance(parts_entries, list) else [None]:
@@ -903,9 +907,13 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
         else:
             canvas_layers.extend(part['name'] for part in attributed)
             psd_layers.extend(part['name'] for part in native)
+            # Names written only inside the verified else branch: a same-named forged
+            # local-direct-split psd_artist_layer_split never proves PSD provenance,
+            # and a failed replay strictly fails closed.
+            verified_psd_native_layers.extend(part['name'] for part in native)
     return {'passed': not invalid, 'local_layers': local_layers, 'invalid_layers': invalid,
             'canvas_layers': canvas_layers, 'psd_layers': psd_layers, 'sibling_transfer_layers': sibling_transfer_layers,
-            'canvas_intake_evidence': evidence}
+            'verified_psd_native_layers': verified_psd_native_layers, 'canvas_intake_evidence': evidence}
 
 
 def _checked_material_source(parts, original, root):
@@ -984,7 +992,8 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
                 for layer, match in zip(active, matches):
                     alpha = layer['rgba'][..., 3]
                     alpha[changed] = np.where(unique & match, 255, alpha[changed])
-    if cleanup:layers,report,composite=cleanup_layers(layers,original,preserve_source_pixels=general)
+    if cleanup:layers,report,composite=cleanup_layers(layers,original,preserve_source_pixels=general,
+        verified_psd_layer_ids=set(source_policy.get('verified_psd_native_layers') or []))
     else:
         for layer in layers:layer['enabled'] &= layer['effect_mode']!='omit'
         report={'layers':{},'warnings':inspect_local_layer_warnings(layers,original)}

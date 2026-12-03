@@ -478,6 +478,55 @@ class CanvasLayerRigTests(unittest.TestCase):
                              {'time': 1., **values}]
             self.assertTrue(any(limit in issue for issue in hardware_world_violations(invalid, contract, 8., 30)))
 
+    def test_sway_host_contour_exemption_applies_to_airborne_and_single_leg_grounded(self):
+        from src.pipeline.build_rig import hardware_world_violations
+
+        def contract(host_part_class=None):
+            torso = dict(id='torso', bone='torso', role='torso', motionProfile='breath')
+            if host_part_class:
+                torso['partClass'] = host_part_class
+            return dict(generalRig=True, modules=[
+                torso,
+                dict(id='weapon', bone='weapon', role='weapon', parent='torso', shape='rigid',
+                     motionProfile='sway', partClass='hardware'),
+            ], contacts=[dict(type='grip', a={'module': 'torso'}, b={'module': 'weapon'})])
+
+        def build(torso_x, weapon_degrees):
+            return dict(
+                bones=[dict(name='torso'), dict(name='weapon', parent='torso', x=16)],
+                slots=[], skins=[{'name': 'default', 'attachments': {}}],
+                animations={'idle': {'bones': {
+                    'torso': {'translate': [{'time': 0., 'x': 0., 'y': 0.},
+                                            {'time': 1., 'x': torso_x, 'y': 0.}]},
+                    'weapon': {'rotate': [{'time': 0., 'value': 0.},
+                                          {'time': 1., 'value': weapon_degrees}]}}}})
+
+        contours = {'torso-contour': {'module': 'torso', 'bone': 'torso',
+                                      'world': [[10., 0.], [-10., 0.]]}}
+        for pose_type in (None, 'airborne', 'grounded'):
+            with self.subTest(pose_type=pose_type):
+                # 12px torso breath or float travel no longer trips the rigid contour cap,
+                # and a 1.5deg integrated sway passes weapon motion_floor without any rotation violation.
+                self.assertEqual(hardware_world_violations(
+                    build(12., 1.5), contract(), 1., 30, contours, pose_type=pose_type), [])
+                # The weapon world rotation limit itself stays strict.
+                violations = hardware_world_violations(
+                    build(12., 2.5), contract(), 1., 30, contours, pose_type=pose_type)
+                self.assertEqual(violations, [{'module': 'weapon', 'degrees': 2.5, 'time': 1.}])
+                # Grip drift beyond 6px relative to the host is still rejected.
+                skeleton = build(12., 1.5)
+                skeleton['animations']['idle']['bones']['weapon']['translate'] = [
+                    {'time': 0., 'x': 0., 'y': 0.}, {'time': 1., 'x': 7., 'y': 0.}]
+                violations = hardware_world_violations(
+                    skeleton, contract(), 1., 30, contours, pose_type=pose_type)
+                self.assertEqual(violations, [{'module': 'weapon', 'pixels': 7., 'time': 1.}])
+        # A hardware host is never exempt: it keeps the strict 6px contour cap,
+        # and its sway weapon still measures travel in world coordinates.
+        violations = hardware_world_violations(build(12., 1.5), contract('hardware'), 1., 30,
+                                               contours, pose_type='airborne')
+        self.assertIn({'module': 'torso', 'pixels': 12., 'time': 1.}, violations)
+        self.assertTrue(any(issue['module'] == 'weapon' and 'pixels' in issue for issue in violations))
+
     def test_articulated_weapon_grip_travel_uses_host_only_when_grounded(self):
         from src.pipeline.build_rig import hardware_world_violations
 
@@ -502,8 +551,11 @@ class CanvasLayerRigTests(unittest.TestCase):
         def translate(pixels):
             return [{'time': 0., 'x': 0., 'y': 0.}, {'time': 1., 'x': pixels, 'y': 0.}]
 
-        for pose_type, local_travel, expected in (('airborne', 5., 17.), ('grounded', 5., None),
-                                                  ('grounded', 7., 7.), (None, 5., 17.)):
+        # A sway weapon always measures its grip travel relative to its non-hardware host,
+        # regardless of the pose: airborne or grounded torso breath must not squeeze the weapon.
+        for pose_type, local_travel, expected in (('airborne', 5., None), ('grounded', 5., None),
+                                                  ('grounded', 7., 7.), (None, 5., None),
+                                                  ('airborne', 7., 7.)):
             with self.subTest(pose_type=pose_type, local_travel=local_travel):
                 skeleton = dict(bones=bones, slots=[], skins=[{'name': 'default', 'attachments': {}}],
                     animations={'idle': {'bones': {'torso': {'translate': translate(12.)},

@@ -48,6 +48,11 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None, 
 
     sway = integrated_sway_weapons(contract)
     articulated = articulated_grounded_hosts(contract, pose_type=pose_type)
+    sway_hosts = {
+        modules[mid].get('parent')
+        for mid in sway
+        if modules.get(modules[mid].get('parent'), {}).get('partClass') != 'hardware'
+    }
     runtime = Skeleton(skeleton)
     targets = {mid: runtime.by_name[module["bone"]] for mid, module in modules.items()}
     runtime.apply("idle", 0.)
@@ -58,7 +63,7 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None, 
     # Its own grip travel remains bounded relative to the declared host.
     host_local_grip = {}
     for mid in sway:
-        if modules[mid].get('parent') in articulated:
+        if modules[mid].get('parent') in (articulated | sway_hosts):
             host = targets[mid].parent
             matrix = host.matrix()
             host_local_grip[mid] = np.linalg.solve(matrix[:, :2], rest_matrix[mid][:, 2] - matrix[:, 2])
@@ -94,7 +99,7 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None, 
                 if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
                     travel[mid] = distance, time
         for mid, bone, local, world in points:
-            if mid in sway or (mid in articulated and modules[mid].get('partClass') != 'hardware'):
+            if mid in sway or (mid in (articulated | sway_hosts) and modules[mid].get('partClass') != 'hardware'):
                 continue
             matrix = bone.matrix()
             distance = float(np.linalg.norm(local @ matrix[:, :2].T + matrix[:, 2] - world, axis=1).max())

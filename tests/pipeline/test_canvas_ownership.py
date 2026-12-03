@@ -122,11 +122,12 @@ class CanvasOwnershipTests(unittest.TestCase):
         comparison = json.loads((parts / 'source_comparison.json').read_text())
         self.assertEqual(comparison['maxRGBA'], 0)
 
-    def test_psd_leaves_and_canvas_replacement_replay_one_complete_stack(self):
+    def mixed_stack(self, directory_name, tag):
+        """Build the verified mixed PSD + Canvas replacement stack and its validator."""
         from psd_tools import PSDImage
         from psd_tools.api.layers import Group, PixelLayer
 
-        directory = self.root / 'mixed-evidence'
+        directory = self.root / directory_name
         directory.mkdir()
         parent = self.sets['left'] | self.sets['right']
         native = self.sets['other']
@@ -142,7 +143,7 @@ class CanvasOwnershipTests(unittest.TestCase):
 
         parent_path = directory / 'parent.png'
         Image.fromarray(parent).save(parent_path)
-        report, layers = self.import_fixture('mixed-split', 'artist-combined', parent_path,
+        report, layers = self.import_fixture(tag, 'artist-combined', parent_path,
             {name: self.sets[name] for name in ('left', 'right')}, working=parent_path)
         domain = np.zeros(self.original.shape[:2], np.uint8)
         domain[self.sets['left'][..., 3] > 0] = 1
@@ -174,6 +175,11 @@ class CanvasOwnershipTests(unittest.TestCase):
             return check_material_source_policy(rows, sha(self.source),
                 original=self.original if source is None else source, evidence_root=self.root)
 
+        return entries, recipe, validate, reference, recipe_path, directory
+
+    def test_psd_leaves_and_canvas_replacement_replay_one_complete_stack(self):
+        entries, recipe, validate, reference, recipe_path, directory = self.mixed_stack('mixed-evidence', 'mixed-split')
+
         recipe_path.write_text(json.dumps(recipe))
         for row in entries:
             row['canvasLayer']['provenance']['ownership'] = reference(recipe_path)
@@ -183,6 +189,7 @@ class CanvasOwnershipTests(unittest.TestCase):
         valid = validate()
         self.assertTrue(valid['passed'], valid)
         self.assertEqual(valid['psd_layers'], ['other'])
+        self.assertEqual(valid['verified_psd_native_layers'], ['other'])
         self.assertEqual(valid['canvas_layers'], ['left', 'right'])
         manifest = dict(version=1, material_mode='canvas_layers', image_size=[320, 210],
                         source_image=str(self.source), source_sha256=sha(self.source), pieces=[])
@@ -243,6 +250,45 @@ class CanvasOwnershipTests(unittest.TestCase):
         different = self.original.copy()
         different[100, 220] = [12, 34, 56, 255]
         self.assertFalse(validate(source=different)['passed'])
+
+    def test_failed_psd_replay_never_enters_verified_native_layers(self):
+        from unittest.mock import patch
+        import src.pipeline.canvas_ownership as ownership
+
+        entries, recipe, validate, _, _, _ = self.mixed_stack('failclosed-evidence', 'failclosed-split')
+
+        with self.subTest(case='internal_replay_failure'):
+            # A corrupted PSD digest makes verify_canvas_ownership fail inside its
+            # replay: the spy proves the verifier genuinely ran, and the failed
+            # native strictly fails closed instead of leaking into the verified set.
+            broken = copy.deepcopy(recipe)
+            broken['psd_parent']['psd'].update(sha256='0' * 64)
+            with patch.object(ownership, 'verify_canvas_ownership',
+                              side_effect=ownership.verify_canvas_ownership) as spy:
+                failed = validate(evidence=broken)
+            self.assertTrue(spy.called)
+            self.assertFalse(failed['passed'])
+            self.assertEqual(failed['psd_layers'], [])
+            self.assertEqual(failed['verified_psd_native_layers'], [])
+
+        with self.subTest(case='same_name_forgery_cannot_contaminate'):
+            # A same-named forged local-direct-split psd_artist_layer_split row lands
+            # in the reporting psd_layers, but the verified set stays empty even though
+            # the genuine native row verifies fine on its own; the forged row also
+            # keeps the complete-stack check failing.
+            forged = copy.deepcopy(entries[0])
+            layer = forged['canvasLayer']
+            source_digest = sha(self.source)
+            layer['provenance'] = dict(operation='local-direct-split',
+                source_asset_sha256=source_digest, result_asset_sha256=layer['sha256'],
+                transform=[[1, 0, 0], [0, 1, 0]],
+                local_derivation=dict(method='psd_artist_layer_split', source_sha256=source_digest))
+            with patch.object(ownership, 'verify_canvas_ownership',
+                              side_effect=ownership.verify_canvas_ownership) as spy:
+                poisoned = validate([forged, *entries])
+            self.assertFalse(poisoned['passed'])
+            self.assertIn('other', poisoned['psd_layers'])
+            self.assertEqual(poisoned['verified_psd_native_layers'], [])
 
     def test_mixed_psd_partition_replays_blended_visibility_and_artist_underlap(self):
         self.check_mixed_psd_partition()
