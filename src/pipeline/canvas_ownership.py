@@ -126,6 +126,28 @@ def _check_foreground_order(domain, nodes, aligned, original):
                 )
 
 
+def _expand_ownership(owner, missing):
+    """Fill seeded components by four-neighbor distance, favoring higher labels at ties."""
+    padded = np.pad(owner, 1)
+    labels = padded.ravel()
+    pending = np.pad(missing, 1).ravel()
+    stride = padded.shape[1]
+    offsets = np.array([-stride, stride, -1, 1])
+    unowned = np.flatnonzero(pending)
+    adjacent = np.max(labels[unowned[:, None] + offsets], axis=1)
+    frontier = unowned[adjacent > 0]
+    labels[frontier] = adjacent[adjacent > 0]
+    while frontier.size:
+        pending[frontier] = False
+        neighbors = (frontier[:, None] + offsets).ravel()
+        available = pending[neighbors]
+        targets = neighbors[available]
+        # Resolve all claims in the current wave before advancing it.
+        np.maximum.at(labels, targets, np.repeat(labels[frontier], len(offsets))[available])
+        frontier = np.unique(targets)
+    return padded[1:-1, 1:-1].copy()
+
+
 def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None):
     from scipy.ndimage import binary_dilation, distance_transform_edt
 
@@ -137,6 +159,11 @@ def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None):
         return owner
     if not np.any(owner):
         raise ValueError('Canvas attribution has no registered support')
+    expanded = _expand_ownership(owner, missing)
+    missing &= expanded == 0
+    if not missing.any():
+        return expanded
+    # Only unseeded islands use the original registration supports and distance limit.
     distance, indices = distance_transform_edt(owner == 0, return_indices=True)
     # Limit extrapolation to a small fraction of the source edge, even for 4K.
     limit = max(8., max(domain.shape) / 32.)
@@ -159,8 +186,8 @@ def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None):
         raise ValueError('Canvas attribution leaves a gap beyond the supported neighborhood '
                          f'({int(np.count_nonzero(outside))} px; '
                          f'maximum distance {distance[missing].max():.1f} px)')
-    owner[missing] = owner[indices[0][missing], indices[1][missing]]
-    return owner
+    expanded[missing] = owner[indices[0][missing], indices[1][missing]]
+    return expanded
 
 
 def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, hashes):

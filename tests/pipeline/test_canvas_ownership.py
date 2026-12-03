@@ -389,6 +389,46 @@ class CanvasOwnershipTests(unittest.TestCase):
             self.assertFalse(report['needs_review'])
             self.assertEqual(report['patches'][0]['width_px'], 6)
 
+    def test_connected_assignment_cannot_cross_transparent_air(self):
+        from src.pipeline.canvas_ownership import _assign
+
+        domain = np.zeros((9, 12), bool)
+        domain[2, 7] = True
+        domain[4, 2:9] = True
+        head, scarf = np.zeros((*domain.shape, 4), np.uint8), np.zeros((*domain.shape, 4), np.uint8)
+        head[2, 7, 3] = scarf[4, 2, 3] = 255
+        nodes = [{'node_id': 'head'}, {'node_id': 'scarf'}]
+        owner = _assign(domain, nodes, {'head': head, 'scarf': scarf}, 64)
+        np.testing.assert_array_equal(owner[4, 2:9], 2)
+        self.assertEqual(owner[2, 7], 1)
+        np.testing.assert_array_equal(owner > 0, domain)
+
+    def test_unseeded_island_uses_euclidean_fallback(self):
+        from src.pipeline.canvas_ownership import _assign
+
+        domain = np.zeros((8, 12), bool)
+        domain[1, 1] = domain[1, 9] = True
+        domain[4:6, 7:9] = True
+        left, right = np.zeros((*domain.shape, 4), np.uint8), np.zeros((*domain.shape, 4), np.uint8)
+        left[1, 1, 3] = right[1, 9, 3] = 255
+        nodes = [{'node_id': 'left'}, {'node_id': 'right'}]
+        owner = _assign(domain, nodes, {'left': left, 'right': right}, 64)
+        np.testing.assert_array_equal(owner[4:6, 7:9], 2)
+        np.testing.assert_array_equal(owner > 0, domain)
+
+    def test_equidistant_assignment_favors_later_layer(self):
+        from src.pipeline.canvas_ownership import _assign
+
+        domain = np.ones((1, 7), bool)
+        left, right = np.zeros((1, 7, 4), np.uint8), np.zeros((1, 7, 4), np.uint8)
+        left[0, 0, 3] = right[0, -1, 3] = 255
+        layers = {'left': left, 'right': right}
+        for order in (('left', 'right'), ('right', 'left')):
+            with self.subTest(order=order):
+                owner = _assign(domain, [{'node_id': name} for name in order], layers, 64)
+                np.testing.assert_array_equal(owner, [[1, 1, 1, 2, 2, 2, 2]] if order[0] == 'left'
+                                              else [[2, 2, 2, 2, 1, 1, 1]])
+
     def test_over_limit_pixel_joins_only_an_immediately_supported_neighbor(self):
         from src.pipeline.canvas_ownership import _assign
         domain = np.zeros((33, 35), bool)
