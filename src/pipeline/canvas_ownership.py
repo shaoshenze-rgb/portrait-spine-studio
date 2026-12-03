@@ -92,6 +92,40 @@ def _registered_mask(node, layer, report_path, target, original, parent_matrix):
     return warp_rgba(raw, actual, root_size)
 
 
+def _check_foreground_order(domain, nodes, aligned, original):
+    """Reject decisive inversions using only nearly opaque, unobscured samples."""
+    visible = domain & (original[..., 3] >= 240)
+    alphas = [aligned[node['node_id']][..., 3] for node in nodes]
+    for above in range(len(nodes) - 1, 0, -1):
+        higher = nodes[above]
+        higher_id = higher['node_id']
+        exposed = visible & (alphas[above] >= 240)
+        # Even faint coverage invalidates RGB evidence for every lower pair.
+        visible &= alphas[above] == 0
+        if np.count_nonzero(exposed) < 200:
+            continue
+        for index in range(above):
+            lower = nodes[index]
+            if higher.get('piece') and higher['piece'] == lower.get('piece'):
+                continue
+            overlap = exposed & (alphas[index] >= 240)
+            if np.count_nonzero(overlap) < 200:
+                continue
+            lower_id = lower['node_id']
+            rgb = original[..., :3][overlap].astype(np.int16)
+            lower_error = np.abs(aligned[lower_id][..., :3][overlap] - rgb).mean(axis=1)
+            higher_error = np.abs(aligned[higher_id][..., :3][overlap] - rgb).mean(axis=1)
+            difference = higher_error - lower_error
+            lower_wins = np.count_nonzero(difference > 15)
+            higher_wins = np.count_nonzero(difference < -15)
+            if (lower_wins >= 200 and lower_wins > 3 * higher_wins
+                    and lower_error.mean() + 15 < higher_error.mean()):
+                raise ValueError(
+                    f'Canvas foreground order is inverted: {lower_id} matches visible art '
+                    f'better than {higher_id} ({lower_wins} vs {higher_wins} pixels)'
+                )
+
+
 def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None):
     from scipy.ndimage import binary_dilation, distance_transform_edt
 
@@ -162,7 +196,9 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
             if node_id in alpha:
                 raise ValueError('Canvas ancestry reuses a node identity')
             alpha[node_id] = _registered_mask(node, layers[node_id], path, target, original, transform)
-        owners = _assign(pending, nodes, alpha, 64 if depth else 16,
+        threshold = 64 if depth else 16
+        _check_foreground_order(pending, nodes, alpha, original)
+        owners = _assign(pending, nodes, alpha, threshold,
                          neighboring_pieces={name: (mask, supports[name]) for name, mask in masks.items()}
                          if depth == 2 else None)
         unresolved = [i for i, node in enumerate(nodes, 1) if node.get('piece') is None]

@@ -122,6 +122,92 @@ class CanvasOwnershipTests(unittest.TestCase):
         comparison = json.loads((parts / 'source_comparison.json').read_text())
         self.assertEqual(comparison['maxRGBA'], 0)
 
+    def test_replayed_child_order_rejects_a_backing_above_the_true_foreground(self):
+        from src.pipeline.canvas_ownership import replay_canvas_ownership
+
+        def replay(recipe):
+            return replay_canvas_ownership(recipe, original=self.original,
+                                           source_sha256=sha(self.source),
+                                           root=self.root, cache={}, hashes={})[0]
+
+        backing = self.sets['left'].copy()
+        source = self.sets['right'][45:165, 200:208]
+        backing[45:165, 200:208, :3] = np.where(source[..., :3] >= 128, 0, 255)
+        backing[45:165, 200:208, 3] = source[..., 3]
+        report, layers = self.import_fixture('order-check', 'body',
+            self.parent.parent / 'canvas-originals/body.png',
+            {'left': backing, 'right': self.sets['right']}, self.parent)
+        correct = copy.deepcopy(self.recipe)
+        correct['subsplit'] = dict(report=str(report), sha256=sha(report))
+        correct['child_order'] = [
+            dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'],
+                residual_px=row['registration']['median_residual_px']))
+            for row in layers]
+        accepted = replay(correct)
+        self.assertTrue(accepted['right'][90, 201])
+
+        inverted = copy.deepcopy(correct)
+        inverted['child_order'].reverse()
+        with self.assertRaisesRegex(ValueError, 'foreground order is inverted: right.*left'):
+            replay(inverted)
+
+    def test_foreground_order_allows_ambiguous_or_out_of_domain_overlap(self):
+        from src.pipeline.canvas_ownership import _check_foreground_order
+
+        original = np.full((30, 30, 4), 255, dtype=np.uint8)
+        original[..., :3] = 100
+        low, high = original.copy(), original.copy()
+        high[..., :3] = 114
+        nodes = [{'node_id': 'low'}, {'node_id': 'high'}]
+        layers = {'low': low, 'high': high}
+        domain = np.ones(original.shape[:2], bool)
+        _check_foreground_order(domain, nodes, layers, original)
+
+        high[..., :3] = 160
+        for excluded in ('domain', 'alpha'):
+            with self.subTest(excluded=excluded):
+                active = domain.copy()
+                source = original.copy()
+                if excluded == 'domain':
+                    active[6:] = False
+                else:
+                    source[6:, :, 3] = 64
+                _check_foreground_order(active, nodes, layers, source)
+        with self.assertRaisesRegex(ValueError, 'foreground order is inverted'):
+            _check_foreground_order(domain, nodes, layers, original)
+
+    def test_foreground_order_ignores_pixels_covered_by_a_third_layer(self):
+        from src.pipeline.canvas_ownership import _check_foreground_order
+
+        domain = np.ones((20, 20), dtype=bool)
+        original = np.full((20, 20, 4), [100, 100, 100, 255], dtype=np.uint8)
+        layers = {'lower': original.copy(), 'middle': original.copy(), 'top': original.copy()}
+        layers['middle'][..., :3] = 180
+        nodes = [{'node_id': name} for name in layers]
+        for top_alpha in (255, 1):
+            with self.subTest(top_alpha=top_alpha):
+                layers['top'][..., 3] = top_alpha
+                _check_foreground_order(domain, nodes, layers, original)
+        layers['top'][..., 3] = 0
+        with self.assertRaisesRegex(ValueError, 'foreground order is inverted: lower.*middle'):
+            _check_foreground_order(domain, nodes, layers, original)
+
+    def test_foreground_order_ignores_mixed_color_and_same_piece_overlap(self):
+        from src.pipeline.canvas_ownership import _check_foreground_order
+
+        domain = np.ones((20, 20), dtype=bool)
+        original = np.full((20, 20, 4), [132, 132, 132, 255], dtype=np.uint8)
+        layers = {'lower': np.full_like(original, [100, 100, 100, 255]),
+                  'higher': np.full_like(original, [180, 180, 180, 102])}
+        nodes = [{'node_id': name, 'piece': name} for name in layers]
+        _check_foreground_order(domain, nodes, layers, original)
+        layers['higher'][..., 3] = 240
+        with self.assertRaisesRegex(ValueError, 'foreground order is inverted'):
+            _check_foreground_order(domain, nodes, layers, original)
+        nodes[1]['piece'] = nodes[0]['piece']
+        _check_foreground_order(domain, nodes, layers, original)
+
     def test_nested_split_replays_ownership_and_rejects_a_wrong_parent_slot(self):
         right = self.sets['right']
         top, bottom = right.copy(), right.copy()
