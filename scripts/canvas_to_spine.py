@@ -227,7 +227,8 @@ def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, s
     travel = measure_slot_travel(renderer.sk, spec['duration'], spec['fps'])
     folder = out / 'contour-backing'
     contacts = measure_contact_travel(renderer.sk, (renderer.origin_x, renderer.origin_y),
-                                      spec['duration'], spec['fps'], parts_dir, travel)
+                                      spec['duration'], spec['fps'], parts_dir, travel,
+                                      evidence_root=root, source_parts_dir=source_parts_dir)
     parts, report = prepare_contour_backing(parts_dir, travel, folder, evidence_root=root,
                                            contact_travel=contacts, source_parts_dir=source_parts_dir)
     report['slot_travel_px'] = travel

@@ -12,7 +12,7 @@ from src.pipeline.canvas_layer_cleanup import (
     InvalidMaterialSourceError, check_material_source_policy, prepare_canvas_parts,
 )
 from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
-from src.pipeline.contour_backing import prepare_contour_backing
+from src.pipeline.contour_backing import measure_contact_travel, prepare_contour_backing
 
 
 class CanvasOwnershipTests(unittest.TestCase):
@@ -349,6 +349,45 @@ class CanvasOwnershipTests(unittest.TestCase):
         del recipe['occluded_backing']
         rebind(recipe)
         self.assertEqual(len(contour('absent')[1]['needs_review']), 1)
+
+        class BakedSeam:
+            slots = [{'name': name} for name in ('other', 'left', 'right')]
+
+            def apply(self, animation, time):
+                self.time = time
+
+            def attachment_vertices(self, slot):
+                columns = [0., 210., 230., 320.]
+                vertices = np.array([(x, y) for x in columns for y in (0., -210.)])
+                if slot['name'] == 'right':
+                    vertices[:, 0] += self.time * np.repeat([4., 4., 40., 40.], 2)
+                triangles = [[i, i+2, i+1] for i in (0, 2, 4)] + [[i+1, i+2, i+3] for i in (0, 2, 4)]
+                return vertices, None, triangles, None
+
+        def measure():
+            return measure_contact_travel(BakedSeam(), (0., 0.), 1., 4, parts,
+                {'other': 0., 'left': 0., 'right': 40.}, evidence_root=self.root, source_parts_dir=parts
+            )['left', 'right']
+
+        with self.subTest(backing='absent'):
+            self.assertAlmostEqual(measure()['relative_travel_px'], 40.)
+        with self.subTest(backing='outside-mask'):
+            safe[:, :] = 0
+            safe[:, 235:] = 255
+            Image.fromarray(safe).save(mask_path)
+            record(recipe)
+            rebind(recipe)
+            self.assertGreater(measure()['relative_travel_px'], 24.)
+            self.assertEqual(len(contour('measured-outside', measure()['relative_travel_px'])[1]['needs_review']), 1)
+        with self.subTest(backing='verified-air'):
+            safe[:, 210:] = 255
+            Image.fromarray(safe).save(mask_path)
+            record(recipe)
+            rebind(recipe)
+            self.assertAlmostEqual(measure()['relative_travel_px'], 4.)
+            _, report = contour('measured-inside', measure()['relative_travel_px'])
+            self.assertFalse(report['needs_review'])
+            self.assertEqual(report['patches'][0]['width_px'], 6)
 
     def test_over_limit_pixel_joins_only_an_immediately_supported_neighbor(self):
         from src.pipeline.canvas_ownership import _assign

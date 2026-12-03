@@ -54,11 +54,14 @@ def _contact_weights(points, rest, triangles):
     return vertices, weights
 
 
-def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel):
-    """Measure paired opaque seam samples in the baked loop, in source pixels."""
+def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *,
+                           evidence_root=None, source_parts_dir=None):
+    """Measure paired opaque seam samples where local backing can be needed."""
     from scipy.ndimage import distance_transform_edt
 
     material = json.loads((parts_dir / 'parts.json').read_text())
+    reviewed_air = (_verified_canvas_air(material, evidence_root, source_parts_dir)
+                    if evidence_root is not None else {})
     parts = sorted((p for p in material['parts'] if p.get('enabled', True)), key=lambda p: p['drawOrder'])
     slots = {slot['name']: slot for slot in skeleton.slots}
     if set(travel) != set(slots):
@@ -91,7 +94,8 @@ def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel):
                 continue
             box = np.s_[y0:y1, x0:x1]
             donors = alphas[name][box] == 255
-            targets = (alphas[other][box] == 255) & (alphas[name][box] == 0)
+            front_alpha = _exclude_reviewed_air(alphas[other][box], reviewed_air.get(name), box)
+            targets = (front_alpha == 255) & (alphas[name][box] == 0)
             if not donors.any() or not targets.any():
                 continue
             distance, indices = distance_transform_edt(~donors, return_indices=True)
@@ -178,6 +182,10 @@ def _verified_canvas_air(material, root, source_parts_dir):
                                    original=raw, visible_source=source, root=root, cache={}, hashes={})
 
 
+def _exclude_reviewed_air(front_alpha, air_mask, box):
+    return front_alpha if air_mask is None else np.where(air_mask[box], 0, front_alpha)
+
+
 def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_travel=None, source_parts_dir=None):
     """Create separate material. Rest-visible pixels and existing rear pixels are immutable."""
     material = json.loads((parts_dir / 'parts.json').read_text())
@@ -226,8 +234,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                 box = x0, y0, x1, y1
                 with Image.open(front['canvasLayer']['image']) as front_image:
                     alpha = np.asarray(front_image.crop(box).convert('RGBA'))[..., 3]
-                if name in reviewed_air:
-                    alpha = np.where(reviewed_air[name][y0:y1, x0:x1], 0, alpha)
+                alpha = _exclude_reviewed_air(alpha, reviewed_air.get(name), np.s_[y0:y1, x0:x1])
                 region = np.array(original.crop(box))
                 if width > MAX_LOCAL_WIDTH_PX:
                     donors = region[..., 3] == 255
