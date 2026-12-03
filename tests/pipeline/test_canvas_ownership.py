@@ -66,7 +66,7 @@ class CanvasOwnershipTests(unittest.TestCase):
         return result
 
     @classmethod
-    def import_fixture(cls, tag, source_id, source, layers, parent=None):
+    def import_fixture(cls, tag, source_id, source, layers, parent=None, *, working=None):
         directory = cls.root / tag
         assets = directory / 'assets'
         assets.mkdir(parents=True)
@@ -77,7 +77,7 @@ class CanvasOwnershipTests(unittest.TestCase):
         receipt.write_text(json.dumps(dict(version=1, operation='split-layers', scene_id='fixture-scene',
             task_id=tag, source_node_id=source_id, source_sha256=sha(source), base_node_id='base',
             nodes=[dict(node_id=n, asset_sha256=sha(assets / (n + '.png'))) for n in ['base', *layers]])))
-        report = import_layers(receipt, source, cls.source, assets, directory / 'verified', parent_report=parent)
+        report = import_layers(receipt, source, working or cls.source, assets, directory / 'verified', parent_report=parent)
         return directory / 'verified/import-report.json', report['layers']
 
     def prepare(self, *, edit_recipe=None, edit_layers=None, edit_owner=None, recipe=None, sets=None, directory=None):
@@ -121,6 +121,128 @@ class CanvasOwnershipTests(unittest.TestCase):
         self.assertEqual(report['solid_alpha_normalization']['normalized_pixels'], 1)
         comparison = json.loads((parts / 'source_comparison.json').read_text())
         self.assertEqual(comparison['maxRGBA'], 0)
+
+    def test_psd_leaves_and_canvas_replacement_replay_one_complete_stack(self):
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import Group, PixelLayer
+
+        directory = self.root / 'mixed-evidence'
+        directory.mkdir()
+        parent = self.sets['left'] | self.sets['right']
+        native = self.sets['other']
+        psd = PSDImage.new('RGBA', (320, 210))
+        group = Group.new(psd, 'Artist')
+        PixelLayer.frompil(Image.fromarray(native), group, name='Native')
+        PixelLayer.frompil(Image.fromarray(parent), group, name='Combined')
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+
+        def reference(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        parent_path = directory / 'parent.png'
+        Image.fromarray(parent).save(parent_path)
+        report, layers = self.import_fixture('mixed-split', 'artist-combined', parent_path,
+            {name: self.sets[name] for name in ('left', 'right')}, working=parent_path)
+        domain = np.zeros(self.original.shape[:2], np.uint8)
+        domain[self.sets['left'][..., 3] > 0] = 1
+        domain[self.sets['right'][..., 3] > 0] = 2
+        owner = report.parent / 'owner.png'
+        Image.fromarray(domain).save(owner)
+        recipe_path = report.parent / 'ownership.json'
+        recipe = dict(version=1, source_sha256=sha(parent_path), root=dict(report=str(report), sha256=sha(report)),
+            root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'], residual_px=row['registration']['median_residual_px']))
+                for row in layers], owner_map=reference(owner),
+            psd_parent=dict(psd=reference(psd_path), layer=dict(index=2, path='Root / Artist / Combined'),
+                            image=reference(parent_path)))
+        entries = []
+        for i, (name, pixels) in enumerate(self.sets.items(), 1):
+            path = directory / (name + '.png')
+            Image.fromarray(pixels).save(path)
+            prov = dict(operation='canvas-source-attribution', source_asset_sha256=sha(self.source),
+                        result_asset_sha256=sha(path))
+            if name == 'other':
+                prov.update(operation='psd-native-layer', psd_layer=dict(index=1, path='Root / Artist / Native'))
+            entries.append(dict(name=name, drawOrder=i, enabled=True,
+                                canvasLayer=dict(image=str(path), sha256=sha(path), provenance=prov)))
+
+        def validate(rows=entries, source=None, evidence=recipe):
+            recipe_path.write_text(json.dumps(evidence))
+            for row in rows:
+                row['canvasLayer']['provenance']['ownership'] = reference(recipe_path)
+            return check_material_source_policy(rows, sha(self.source),
+                original=self.original if source is None else source, evidence_root=self.root)
+
+        recipe_path.write_text(json.dumps(recipe))
+        for row in entries:
+            row['canvasLayer']['provenance']['ownership'] = reference(recipe_path)
+        from src.pipeline.canvas_ownership import verify_canvas_ownership
+        verify_canvas_ownership(entries[1:], source_sha256=sha(self.source), original=self.original,
+                                root=self.root, cache={}, hashes={}, native_entries=entries[:1])
+        valid = validate()
+        self.assertTrue(valid['passed'], valid)
+        self.assertEqual(valid['psd_layers'], ['other'])
+        self.assertEqual(valid['canvas_layers'], ['left', 'right'])
+        manifest = dict(version=1, material_mode='canvas_layers', image_size=[320, 210],
+                        source_image=str(self.source), source_sha256=sha(self.source), pieces=[])
+        for row in entries:
+            name = row['name']
+            manifest['pieces'].append(dict(id=name, module_id=name, kind='rigid', parent=None,
+                pivot=[20.,20.], draw_order=row['drawOrder'], **row['canvasLayer']))
+        parts = self.root/'mixed-material'
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=self.root)
+        _, _, diagnostics = prepare_canvas_parts(parts, dict(general_rig=True,
+            modules=[dict(id=row['name'], role='ground') for row in entries]), self.root/'mixed-prepared',
+            evidence_root=self.root)
+        self.assertTrue(diagnostics['material_source_policy']['passed'])
+        for label, mutate in (
+            ('wrong digest', lambda spec: spec['psd_parent']['psd'].update(sha256='0'*64)),
+            ('wrong parent', lambda spec: spec['psd_parent']['layer'].update(index=1)),
+            ('wrong crop', lambda spec: spec['psd_parent'].update(input_crop=[10, 0, 320, 210])),
+        ):
+            with self.subTest(label=label):
+                broken = copy.deepcopy(recipe)
+                mutate(broken)
+                self.assertFalse(validate(evidence=broken)['passed'])
+        bad_rows = copy.deepcopy(entries)
+        bad_rows[0]['canvasLayer']['provenance']['psd_layer']['path'] = 'Root / Wrong / Native'
+        self.assertFalse(validate(bad_rows)['passed'])
+        bad_rows = copy.deepcopy(entries)
+        bad_rows[0]['drawOrder'] = 2.5
+        self.assertFalse(validate(bad_rows)['passed'])
+        for index in (0, 1):
+            with self.subTest(texture=entries[index]['name']):
+                bad_rows = copy.deepcopy(entries)
+                layer = bad_rows[index]['canvasLayer']
+                rgba = np.array(Image.open(layer['image']))
+                y, x = np.argwhere(rgba[..., 3] == 255)[0]
+                rgba[y, x, 0] ^= 1
+                changed = directory / f'altered-{index}.png'
+                Image.fromarray(rgba).save(changed)
+                layer.update(image=str(changed), sha256=sha(changed))
+                layer['provenance']['result_asset_sha256'] = sha(changed)
+                self.assertFalse(validate(bad_rows)['passed'])
+        self.assertFalse(validate(entries[1:])['passed'])
+        with self.subTest(extra_layer='verified_local_direct_split'):
+            local = copy.deepcopy(entries[1])
+            local.update(name='local_fragment', drawOrder=0)
+            layer = local['canvasLayer']
+            source_digest = sha(self.source)
+            layer['provenance'] = dict(operation='local-direct-split',
+                source_asset_sha256=source_digest, result_asset_sha256=layer['sha256'],
+                transform=[[1, 0, 0], [0, 1, 0]],
+                local_derivation=dict(method='geometric_split', parent_aligned_sha256=source_digest))
+
+            standalone = validate([local])
+            self.assertTrue(standalone['passed'])
+            self.assertEqual(standalone['local_layers'], ['local_fragment'])
+            mixed = validate([local, *entries])
+            self.assertFalse(mixed['passed'])
+            self.assertCountEqual(mixed['invalid_layers'], [row['name'] for row in entries])
+        different = self.original.copy()
+        different[100, 220] = [12, 34, 56, 255]
+        self.assertFalse(validate(source=different)['passed'])
 
     def test_replayed_child_order_rejects_a_backing_above_the_true_foreground(self):
         from src.pipeline.canvas_ownership import replay_canvas_ownership

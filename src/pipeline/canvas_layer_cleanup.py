@@ -835,7 +835,7 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
 
     canvas_layers, psd_layers, sibling_transfer_layers, local_layers, invalid = [], [], [], [], []
     cache, evidence = {}, {}
-    attributed = []
+    attributed, native = [], []
     for part in parts_entries if isinstance(parts_entries, list) else [None]:
         if not isinstance(part, dict):
             invalid.append('unknown')
@@ -850,6 +850,9 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
             operation = provenance['operation']
             if operation == 'canvas-source-attribution':
                 attributed.append(part)
+                continue
+            if operation == 'psd-native-layer':
+                native.append(part)
                 continue
             if operation != 'local-direct-split':
                 if original is None or evidence_root is None:
@@ -884,20 +887,22 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
                 invalid.append(str(name))
         else:
             local_layers.append(name)
-    if attributed:
+    if attributed or native:
         from .canvas_ownership import verify_canvas_ownership
 
         try:
-            if invalid or len(attributed) != len(parts_entries) or original is None or evidence_root is None:
+            if (invalid or not attributed or len(attributed) + len(native) != len(parts_entries)
+                    or original is None or evidence_root is None):
                 raise ValueError('Canvas attribution must verify the complete material')
             verify_canvas_ownership(attributed, source_sha256=source_sha256, original=original,
                                     visible_source=visible_source,
-                                    root=evidence_root, cache=cache, hashes=evidence)
+                                    root=evidence_root, cache=cache, hashes=evidence, native_entries=native)
         except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError,
                 Image.DecompressionBombError, np.linalg.LinAlgError):
-            invalid.extend(part['name'] for part in attributed)
+            invalid.extend(part['name'] for part in attributed + native)
         else:
             canvas_layers.extend(part['name'] for part in attributed)
+            psd_layers.extend(part['name'] for part in native)
     return {'passed': not invalid, 'local_layers': local_layers, 'invalid_layers': invalid,
             'canvas_layers': canvas_layers, 'psd_layers': psd_layers, 'sibling_transfer_layers': sibling_transfer_layers,
             'canvas_intake_evidence': evidence}
@@ -1012,7 +1017,7 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
         Image.fromarray(rgba).save(image)
         cleaned_sha=hashlib.sha256(image.read_bytes()).hexdigest()
         prov={**part['canvasLayer']['provenance'],'cleanup_source_image':part['canvasLayer']['image']}
-        if prov.get('operation') in ('local-direct-split', 'canvas-source-attribution'):
+        if prov.get('operation') in ('local-direct-split', 'canvas-source-attribution', 'psd-native-layer'):
             prov['cleanup_pre_result_sha256']=prov.get('result_asset_sha256')
             prov['result_asset_sha256']=cleaned_sha
         manifest['pieces'].append({'id':part['name'],'module_id':part['moduleId'],'kind':part['kind'],

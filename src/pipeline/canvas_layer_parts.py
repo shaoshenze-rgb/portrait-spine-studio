@@ -87,7 +87,7 @@ def validate_material_provenance(provenance, *, source_sha256, result_sha256):
         parent_sha = derivation.get('parent_aligned_sha256') or derivation.get('source_sha256')
         if parent_sha != source_sha256:
             raise ValueError('Local direct split parent SHA mismatch')
-    elif op == 'canvas-source-attribution':
+    elif op in ('canvas-source-attribution', 'psd-native-layer'):
         if provenance.get('source_asset_sha256') != source_sha256:
             raise ValueError('Canvas ownership source SHA mismatch')
         if provenance.get('result_asset_sha256') != result_sha256:
@@ -108,6 +108,25 @@ def validate_material_provenance(provenance, *, source_sha256, result_sha256):
         if provenance['result_asset_sha256'] != result_sha256:
             raise ValueError('Local direct split result SHA mismatch')
     _registration_matrix(provenance.get('transform'))
+
+
+def replay_psd_layer(layers, psd_size, size, record):
+    """Recreate the full-canvas PNG pixels of an identified artist leaf."""
+    from .psd_layer_split import _is_effectively_visible, _layer_path, _rasterize_psd_layer
+
+    index = record['index']
+    if type(index) is not int or not 0 <= index < len(layers):
+        raise ValueError('Invalid artist PSD layer index')
+    layer = layers[index]
+    if layer.is_group() or not _is_effectively_visible(layer) or record['path'] != _layer_path(layer):
+        raise ValueError('Artist PSD leaf path or visibility does not match')
+    raster = _rasterize_psd_layer(layer, psd_size, size)
+    if raster is None:
+        raise ValueError('Artist PSD layer has no pixels')
+    x, y, tile = raster
+    result = np.zeros((size[1], size[0], 4), dtype=np.uint8)
+    result[y:y+tile.shape[0], x:x+tile.shape[1]] = tile
+    return result
 
 
 def _registration_matrix(value):

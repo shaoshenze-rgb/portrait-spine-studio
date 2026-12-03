@@ -157,9 +157,11 @@ def _verified_canvas_air(material, root, source_parts_dir):
     parts = material['parts']
     if not parts:
         return {}
-    provenance = parts[0]['canvasLayer']['provenance']
-    if provenance.get('operation') != 'canvas-source-attribution':
+    attributed = [part for part in parts if part['canvasLayer']['provenance'].get('operation')
+                  == 'canvas-source-attribution']
+    if not attributed:
         return {}
+    provenance = attributed[0]['canvasLayer']['provenance']
     recipe = resolve_evidence_path(provenance['ownership']['file'], root=root)
     if recipe.stat().st_size > 2 * 1024 * 1024 or not json.loads(recipe.read_text()).get('occluded_backing'):
         return {}
@@ -178,8 +180,14 @@ def _verified_canvas_air(material, root, source_parts_dir):
         parts = intake['parts']
     raw = read_canvas_source(material, root, raw=True)
     source = read_canvas_source(material, root) if 'solidAlphaNormalization' in material else raw
-    return verify_canvas_ownership(parts, source_sha256=material['originalSourceSHA256'],
-                                   original=raw, visible_source=source, root=root, cache={}, hashes={})
+    native = [part for part in parts if part['canvasLayer']['provenance'].get('operation') == 'psd-native-layer']
+    canvas = [part for part in parts if part['canvasLayer']['provenance'].get('operation')
+              == 'canvas-source-attribution']
+    if len(canvas) + len(native) != len(parts):
+        raise ValueError('Reviewed air requires a verified attribution stack')
+    return verify_canvas_ownership(canvas, source_sha256=material['originalSourceSHA256'],
+                                   original=raw, visible_source=source, root=root, cache={}, hashes={},
+                                   native_entries=native)
 
 
 def _exclude_reviewed_air(front_alpha, air_mask, box):
@@ -263,7 +271,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                 texture.save(path)
                 digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
                 provenance['contour_backing_baseline_sha256'] = layer['sha256']
-                if provenance.get('operation') in ('local-direct-split', 'canvas-source-attribution'):
+                if provenance.get('operation') in ('local-direct-split', 'canvas-source-attribution', 'psd-native-layer'):
                     provenance['result_asset_sha256'] = digest
         manifest['pieces'].append({
             'id': name, 'module_id': rear['moduleId'], 'kind': rear['kind'], 'parent': rear['parent'],
