@@ -20,11 +20,12 @@ from src.render.renderer import SpineRenderer
 from src.studio.module_contract import HEAD_ROLES
 from src.studio.vision_schema import VisionReviewRequired
 
-MAX_CALIBRATION_ROUNDS = 4
-WEAPON_TARGET_DEG = 1.5
+MAX_CALIBRATION_ROUNDS = 6
+WEAPON_TARGET_DEG = 1.4
 WEAPON_CEILING_DEG = 1.8
 RAISE_MARGIN = 1.12
 PRESS_MARGIN = 0.92
+FLOOR_SAFETY_MARGIN = 1.08
 MIN_SCALE = 0.05
 MAX_SCALE = 1.5
 RAISE_CAP = 2.0
@@ -137,6 +138,23 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
         for piece in row.get('pieces', []):
             name = piece['id'] if isinstance(piece, dict) else piece
             piece_owner.setdefault(name, mid)
+
+    def headroom_allowed(mid):
+        """Largest scale multiplier that keeps the module at or above its
+        motion floor with an 8% safety cushion. Smaller means more headroom."""
+        row = rows.get(mid, {})
+        angle_floor, tip_floor = _headroom(row, policy, body_height, sway_weapon_ids)
+        margin = _floor_margin(row, angle_floor, tip_floor, body_height) if row else 1.0
+        return min(1.0, FLOOR_SAFETY_MARGIN / max(margin, 1e-6))
+
+    allowed_min = {}
+    for row in modules.values():
+        mid = row['id']
+        if adjustable(mid):
+            allowed_min[mid] = headroom_allowed(mid)
+    base_scales = dict(scales)
+    seam_factors = {}
+    seam_actions = {}
     for seam in round_state.get('needs_review') or []:
         width = seam.get('required_width_px', 0.)
         if width <= limit_px:
@@ -144,35 +162,51 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
         ratio = PRESS_MARGIN * limit_px / width
         sides = [piece_owner.get(seam.get('rear')), piece_owner.get(seam.get('front'))]
         candidates = []
+        conflicts = []
         for mid in dict.fromkeys(sides):
             if mid is None or not adjustable(mid):
                 continue
-            row = rows.get(mid, {})
-            scale = scales.get(mid, 1.)
-            angle_floor, tip_floor = _headroom(row, policy, body_height, sway_weapon_ids)
-            margin = _floor_margin(row, angle_floor, tip_floor, body_height) if row else 1.0
-            floor_scale = scale / max(margin, 1e-6)
-            allowed = floor_scale / max(scale, 1e-6)
-            if ratio >= allowed - 1e-9:
+            if any(action['kind'] in ('floor_raise', 'hardware_press')
+                   for action in actions.get(mid, [])):
+                # A raised module keeps its floor-safe amplitude, and a module
+                # already pressed for hardware this round was measured against
+                # pre-press floor metrics: pressing either again on those stale
+                # metrics can crush it below the floor in a single round. Both
+                # conflicts defer to the next round's fresh measurements.
+                conflicting = next((action['kind'] for action in actions.get(mid, [])
+                                    if action['kind'] in ('floor_raise', 'hardware_press')), None)
+                conflicts.append({'module': mid, 'reason': 'conflict_' + conflicting + '_vs_press'})
+                continue
+            allowed = allowed_min.get(mid)
+            if allowed is None:
+                continue
+            if allowed < 0.98:
                 candidates.append((mid, allowed))
         if not candidates:
-            unresolved.append({'seam': [seam.get('rear'), seam.get('front')],
-                               'required_width_px': width, 'limit_px': limit_px,
-                               'reason': 'no_side_pressable_above_floor'})
+            if conflicts:
+                first = conflicts[0]
+                unresolved.append({'seam': [seam.get('rear'), seam.get('front')],
+                                   'required_width_px': width, 'limit_px': limit_px,
+                                   'reason': first['reason'], 'module': first['module']})
+            else:
+                unresolved.append({'seam': [seam.get('rear'), seam.get('front')],
+                                   'required_width_px': width, 'limit_px': limit_px,
+                                   'reason': 'no_side_pressable_above_floor'})
             continue
-        mid, allowed = max(candidates, key=lambda item: item[1])
+        # Smaller allowed means more floor headroom: always press the livelier
+        # side instead of crushing the module already closest to its floor.
+        mid, allowed = min(candidates, key=lambda item: item[1])
         press = max(ratio, allowed)
-        if any(action['kind'] == 'floor_raise' for action in actions.get(mid, [])):
-            # A raised module keeps its floor-safe amplitude; pressing it again
-            # would contradict the raise and cannot resolve the seam.
-            unresolved.append({'seam': [seam.get('rear'), seam.get('front')],
-                               'required_width_px': width, 'limit_px': limit_px,
-                               'reason': 'conflict_raise_vs_press', 'module': mid})
-            continue
-        scales[mid] = max(MIN_SCALE, scales[mid] * press)
-        actions.setdefault(mid, []).append({'kind': 'seam_press', 'factor': round(press, 4),
-                                            'seam': [seam.get('rear'), seam.get('front')],
-                                            'required_width_px': width, 'limit_px': limit_px})
+        seam_factors[mid] = min(seam_factors.get(mid, 1.0), press)
+        seam_actions.setdefault(mid, []).append({'kind': 'seam_press', 'factor': round(press, 4),
+                                                 'seam': [seam.get('rear'), seam.get('front')],
+                                                 'required_width_px': width, 'limit_px': limit_px})
+    for mid, factor in seam_factors.items():
+        # One tightest factor per module, applied exactly once to its base
+        # scale and never below the floor-safe cushion.
+        factor = max(factor, allowed_min.get(mid, MIN_SCALE), 0.0)
+        scales[mid] = max(MIN_SCALE, base_scales[mid] * factor)
+        actions.setdefault(mid, []).extend(seam_actions[mid])
 
     scales = {mid: round(min(MAX_SCALE, max(MIN_SCALE, value)), 4) for mid, value in scales.items()}
     return scales, actions, unresolved

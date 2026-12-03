@@ -375,10 +375,56 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
     parent_order = min(row['drawOrder'] for row in canvas)
     specs = [PsdPartSpec(id=parent_id, psd_indices=(record['layer']['index'],), draw_order=parent_order)]
     used = {record['layer']['index']}
-    for row in native:
+    used_ids = {parent_id, *(row['name'] for row in [*native, *canvas])}
+
+    def leaf_group_spec_id(indices_key, member_names):
+        """Short, collision-free internal id for a leaf-split group spec.
+
+        The id never leaks into user-facing artifacts, but it must satisfy
+        split_from_psd's 48-char safe-id rule even for very long part names
+        and must never collide with a real part id.
+        """
+        digest = hashlib.sha256(
+            ('|'.join(str(i) for i in indices_key) + '#' + '|'.join(member_names)).encode()
+        ).hexdigest()[:12]
+        candidate = 'psd_grp_' + digest
+        serial = 0
+        while candidate in used_ids:
+            serial += 1
+            candidate = 'psd_grp_' + digest + '_' + str(serial)
+        used_ids.add(candidate)
+        return candidate
+    members = []
+    ordered_native = sorted(native, key=lambda row: row['drawOrder'])
+    for row in ordered_native:
         prov = row['canvasLayer']['provenance']
         indices, paths = prov['psd_indices'], prov['psd_paths']
-        if (row['name'] == parent_id or not isinstance(indices, list) or not isinstance(paths, list)
+        members.append((row, tuple(indices) if isinstance(indices, list) else indices, paths))
+    groups = []
+    index_seen = {}
+    for order_pos, (row, indices, paths) in enumerate(members):
+        key = tuple(indices) if isinstance(indices, tuple) else None
+        if key is not None:
+            for index in key:
+                if index in index_seen and index_seen[index] != key:
+                    raise ValueError('PSD partition requires disjoint, ordered leaf indices')
+                index_seen.setdefault(index, key)
+        if key is None or order_pos == 0 or members[order_pos - 1][1] != key \
+                or members[order_pos - 1][0]['drawOrder'] != row['drawOrder'] - 1:
+            group = {'key': key, 'rows': [], 'spec_id': None}
+            groups.append(group)
+        groups[-1]['rows'].append(row)
+        groups[-1]['names'] = groups[-1].get('names', []) + [row['name']]
+    for group in groups:
+        rows_in_group = group['rows']
+        first = rows_in_group[0]
+        prov = first['canvasLayer']['provenance']
+        indices, paths = prov['psd_indices'], prov['psd_paths']
+        for row in rows_in_group:
+            other = row['canvasLayer']['provenance']
+            if other.get('psd_indices') != indices or other.get('psd_paths') != paths:
+                raise ValueError('PSD leaf split members must declare identical leaf indices')
+        if (first['name'] == parent_id or not isinstance(indices, list) or not isinstance(paths, list)
                 or not indices or len(indices) != len(paths)
                 or any(type(i) is not int or not 0 <= i < len(layers) for i in indices)
                 or indices != sorted(set(indices)) or used.intersection(indices)):
@@ -388,10 +434,17 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
             if layer.is_group() or not _is_effectively_visible(layer) or _layer_path(layer) != path:
                 raise ValueError('PSD partition leaf path or visibility does not match')
         used.update(indices)
-        specs.append(PsdPartSpec(id=row['name'], psd_indices=tuple(indices), draw_order=row['drawOrder']))
+        if len(rows_in_group) == 1:
+            spec_id = rows_in_group[0]['name']
+        else:
+            spec_id = leaf_group_spec_id(tuple(indices), [row['name'] for row in rows_in_group])
+        group['spec_id'] = spec_id
+        specs.append(PsdPartSpec(id=spec_id, psd_indices=tuple(indices),
+                                 draw_order=rows_in_group[0]['drawOrder']))
     specs.sort(key=lambda spec: spec.draw_order)
     indices = [i for spec in specs for i in spec.psd_indices]
-    if indices != sorted(indices):
+    unique_runs = [value for pos, value in enumerate(indices) if pos == 0 or value != indices[pos - 1]]
+    if len(unique_runs) != len(set(unique_runs)) or unique_runs != sorted(unique_runs):
         raise ValueError('PSD partition pieces must retain the artist layer order')
 
     result = split_from_psd(visible, psd_path, specs, auto_exclude_overlays=True, defringe=False,
@@ -407,7 +460,11 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
     # whether the intake itself was pre-normalized. The composite must be
     # exact under one of the two verified gauges.
     _require_psd_rest(composite, visible)
-    return result.rgba, result.ownership[parent_id], front_opaque
+    leaf_groups = {}
+    for group in groups:
+        if len(group['rows']) > 1:
+            leaf_groups[group['spec_id']] = [row['name'] for row in group['rows']]
+    return result.rgba, result.ownership[parent_id], front_opaque, leaf_groups
 
 
 def _verify_psd_parent(record, native, canvas, binding, original, visible, root, hashes,
@@ -446,8 +503,9 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     if positions[-1] - positions[0] + 1 != len(canvas):
         raise ValueError('PSD leaves require one contiguous Canvas replacement')
     partition = record.get('mode', 'raw-leaves')
+    leaf_groups = {}
     if partition == 'partition':
-        expected, parent_owned, front_opaque = _replay_psd_partition(
+        expected, parent_owned, front_opaque, leaf_groups = _replay_psd_partition(
             record, native, canvas, layers, psd.size, psd_path,
             visible if split_input is None else split_input,
             rest_visible=rest_visible)
@@ -460,19 +518,22 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     composite = Image.new('RGBA', size)
     native_pixels = {}
     native_authored_alpha = {}
+    member_masks = {}
     for row in all_rows:
         entry = row['canvasLayer']
         provenance = entry['provenance']
         path, sha, rgba = read_evidence_rgba(entry['image'], entry['sha256'], size, root=root)
         if provenance['operation'] == 'psd-native-layer':
             authored = np.zeros((size[1], size[0]), bool)
+            member_group = next((spec_id for spec_id, names in leaf_groups.items()
+                                 if row['name'] in names), None)
             if expected is None:
                 layer = provenance['psd_layer']
                 native_rgba = replay_psd_layer(layers, psd.size, size, layer)
                 stack.append((row['drawOrder'], layer['index']))
                 authored = native_rgba[..., 3] != 0
             else:
-                native_rgba = expected[row['name']]
+                native_rgba = expected[member_group or row['name']]
                 # Reviewed air must follow the painter's raw leaf alpha, using
                 # the same <=15 dust threshold as the approved structural-gap
                 # gauge: split output clears occluded strokes at or below alpha
@@ -492,13 +553,42 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
                     if leaf is not None:
                         x, y, tile = leaf
                         authored[y:y+tile.shape[0], x:x+tile.shape[1]] |= tile[..., 3] > 15
-            if (provenance['ownership'] != binding or
+            split_group = member_group
+            if split_group is not None:
+                group_rgba = expected[split_group]
+                mask = rgba[..., 3] > 0
+                # A split member may only carry pixels that belong to its leaf:
+                # every opaque byte must match the replayed leaf group exactly,
+                # and fully transparent pixels must be empty RGBA.
+                if (rgba[mask] != group_rgba[mask]).any():
+                    raise ValueError('Native PNG differs from its identified artist PSD leaf')
+                if np.any(rgba[~mask]):
+                    raise ValueError('Native PNG differs from its identified artist PSD leaf')
+                member_masks[row['name']] = (split_group, mask)
+            elif (provenance['ownership'] != binding or
                     not np.array_equal(rgba, native_rgba)):
                 raise ValueError('Native PNG differs from its identified artist PSD leaf')
             native_pixels[row['name']] = rgba
             native_authored_alpha[row['name']] = authored
             hashes[str(path)] = sha
         composite.alpha_composite(Image.fromarray(rgba))
+    for spec_id, names in leaf_groups.items():
+        group_rgba = expected[spec_id]
+        union = np.zeros((size[1], size[0]), bool)
+        present = [(name, member_masks.get(name, (spec_id, None))[1]) for name in names]
+        for pos, (name, mask) in enumerate(present):
+            if mask is None:
+                raise ValueError('PSD leaf split member missing from the verified stack')
+            for other, other_mask in present[pos + 1:]:
+                if (mask & other_mask).any():
+                    raise ValueError('PSD leaf split members must paint disjoint islands')
+            union |= mask
+        if not np.array_equal(union, group_rgba[..., 3] > 0):
+            raise ValueError('PSD leaf split members must cover the leaf exactly')
+    # Painter-blank backing air follows this member's own painted pixels only:
+    # sibling islands of the same leaf never count as authored backing for it.
+    for name, (spec_id, mask) in member_masks.items():
+        native_authored_alpha[name] = native_authored_alpha[name] & mask
     order = [index for _, index in sorted(stack)]
     unique = list(dict.fromkeys(order))
     if expected is None and (order != sorted(order) or len(unique) != len(native) + 1):

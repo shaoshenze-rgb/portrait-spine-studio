@@ -837,7 +837,6 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
 
     canvas_layers, psd_layers, sibling_transfer_layers, local_layers, invalid = [], [], [], [], []
     verified_psd_native_layers = []
-    verified_psd_native_layers = []
     cache, evidence = {}, {}
     attributed, native = [], []
     for part in parts_entries if isinstance(parts_entries, list) else [None]:

@@ -139,15 +139,117 @@ class DecideAdjustmentTests(unittest.TestCase):
 
     def test_unpressable_seam_stays_unresolved_instead_of_breaking_floor(self):
         modules = [module('cape', 'cape'), module('arm', 'arm')]
-        rows = [floor_row('cape', 'cape', 1.95, 5.0, True, category='soft'),
-                floor_row('arm', 'arm', 2.07, 2.9, True, category='limbs')]
+        rows = [floor_row('cape', 'cape', 1.93, 5.0, True, category='soft'),
+                floor_row('arm', 'arm', 2.08, 2.85, True, category='limbs')]
         seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 60}
         scales, actions, unresolved = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
+        # cape margin 1.93/1.9 = 1.016 -> allowed 1.063 > 0.98 (no headroom)
+        # arm margin min(2.08/2.06, 2.85/2.83) = 1.007 -> no headroom either
         self.assertEqual(scales['cape'], 1.0)
         self.assertEqual(scales['arm'], 1.0)
         self.assertEqual(len(unresolved), 1)
         self.assertEqual(unresolved[0]['reason'], 'no_side_pressable_above_floor')
+
+    def test_seam_press_prefers_the_side_with_more_floor_headroom(self):
+        # Regression: max() used to pick the side with the LARGEST allowed
+        # factor, which is the module already hugging its floor; min() must
+        # press the livelier side instead.
+        modules = [module('cape', 'cape'), module('arm', 'arm')]
+        rows = [floor_row('cape', 'cape', 3.9, 40.0, True, category='soft'),
+                floor_row('arm', 'arm', 2.7, 4.5, True, category='limbs')]
+        seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 200}
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
+        # ratio = 0.92*24/200 = 0.1104; cape margin min(2.05, 8.28) = 2.05 -> allowed 0.526
+        # arm margin min(1.31, 1.59) = 1.31 -> allowed 0.824; both are pressable, but the
+        # cape carries far more headroom, so it must absorb the press alone.
+        self.assertLess(scales['cape'], 1.0)
+        self.assertAlmostEqual(scales['cape'], round(1.08 / 2.0526, 4), places=3)
+        self.assertEqual(scales['arm'], 1.0)
+        self.assertFalse(unresolved)
+
+    def test_seam_presses_compose_by_minimum_not_by_multiplication(self):
+        # Regression: a module named by several seams must take the tightest
+        # single factor, never a compounding product of all of them.
+        modules = [module('tail', 'tail'), module('fin', 'fin'), module('stream', 'stream')]
+        rows = [floor_row('tail', 'tail', 6.0, 40.0, True, category='soft'),
+                floor_row('fin', 'fin', 2.6, 3.0, True, category='soft'),
+                floor_row('stream', 'stream', 2.6, 3.0, True, category='soft')]
+        seams = [{'rear': 'fin', 'front': 'tail', 'required_width_px': 100},
+                 {'rear': 'stream', 'front': 'tail', 'required_width_px': 160},
+                 {'rear': 'fin', 'front': 'tail', 'required_width_px': 120}]
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=seams), POLICY, 24, 1000)
+        # The tail has huge headroom (allowed ~0.342) while the fins hug their
+        # floor (allowed ~0.79): the tail absorbs every press. Its factor must
+        # be the tightest single seam press (ratio 0.92*24/160 = 0.138 is below
+        # its floor cushion, so the cushion 0.342 governs for that seam, while
+        # ratio 0.92*24/100 = 0.2208 < 0.342 also cushions; the tightest press
+        # across the three seams is max(0.184, 0.342)=0.342 vs 0.138->0.342 vs
+        # 0.2208->0.342 -> exactly the 1.08x floor cushion) and never the
+        # compounding product 0.342^3.
+        self.assertAlmostEqual(scales['tail'], round(1.08 / (6.0 / 1.9), 4), places=4)
+        self.assertGreater(scales['tail'], 0.3)
+        presses = [a for a in actions['tail'] if a['kind'] == 'seam_press']
+        self.assertEqual(len(presses), 3)
+        # The floor cushion guarantees the press can never break the floor.
+        self.assertGreaterEqual(scales['tail'] * 6.0 / 1.9, 1.08 - 1e-6)
+
+    def test_gentle_press_walks_down_to_the_floor_cushion_when_ratio_outreaches_headroom(self):
+        # Regression: when the required press factor is smaller than the
+        # floor-safe factor, the module still eases down toward the cushion
+        # instead of the seam being abandoned as unresolvable.
+        modules = [module('cape', 'cape'), module('arm', 'arm')]
+        rows = [floor_row('cape', 'cape', 2.6, 20.0, True, category='soft'),
+                floor_row('arm', 'arm', 2.7, 4.5, True, category='limbs')]
+        seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 120}
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
+        # ratio = 0.92*24/120 = 0.184; cape margin min(2.6/1.9, 20/4.83) = 1.368
+        # -> allowed = 1.08/1.368 = 0.789; ratio < allowed, so the press lands
+        # on the floor-safe cushion 0.789 rather than giving up.
+        self.assertAlmostEqual(scales['cape'], round(1.08 / (2.6 / 1.9), 4), places=3)
+        self.assertEqual(scales['arm'], 1.0)
+        self.assertFalse(unresolved)
+
+    def test_hardware_press_module_is_never_seam_pressed_on_stale_metrics(self):
+        # Regression: a module already pressed for a hardware violation in the
+        # same round was measured against pre-press floor metrics; pressing it
+        # again for a seam on those stale metrics can crush it below its floor.
+        # It must defer to the next round instead of compounding both presses.
+        modules = [module('cape', 'cape'), module('weapon', 'weapon', shape='rigid')]
+        rows = [floor_row('cape', 'cape', 2.0, 5.0, True, category='soft'),
+                floor_row('weapon', 'weapon', 1.5, 20.0, True, category='weapon')]
+        seam = {'rear': 'cape', 'front': 'weapon', 'required_width_px': 120}
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, violations=[{'module': 'weapon', 'degrees': 2.9, 'time': 1.}],
+                  floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
+        # The weapon takes exactly one hardware press this round...
+        self.assertEqual([a['kind'] for a in actions.get('weapon', [])], ['hardware_press'])
+        self.assertAlmostEqual(scales['weapon'], round(WEAPON_TARGET_DEG / 2.9, 4), places=4)
+        # ...the cape hugs its floor (margin 2.0/1.9 = 1.05 -> no headroom), so
+        # neither side can absorb the seam: it defers unresolved instead of
+        # compounding a seam press onto the freshly hardware-pressed weapon.
+        self.assertFalse(any(a['kind'] == 'seam_press' for acts in actions.values() for a in acts))
+        self.assertEqual(len(unresolved), 1)
+        self.assertEqual(unresolved[0]['reason'], 'conflict_hardware_press_vs_press')
+        self.assertEqual(unresolved[0]['module'], 'weapon')
+
+    def test_hardware_press_conflict_does_not_block_the_pressable_side(self):
+        # The hardware-pressed side is excluded from candidates, but the seam
+        # still converges by pressing the other side when it has headroom.
+        modules = [module('cape', 'cape'), module('weapon', 'weapon', shape='rigid')]
+        rows = [floor_row('cape', 'cape', 6.0, 40.0, True, category='soft'),
+                floor_row('weapon', 'weapon', 1.5, 20.0, True, category='weapon')]
+        seam = {'rear': 'cape', 'front': 'weapon', 'required_width_px': 120}
+        scales, actions, unresolved = decide_adjustments(
+            state(modules, violations=[{'module': 'weapon', 'degrees': 2.9, 'time': 1.}],
+                  floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
+        self.assertEqual([a['kind'] for a in actions.get('weapon', [])], ['hardware_press'])
+        self.assertEqual([a['kind'] for a in actions.get('cape', [])], ['seam_press'])
+        self.assertAlmostEqual(scales['cape'], round(1.08 / (6.0 / 1.9), 4), places=3)
+        self.assertFalse(unresolved)
 
     def test_static_and_follow_modules_are_never_adjusted(self):
         modules = [module('stand', 'lower_body', motionProfile='static', motion='static'),
@@ -235,7 +337,7 @@ class CalibrateDriverTests(unittest.TestCase):
         self.assertTrue(report['converged'])
         self.assertEqual(len(report['rounds']), 2)
         weapon = next(m for m in calibrated['modules'] if m['id'] == 'weapon')
-        self.assertAlmostEqual(weapon['motion_scale'], round(1.5 / 2.9, 4), places=4)
+        self.assertAlmostEqual(weapon['motion_scale'], round(WEAPON_TARGET_DEG / 2.9, 4), places=4)
         # The caller's plan object is never mutated.
         original = next(m for m in self.plan['modules'] if m['id'] == 'weapon')
         self.assertEqual(original['motion_scale'], 1.0)

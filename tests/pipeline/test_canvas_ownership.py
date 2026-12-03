@@ -299,6 +299,186 @@ class CanvasOwnershipTests(unittest.TestCase):
     def test_mixed_psd_partition_marks_artist_blank_backing_as_reviewed(self):
         self.check_mixed_psd_partition(hole=True)
 
+    def make_leaf_split_fixture(self, *, mutate=None):
+        """A PSD whose single artist leaf 'Native' paints two disjoint islands;
+        cleanup split them into two sibling parts sharing identical psd_indices.
+        Returns (rows, validate, split, visible, original_path)."""
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
+        from src.pipeline.psd_layer_split import PsdPartSpec, split_from_psd
+
+        tag = 'leaf-split-' + self._testMethodName
+        directory = self.root / tag
+        directory.mkdir()
+        native_layer = np.zeros((210, 320, 4), np.uint8)
+        native_layer[40:80, 20:60] = [200, 30, 30, 255]
+        native_layer[40:80, 220:260] = [30, 30, 200, 255]
+        parent = self.sets['left'] | self.sets['right']
+        front = np.zeros_like(parent)
+        covered = np.s_[88:118, 158:180]
+        front[covered] = [29, 51, 173, 255]
+        authored = [native_layer, parent, front]
+        psd = PSDImage.new('RGBA', (320, 210), color=(0, 0, 0, 0))
+        names = ['Native', 'Combined', 'Front']
+        for name, rgba in zip(names, authored):
+            PixelLayer.frompil(Image.fromarray(rgba), psd, name=name)
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+        visible = np.array(PSDImage.open(psd_path).composite(force=True).convert('RGBA'))
+
+        def save_image(name, pixels, root=directory):
+            path = root / (name + '.png')
+            Image.fromarray(pixels).save(path)
+            return path
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        specs = [PsdPartSpec(name, indices, order) for order, (name, indices) in enumerate(
+            [('island_group', (0,)), ('parent', (1,)), ('front', (2,))])]
+        split = split_from_psd(visible, psd_path, specs, auto_exclude_overlays=True, defringe=False)
+        group_rgba = split.rgba['island_group']
+        west = np.zeros_like(group_rgba)
+        east = np.zeros_like(group_rgba)
+        west[:, :160] = group_rgba[:, :160]
+        east[:, 160:] = group_rgba[:, 160:]
+
+        original_path = save_image('matted', visible)
+        parent_path = save_image('parent', parent)
+        canvas_input = parent_path
+        returns = {name: self.sets[name].copy() for name in ('left', 'right')}
+        report, layers = self.import_fixture(tag + '-split', 'artist-combined', canvas_input,
+                                             returns, working=canvas_input)
+        owner = np.zeros(visible.shape[:2], np.uint8)
+        owner[self.sets['left'][..., 3] > 0] = 1
+        owner[self.sets['right'][..., 3] > 0] = 2
+        recipe_path = report.parent / 'ownership.json'
+        recipe = dict(version=1, source_sha256=sha(parent_path), root=dict(report=str(report), sha256=sha(report)),
+            root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'], residual_px=row['registration']['median_residual_px']))
+                for row in layers], owner_map=ref(save_image('owner', owner, report.parent)),
+            psd_parent=dict(mode='partition', psd=ref(psd_path), layer=dict(index=1, path='Root / Combined'),
+                            image=ref(parent_path)))
+        recipe_path.write_text(json.dumps(recipe))
+        contents = {'isle_west': west, 'isle_east': east, 'front': split.rgba['front']}
+        for label, name in ((1, 'left'), (2, 'right')):
+            pixels = np.zeros_like(parent)
+            owned = (owner == label) & split.ownership['parent']
+            hidden = (owner == label) & split.ownership['front'] & (visible[..., 3] == 255)
+            pixels[owned] = visible[owned]
+            pixels[hidden] = parent[hidden]
+            contents[name] = pixels
+        rows = []
+        composite = Image.new('RGBA', (320, 210))
+        for order, name in enumerate(('isle_west', 'isle_east', 'left', 'right', 'front')):
+            rgba = contents[name]
+            path = save_image(name, rgba)
+            provenance = dict(operation='canvas-source-attribution', source_asset_sha256=sha(original_path),
+                              result_asset_sha256=sha(path), ownership=ref(recipe_path))
+            if name in ('isle_west', 'isle_east'):
+                provenance.update(operation='psd-native-layer', psd_indices=[0],
+                                  psd_paths=['Root / Native'])
+            elif name == 'front':
+                provenance.update(operation='psd-native-layer', psd_indices=[2],
+                                  psd_paths=['Root / Front'])
+            rows.append(dict(name=name, drawOrder=order,
+                             canvasLayer=dict(image=str(path), sha256=sha(path), provenance=provenance)))
+            composite.alpha_composite(Image.fromarray(rgba))
+
+        def validate(candidate):
+            return check_material_source_policy(candidate, sha(original_path), original=visible,
+                                                evidence_root=self.root)
+
+        self.assertTrue(rest_difference_pass(compare_premultiplied_rgba(
+            premultiply_rgba(np.array(composite)), premultiply_rgba(visible))))
+        if mutate:
+            mutate(rows)
+        return rows, validate, split, visible, original_path
+
+    def test_psd_leaf_split_disjoint_islands_pass_verification(self):
+        rows, validate, split, visible, original_path = self.make_leaf_split_fixture()
+        result = validate(rows)
+        self.assertTrue(result['passed'], result.get('invalid'))
+        self.assertIn('isle_west', result['verified_psd_native_layers'])
+        self.assertIn('isle_east', result['verified_psd_native_layers'])
+
+    def test_psd_leaf_split_overlapping_island_is_rejected(self):
+        def mutate(rows):
+            # Copy one genuinely valid leaf pixel (identical RGBA bytes) from
+            # the east island into the west member: byte checks pass, so the
+            # failure must come from the disjoint-islands guard itself.
+            west_layer = rows[0]['canvasLayer']
+            east_pixels = np.array(Image.open(rows[1]['canvasLayer']['image']))
+            pixels = np.array(Image.open(west_layer['image']))
+            pixels[50, 230] = east_pixels[50, 230]
+            assert pixels[50, 230, 3] > 0
+            Image.fromarray(pixels).save(west_layer['image'])
+            west_layer['sha256'] = sha(west_layer['image'])
+        rows, validate, split, visible, original_path = self.make_leaf_split_fixture(mutate=mutate)
+        self.assertFalse(validate(rows)['passed'])
+        # Assert the precise guard: the failure must be the disjoint-members
+        # check, not an earlier byte-consistency rejection.
+        from src.pipeline.canvas_ownership import verify_canvas_ownership
+        attributed = [r for r in rows if r['canvasLayer']['provenance']['operation'] == 'canvas-source-attribution']
+        native = [r for r in rows if r['canvasLayer']['provenance']['operation'] == 'psd-native-layer']
+        with self.assertRaisesRegex(ValueError, 'disjoint islands'):
+            verify_canvas_ownership(attributed, source_sha256=sha(original_path), original=visible,
+                                    root=self.root, cache={}, hashes={},
+                                    native_entries=native)
+
+    def test_psd_leaf_split_missing_island_pixel_is_rejected(self):
+        def mutate(rows):
+            layer = rows[0]['canvasLayer']
+            pixels = np.array(Image.open(layer['image']))
+            pixels[50, 30] = 0
+            Image.fromarray(pixels).save(layer['image'])
+            layer['sha256'] = sha(layer['image'])
+        rows, validate, *_ = self.make_leaf_split_fixture(mutate=mutate)
+        self.assertFalse(validate(rows)['passed'])
+
+    def test_psd_leaf_split_tampered_byte_is_rejected(self):
+        def mutate(rows):
+            layer = rows[0]['canvasLayer']
+            pixels = np.array(Image.open(layer['image']))
+            pixels[50, 30, 0] ^= 1
+            Image.fromarray(pixels).save(layer['image'])
+            layer['sha256'] = sha(layer['image'])
+        rows, validate, *_ = self.make_leaf_split_fixture(mutate=mutate)
+        self.assertFalse(validate(rows)['passed'])
+
+    def test_psd_leaf_split_nonadjacent_or_partial_indices_rejected(self):
+        rows, validate, *_ = self.make_leaf_split_fixture()
+        # Partially overlapping index lists ([0] vs [0, 2]) can never form a group.
+        bad = copy.deepcopy(rows)
+        bad[1]['canvasLayer']['provenance']['psd_indices'] = [0, 2]
+        bad[1]['canvasLayer']['provenance']['psd_paths'] = ['Root / Native', 'Root / Front']
+        self.assertFalse(validate(bad)['passed'])
+        # Identical indices but separated by another draw order: not contiguous.
+        bad = copy.deepcopy(rows)
+        bad[0]['drawOrder'], bad[2]['drawOrder'] = bad[2]['drawOrder'], bad[0]['drawOrder']
+        self.assertFalse(validate(bad)['passed'])
+
+    def test_psd_leaf_split_group_id_survives_long_names_and_collisions(self):
+        # Regression: the internal group spec id must stay within the 48-char
+        # safe-id budget even for 45-char part names, and must never collide
+        # with a real part already carrying the same generated id.
+        rows, validate, split, visible, original_path = self.make_leaf_split_fixture()
+        rename = {'isle_west': 'isle_west_with_a_very_long_part_name_45chars',
+                  'isle_east': 'isle_east_with_a_very_long_part_name_45chars'}
+        for row in rows[:2]:
+            row['name'] = rename[row['name']]
+        members = [rename['isle_west'], rename['isle_east']]
+        import hashlib
+        digest = hashlib.sha256(('0#' + '|'.join(members)).encode()).hexdigest()[:12]
+        forced = 'psd_grp_' + digest
+        # A real part already owns the id the generator would first mint.
+        rows[4]['name'] = forced
+        result = validate(rows)
+        self.assertTrue(result['passed'], result.get('invalid_layers'))
+        self.assertIn(members[0], result['verified_psd_native_layers'])
+        self.assertIn(members[1], result['verified_psd_native_layers'])
+
     def test_mixed_psd_front_boosted_edges_admit_painter_blank_air(self):
         """A front PSD leaf interior at alpha 245 is lifted opaque by the
         verified normalization: the painter-blank background beneath those
