@@ -1023,6 +1023,7 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
         manifest['pieces'].append({'id':part['name'],'module_id':part['moduleId'],'kind':part['kind'],
             'label':part.get('label'),
             'parent':part['parent'],'pivot':part['pivot'],'draw_order':order,'enabled':layer['enabled'],
+            'effect_mode':layer.get('effect_mode','keep'),
             'image':str(image),'sha256':cleaned_sha,
             'provenance':prov})
     result=materialize_canvas_layer_parts(manifest,out/'parts',evidence_root=evidence_root)

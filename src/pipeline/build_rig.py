@@ -643,6 +643,27 @@ def build_rig(
         chains_bones_map[cname] = link_names
 
     # 2. Convert bone rows to Spine local coordinates
+    # Chain bones are emitted after every driver row, but a soft child driver
+    # may legitimately parent onto a parent chain link. Reorder rows so every
+    # parent precedes its children before local coordinates are derived.
+    row_names = {row["name"] for row in rows}
+    ordered_rows: List[Dict[str, Any]] = []
+    remaining = list(rows)
+    placed = set()
+    while remaining:
+        progress = False
+        leftovers = []
+        for row in remaining:
+            if row["parent"] is None or row["parent"] in placed or row["parent"] not in row_names:
+                ordered_rows.append(row)
+                placed.add(row["name"])
+                progress = True
+            else:
+                leftovers.append(row)
+        if not progress:
+            raise ValueError("Bone parent rows form a cycle or reference a missing bone")
+        remaining = leftovers
+    rows = ordered_rows
     world_map: Dict[str, Tuple[np.ndarray, float]] = {}
     bone_pos_canvas: Dict[str, np.ndarray] = {}
     bones_json: List[Dict[str, Any]] = []

@@ -110,6 +110,33 @@ def _bone(mid: str) -> str:
     return "module_" + mid
 
 
+def soft_parent_chain_bone(modules: dict, mid, pivot_px, *, chain_pts_px):
+    """Resolve the deterministic driver parent for a soft module on a soft chain.
+
+    `modules` maps module id -> contract module. `chain_pts_px` maps module id
+    -> resampled chain joint rows in canvas pixel coordinates (count+1 rows);
+    the caller supplies them after smoothing because the skeleton builder
+    resamples the exact same joints. Returns the plain driver bone name for
+    rigid/static parents and the nearest parent chain link bone otherwise.
+    """
+    parent = modules[mid].get("parent")
+    if parent is None:
+        return "root"
+    if modules[parent].get("motion_type") != "soft" or modules[mid].get("motion_type") != "soft":
+        return _bone(parent)
+    joints = chain_pts_px.get(parent)
+    if joints is None or len(joints) < 2:
+        raise VisionReviewRequired("软链父级缺少可解析的链关节。")
+    import numpy as _np
+    target = _np.asarray(pivot_px, dtype=float)
+    distance = ((joints - target) ** 2).sum(axis=1)
+    index = int(distance.argmin())
+    count = len(joints) - 1
+    if index == 0:
+        return _bone(parent)
+    return "bend_" + parent + str(min(index, count))
+
+
 def _topological(modules: list) -> list:
     by_id = {m["id"]: m for m in modules}
     result, visited = [], set()
@@ -461,10 +488,22 @@ def build_module_specs(image_path: Union[str, Path], *, character: str,
                                  hidden_joint_support=hidden_joint_support)
     bones = [{"name":"root", "parent":None, "pos":[w/2.0,float(h)], "role":"root"}]
     chains, skin, parts, projection_modules, ik, centerline_warnings = {}, {}, [], [], [], []
+    chain_pts_px = {}
+    module_index = {row["id"]: row for row in modules}
+    for row in modules:
+        if row["motion_type"] == "soft":
+            row_pts = [point(q) for q in row["centerline"]]
+            row_pts, _kink = smooth_sharp_centerline(row_pts)
+            from .build_rig import resample_polyline
+            chain_pts_px[row["id"]] = resample_polyline(row_pts, len(row_pts) - 1)
     for m in modules:
         mid, driver = m["id"], _bone(m["id"])
         pos = point(m["pivot"])
-        bones.append({"name":driver, "parent":_bone(m["parent"]) if m["parent"] else "root",
+        if m["parent"]:
+            parent_bone = soft_parent_chain_bone(module_index, mid, pos, chain_pts_px=chain_pts_px)
+        else:
+            parent_bone = "root"
+        bones.append({"name":driver, "parent":parent_bone,
                       "pos":pos, "role":m["role"], "label":mid})
         soft_bones = []
         if m["motion_type"] == "soft":
@@ -748,9 +787,16 @@ def validate_module_rig_spec(rig: dict) -> None:
         driver = module["bone"]
         if driver not in bones:
             raise VisionReviewRequired("模块驱动骨缺失。")
-        expected_parent = _bone(module["parent"]) if module.get("parent") else "root"
-        if bones[driver].get("parent") != expected_parent:
-            raise VisionReviewRequired("模块父级被旧骨编辑改写，需要重规划。")
+        actual_parent = bones[driver].get("parent")
+        parent_module = by_id.get(module.get("parent")) if module.get("parent") else None
+        if parent_module is not None and parent_module.get("shape") == "soft" and module.get("shape") == "soft":
+            parent_links = list(parent_module.get("softBones") or [])
+            if actual_parent != _bone(module["parent"]) and actual_parent not in parent_links:
+                raise VisionReviewRequired("软链子模块父骨被改写，需要重规划。")
+        else:
+            expected_parent = _bone(module["parent"]) if module.get("parent") else "root"
+            if actual_parent != expected_parent:
+                raise VisionReviewRequired("模块父级被旧骨编辑改写，需要重规划。")
         for piece in module["pieces"]:
             spec = rig.get("skin",{}).get(piece)
             if not spec or spec.get("module_id")!=module["id"]:

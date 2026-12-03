@@ -812,6 +812,226 @@ class CanvasOwnershipTests(unittest.TestCase):
         self.assertFalse(air.get('left', np.zeros((210, 320), bool))[100, 250])
         self.assertEqual(len(self.contour_report(parts, 'hem-air-unpainted')[1]['needs_review']), 1)
 
+    def test_normalization_lifts_edge_front_pixels_into_the_solid_gauge(self):
+        """Edge rows of the opaque front at alpha 245 are normalized to opaque;
+        ownership must use that same gauge, so verified air matches the 255 case."""
+
+        parts, air, report, intake = self.normalized_edge_case(alpha=245, painter=lambda layers, painted: None)
+        material = json.loads((parts / 'parts.json').read_text())
+        self.assertIn('solidAlphaNormalization', material)
+        self.assertGreater(material['solidAlphaNormalization']['normalized_pixels'], 1)
+        self.assertTrue(air['left'][100, 250])
+        self.assertTrue(air['left'][30, 300])
+        # Blank air under the lifted edge columns is reviewed even though no
+        # backing was ever painted there (the alpha-245 occlusion zone).
+        self.assertTrue(air['left'][100, 220])
+        self.assertFalse(air['left'][100, 150])
+        # The painted backing pixels themselves and the strict-opaque underlap
+        # stay unreviewed.
+        self.assertFalse(air['left'][100, 204])
+        self.assertFalse(air['left'][5, 250])
+        self.assertEqual(report['needs_review'], [])
+        self.assertEqual(report['patches'], [])
+
+    def test_normalization_never_repaints_unpainted_or_hollowed_backing(self):
+        """The normalized solid gauge tightens occlusion; it must not fabricate backing."""
+
+        parts, air, report, intake = self.normalized_edge_case(alpha=245, painter=lambda layers, painted: None,
+                                                               paint_backing=False, tag='unpainted')
+        self.assertEqual(len(report['needs_review']), 1)
+
+        def hollowed(layers, painted):
+            # A hollowed strip loses even the authored underlap, dropping seam coverage below 90%.
+            painted[18:100, 200:205] = 0
+            layers['left'] = painted
+
+        parts, air, report, intake = self.normalized_edge_case(alpha=245, painter=hollowed, tag='hollowed')
+        self.assertFalse(air.get('left', np.zeros((210, 320), bool))[150, 250])
+        self.assertEqual(len(report['needs_review']), 1)
+
+    def test_unboosted_edge_front_pixels_stay_outside_the_solid_gauge(self):
+        """Alpha 235 is below the normalization threshold: the same geometry must
+        keep contour review pending, proving the positive case is gauge-driven."""
+
+        parts, air, report, intake = self.normalized_edge_case(alpha=235, painter=lambda layers, painted: None,
+                                                               tag='dimmed')
+        # Below the normalization threshold the edge columns beyond the painted
+        # backing admit no air; inside the painted strip the backing governs.
+        self.assertFalse(air.get('left', np.zeros((210, 320), bool))[100, 225])
+        self.assertTrue(air.get('left', np.zeros((210, 320), bool))[100, 250])
+        self.assertEqual(report['needs_review'], [])
+
+    def test_original_extract_layer_is_never_boosted_into_the_solid_gauge(self):
+        """An original_extract front uniquely covering alpha 240-254 edge pixels
+        must stay outside the solid gauge, exactly as cleanup never promotes it."""
+
+        # keep baseline: the boosted edge columns admit verified air and the
+        # contour flow completes without review.
+        _, keep_air, keep_report, _ = self.normalized_edge_case(
+            alpha=245, painter=lambda layers, painted: None, tag='extract-keep')
+        self.assertTrue(keep_air['left'][100, 220])
+        self.assertEqual(keep_report['needs_review'], [])
+
+        # original_extract chain through the real production entry, painted backing:
+        # air admission is the boost discriminant — the extract edge columns stay
+        # unreviewed where the keep baseline admits verified air.
+        parts, extract_air, extract_report, _ = self.normalized_edge_case(
+            alpha=245, painter=lambda layers, painted: None, tag='extract-strip',
+            effect_modes={'right': 'original_extract'})
+        manifest = json.loads((parts / 'parts.json').read_text())
+        modes = {part['name']: part.get('effect_mode') for part in manifest['parts']}
+        self.assertEqual(modes['right'], 'original_extract')
+        self.assertEqual(modes['left'], 'keep')
+        # The extract texture is never promoted: its alpha-245 edge bytes survive cleanup.
+        from src.gates.review_binding import read_evidence_rgba
+        right = next(part for part in manifest['parts'] if part['name'] == 'right')
+        _, _, texture = read_evidence_rgba(right['canvasLayer']['image'], right['canvasLayer']['sha256'],
+                                           (320, 210), root=self.root)
+        self.assertEqual(int(texture[100, 220, 3]), 245)
+        self.assertFalse(extract_air.get('left', np.zeros((210, 320), bool))[100, 225])
+        self.assertTrue(extract_air['left'][100, 250])
+        self.assertEqual(extract_report['needs_review'], [])
+
+        # original_extract chain without painted backing: never boosted, and the
+        # contour protection keeps its needs_review instead of fabricating air.
+        parts, bare_air, bare_report, _ = self.normalized_edge_case(
+            alpha=245, painter=lambda layers, painted: None, tag='extract-bare',
+            paint_backing=False, effect_modes={'right': 'original_extract'})
+        self.assertFalse(bare_air.get('left', np.zeros((210, 320), bool)).any())
+        self.assertEqual(len(bare_report['needs_review']), 1)
+
+    def normalized_edge_case(self, *, alpha, painter, paint_backing=True, tag='positive',
+                             effect_modes=None):
+        """Replay the occluded backing fixture with the front right band at the
+        requested edge alpha, byte-identically across the layer stack and source."""
+        directory = self.root / ('norm-edge-' + tag + '-' + str(alpha))
+        directory.mkdir()
+        sets = {k: v.copy() for k, v in self.sets.items()}
+        rows = np.s_[20:187, 211:239]
+        band = sets['right'][rows]
+        band[band[..., 3] > 0, 3] = alpha
+        sets['right'][rows] = band
+        # Rebuild the source bottom-to-top; interior rows of the right rectangle
+        # now read alpha at the requested edge value in every artifact.
+        original = np.zeros_like(self.original)
+        for pixels in (sets['other'], sets['left'], sets['right']):
+            mask = pixels[..., 3] > 0
+            original[mask] = pixels[mask]
+        source = directory / 'edge-source.png'
+        Image.fromarray(original).save(source)
+        parts, intake = self.prepare_edge_parts(directory, source, original, sets, painter,
+                                                paint_backing=paint_backing, tag=tag,
+                                                effect_modes=effect_modes)
+        material = json.loads((parts / 'parts.json').read_text())
+        from src.pipeline.contour_backing import _verified_canvas_air
+        air = _verified_canvas_air(material, self.root, intake)
+        contact = {('left', 'right'): {'relative_travel_px': 40.}}
+        _, report = prepare_contour_backing(parts, {'right': 40.}, directory / ('contour-' + tag),
+                                            evidence_root=self.root, contact_travel=contact,
+                                            source_parts_dir=intake)
+        return parts, air, report, intake
+
+    def prepare_edge_parts(self, directory, source, original, sets, painter, *, paint_backing, tag,
+                           effect_modes=None):
+        """Build a standalone ownership chain for the edge-alpha fixtures:
+        import layers from the rebuilt source, register the backing edit and
+        paint it byte-identically into the rear texture."""
+        evidence = self.root / ('norm-child-' + tag) / 'verified'
+        root_report, root_layers = self.import_fixture(
+            'norm-root-' + tag, 'source', source,
+            {'other': sets['other'], 'body': sets['left'] | sets['right']}, working=source)
+        body_source = self.root / ('norm-root-' + tag) / 'verified' / 'canvas-originals' / 'body.png'
+        child_report, children = self.import_fixture(
+            'norm-child-' + tag, 'body', body_source,
+            {'left': sets['left'], 'right': sets['right']}, root_report, working=source)
+        for row in root_layers + children:
+            assert row['status'] == 'aligned_pending_review', row
+        specs = {}
+        for row in root_layers + children:
+            specs[row['node_id']] = {
+                'node_id': row['node_id'], 'piece': None if row['node_id'] == 'body' else row['node_id'],
+                'registration': {'method': 'features', 'transform': row['transform'],
+                                 'residual_px': row['registration']['median_residual_px']},
+            }
+        recipe = dict(version=1, source_sha256=sha(source),
+            root=dict(report=str(root_report), sha256=sha(root_report)),
+            subsplit=dict(report=str(child_report), sha256=sha(child_report)),
+            root_order=[specs[n] for n in ('other', 'body')],
+            child_order=[specs[n] for n in ('left', 'right')])
+
+        input_path = evidence / 'edge-edit-input.png'
+        input_path.write_bytes(source.read_bytes())
+        output_path = evidence / 'edge-edit-output.png'
+        backing = np.s_[18:189, 200:240]
+        edit = original.copy()
+        edit[backing] = [200, 30, 200, 255]
+        Image.fromarray(edit).save(output_path)
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+        receipt = evidence / 'edge-edit-receipt.json'
+        left_png = self.root / ('norm-child-' + tag) / 'verified' / 'canvas-originals' / 'left.png'
+        receipt.write_text(json.dumps(dict(version=1, operation='occluded-backing', purpose='left',
+            canvas_scene='fixture-scene', task_id='edge-edit-' + tag, input_node_id='edge-input',
+            node_id='edge-output', parents=[['left', sha(left_png), 'norm-child-' + tag]],
+            input=ref(input_path), output=ref(output_path), crop_bbox=[0, 0, 320, 210])))
+        from src.pipeline.canvas_edit_patch import estimate_edit_foreground_alpha, register_edit_to_source
+        aligned, metrics = register_edit_to_source(np.array(Image.open(output_path).convert('RGBA')), original)
+        safe = np.zeros(original.shape[:2], np.uint8)
+        safe[backing] = 255
+        mask = evidence / 'edge-edit-mask.png'
+        Image.fromarray(safe).save(mask)
+        recipe['occluded_backing'] = {'left': dict(receipt=ref(receipt), mask=ref(mask),
+            registration=dict(method='sift_affine', residual_px=metrics['median_residual_px']))}
+        opacity, _ = estimate_edit_foreground_alpha(aligned, np.zeros_like(original), original, safe == 255)
+        patch = aligned.copy()
+        patch[~((safe == 255) & (opacity == 255))] = 0
+
+        arrays = {k: v.copy() for k, v in sets.items()}
+        if paint_backing:
+            painted = arrays['left'].copy()
+            # Production pastes backing only beneath strict alpha==255 occlusion;
+            # the normalized gauge then widens reviewed air over lifted edge rows
+            # whose backing was never painted, exactly like the production leak.
+            covered = (patch[..., 3] > 0) & (arrays['right'][..., 3] == 255)
+            painted[covered] = patch[covered]
+            arrays['left'] = painted
+            painter(arrays, painted)
+        else:
+            painter(arrays, arrays['left'])
+
+        maps = np.zeros(original.shape[:2], np.uint8)
+        for i, pixels in enumerate(arrays.values(), 1):
+            maps[pixels[..., 3] > 0] = i
+        owner_path = evidence / ('owner-' + tag + '.png')
+        Image.fromarray(maps).save(owner_path)
+        recipe['owner_map'] = dict(file=str(owner_path), sha256=sha(owner_path))
+        recipe_path = evidence / ('recipe-' + tag + '.json')
+        recipe_path.write_text(json.dumps(recipe))
+        manifest = dict(version=1, material_mode='canvas_layers', image_size=[320, 210],
+                        source_image=str(source), source_sha256=sha(source), pieces=[])
+        # Production intakes never carry normalization: cleanup derives and
+        # records it into the prepared material; contour reverification then
+        # reproduces the texture gauge from the raw intake bytes.
+        plan = dict(general_rig=True, modules=[])
+        for i, (name, pixels) in enumerate(arrays.items(), 1):
+            path = directory / (tag + '-' + name + '.png')
+            Image.fromarray(pixels).save(path)
+            provenance = dict(operation='canvas-source-attribution', source_asset_sha256=sha(source),
+                result_asset_sha256=sha(path), ownership=dict(file=str(recipe_path), sha256=sha(recipe_path)))
+            manifest['pieces'].append(dict(id=name, module_id=name, kind='rigid', parent=None,
+                pivot=[20., 20.], draw_order=i, image=str(path), sha256=sha(path), provenance=provenance))
+            module = dict(id=name, role='ground')
+            if effect_modes and name in effect_modes:
+                module['effect_mode'] = effect_modes[name]
+            plan['modules'].append(module)
+        parts = directory / ('parts-' + tag)
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=self.root)
+        prepared, _, result = prepare_canvas_parts(parts, plan, directory / ('prepared-' + tag),
+                                                   evidence_root=self.root)
+        self.assertTrue(result['material_source_policy']['passed'])
+        return prepared, parts
+
     def test_shallow_canvas_backing_keeps_contour_needs_review(self):
         def shallow(layers, painted):
             painted[:, 208:] = layers['left'][:, 208:]

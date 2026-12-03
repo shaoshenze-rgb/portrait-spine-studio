@@ -246,6 +246,17 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
                     drift_margins[name] = max(drift_margins.get(name, 0.), float(distance[mask].min()) - 1.)
     bones = [{'name': 'root', 'pos': [w/2., float(h)], 'role': 'root'}]
     chains, skin, projection, centerline_warnings = {}, {}, [], []
+    from .module_rig import soft_parent_chain_bone
+    chain_pts_px = {}
+    module_index = {m['id']: m for m in modules}
+    smoothed_pts = {}
+    for m in modules:
+        if m['motion_type'] == 'soft':
+            pts = [point(p) for p in m['centerline']]
+            pts, _kink = smooth_sharp_centerline(pts)
+            smoothed_pts[m['id']] = pts
+            from .build_rig import resample_polyline
+            chain_pts_px[m['id']] = resample_polyline(pts, len(pts) - 1)
     for m in modules:
         mid, driver = m['id'], _bone(m['id']); pos = point(m['pivot']); soft = []
         category = classify_part(m['role'], m['motion_type'])
@@ -256,7 +267,11 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         if edges:
             pos = [0. if 'left' in edges else float(w) if 'right' in edges else pos[0],
                    0. if 'top' in edges else float(h) if 'bottom' in edges else pos[1]]
-        bones.append({'name': driver, 'parent': _bone(m['parent']) if m['parent'] and not edges else 'root',
+        if m['parent'] and not edges:
+            parent_bone = soft_parent_chain_bone(module_index, mid, pos, chain_pts_px=chain_pts_px)
+        else:
+            parent_bone = 'root'
+        bones.append({'name': driver, 'parent': parent_bone,
                       'pos': pos, 'role': m['role']})
         if m['motion_type'] == 'soft' and not (general_rig and category == 'effect'):
             cname = 'bend_'+mid; pts = [point(p) for p in m['centerline']]

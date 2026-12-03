@@ -382,6 +382,7 @@ def materialize_canvas_layer_parts(manifest, out_dir, *, evidence_root):
         records.append((order, rgba[y:y+h, x:x+w].copy(), {
             'name': name, 'moduleId': mid, 'pieceId': name, 'drawOrder': order,
             'kind': kind, 'parent': parent, 'pivot': list(pivot), 'enabled': piece.get('enabled', True),
+            'effect_mode': piece.get('effect_mode', 'keep'),
             'bbox': [x, y, w, h], 'image': 'parts/' + name + '.png',
             'label': piece.get('label'),
             'joints': {}, 'notes': 'Independent Canvas RGBA material; not source ownership',

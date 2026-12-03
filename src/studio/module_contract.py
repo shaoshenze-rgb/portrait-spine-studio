@@ -394,7 +394,17 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
                 raise VisionValidationError("模块父级不存在或构成循环。")
             seen.add(cur)
             if by_id[cur]["motion_type"] == "soft":
-                raise VisionReviewRequired("暂不支持将其他模块挂到弯曲软链上，请明确可验证连接。")
+                # A soft child may ride a soft parent chain bone; rigid,
+                # hardware and static modules must never inherit soft bends.
+                if module["motion_type"] != "soft":
+                    raise VisionReviewRequired("暂不支持将刚性或静态模块挂到弯曲软链上，请明确可验证连接。")
+                if cur == module["parent"]:
+                    if not any(
+                            conn.get("type") == "attachment" and conn.get("a") == cur and conn.get("b") == mid
+                            for conn in result.get("connections") or [] if isinstance(conn, dict)):
+                        raise VisionReviewRequired(mid + " 挂到软链父级需要显式 attachment 连接点。")
+                elif module["motion_type"] == "soft":
+                    raise VisionReviewRequired("软链不能隔着父软链继续向上继承弯曲。")
             if module["motion_type"] == "static" and by_id[cur]["motion_type"] != "static":
                 raise VisionReviewRequired("声明静态的模块不能继承活动父级。")
             cur = by_id[cur]["parent"]

@@ -165,6 +165,20 @@ def _verified_canvas_air(material, root, source_parts_dir):
     recipe = resolve_evidence_path(provenance['ownership']['file'], root=root)
     if recipe.stat().st_size > 2 * 1024 * 1024:
         return {}
+    normalization = material.get('solidAlphaNormalization')
+    prepared_layers = {}
+    from src.gates.review_binding import read_evidence_rgba
+    for part in material['parts']:
+        layer = part['canvasLayer']
+        try:
+            _, _, texture = read_evidence_rgba(layer['image'], layer['sha256'],
+                                               tuple(material['canvas']), root=root)
+        except (ValueError, OSError):
+            continue
+        prepared_layers[part['name']] = {
+            'effect_mode': part.get('effect_mode', 'keep'),
+            'rgba': texture,
+        }
     if source_parts_dir is not None:
         # Cleanup may reattribute tiny visible fragments. Reverify the intake
         # textures before cleanup, retaining only the same active layer stack.
@@ -187,7 +201,8 @@ def _verified_canvas_air(material, root, source_parts_dir):
         raise ValueError('Reviewed air requires a verified attribution stack')
     return verify_canvas_ownership(canvas, source_sha256=material['originalSourceSHA256'],
                                    original=raw, visible_source=source, root=root, cache={}, hashes={},
-                                   native_entries=native)
+                                   native_entries=native, normalization=normalization,
+                                   prepared_layers=prepared_layers)
 
 
 def _exclude_reviewed_air(front_alpha, air_mask, box):
@@ -276,6 +291,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
         manifest['pieces'].append({
             'id': name, 'module_id': rear['moduleId'], 'kind': rear['kind'], 'parent': rear['parent'],
             'pivot': rear['pivot'], 'draw_order': rear['drawOrder'], 'label': rear.get('label'),
+            'effect_mode': rear.get('effect_mode', 'keep'),
             'enabled': rear.get('enabled', True), 'image': path, 'sha256': digest, 'provenance': provenance,
         })
     report = {'patches': patches, 'needs_review': needs_review}

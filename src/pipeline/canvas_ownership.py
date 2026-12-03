@@ -449,9 +449,10 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
 
 
 def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=None, root, cache, hashes,
-                            native_entries=()):
+                            native_entries=(), normalization=None, prepared_layers=None):
     """Require byte-identical visible source pixels and verified, opaque underlap."""
     visible = original if visible_source is None else visible_source
+    raw_artwork = original
     first = entries[0]['canvasLayer']['provenance']
     binding = first['ownership']
     path = resolve_evidence_path(binding['file'], root=root)
@@ -502,6 +503,70 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
     front = np.zeros(original.shape[:2], bool)
     reviewed_backing = {}
     textures = {}
+    boosted = {}
+
+    if normalization is not None:
+        # The contour backing gate reads normalized textures whose edge pixels
+        # at alpha 240-254 may already be lifted to opaque by the deterministic
+        # interior normalization. Ownership must evaluate solidity under the
+        # same gauge: reproduce that boost without trusting edited textures.
+        from .solid_alpha import verify_solid_alpha
+        # `original` is rebound to the parent leaf during PSD verification;
+        # normalization is always recorded against the full raw artwork that
+        # entered this verification.
+        raw_source = raw_artwork
+        normalized_source = verify_solid_alpha(raw_source, source_sha256, normalization, root=root)
+        changed = normalized_source[..., 3] != raw_source[..., 3]
+        if changed.any():
+            pixels = raw_source[changed]
+
+            def boostable(row):
+                # Eligibility mirrors cleanup exactly: enabled keep layers only.
+                # When the caller supplies the verified prepared rows, the
+                # prepared effect_mode is authoritative (intake rows predate
+                # cleanup and cannot know their final effect_mode), and the
+                # boost is additionally constrained to pixels whose prepared
+                # texture is opaque — no forged or missing field can widen it.
+                if not row.get('enabled', True):
+                    return False
+                if prepared_layers is not None:
+                    prepared = prepared_layers.get(row['name'])
+                    if prepared is None:
+                        return False
+                    return prepared.get('effect_mode', 'keep') == 'keep'
+                return row.get('effect_mode', 'keep') == 'keep'
+
+            candidates = []
+            for row in sorted([*native_entries, *entries], key=lambda row: row['drawOrder']):
+                # Match canvas_layer_cleanup exactly: only enabled keep layers
+                # are promoted; missing effect_mode defaults to 'keep'.
+                if not boostable(row):
+                    continue
+                layer = row['canvasLayer']
+                try:
+                    _, _, texture = read_evidence_rgba(layer['image'], layer['sha256'],
+                                                       original.shape[1::-1], root=root)
+                except (ValueError, OSError):
+                    continue
+                candidates.append((row['name'], np.all(texture[changed] == pixels, axis=1)))
+            if candidates:
+                unique = np.count_nonzero([match for _, match in candidates], axis=0) == 1
+                boost_rows = []
+                for row_name, match in candidates:
+                    boost_rows.append((row_name, unique & match))
+                for row in [*native_entries, *entries]:
+                    if not boostable(row):
+                        continue
+                    match = next((boost for row_name, boost in boost_rows if row_name == row['name']), None)
+                    if match is None:
+                        continue
+                    boost = np.zeros(changed.shape, bool)
+                    boost[changed] = match
+                    if prepared_layers is not None:
+                        prepared = prepared_layers.get(row['name'])
+                        if prepared is not None:
+                            boost &= prepared['rgba'][..., 3] == 255
+                    boosted[row['name']] = boost
 
     def merge_air(name, air):
         if not air.any():
@@ -537,7 +602,10 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             front_rgba = textures.get(front_name)
             if front_rgba is None:
                 continue
-            front_mask = masks[front_name] & (front_rgba[..., 3] == 255)
+            front_solid = front_rgba[..., 3] == 255
+            if front_name in boosted:
+                front_solid |= boosted[front_name]
+            front_mask = masks[front_name] & front_solid
             if not front_mask.any():
                 continue
             seam = binary_dilation(mask, iterations=4) & front_mask
@@ -570,7 +638,10 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             if (extra & ~(front & supported)).any():
                 raise ValueError('Canvas pixels are not verified stationary underlap')
         replay[mask] = label
-        front |= mask & (rgba[..., 3] == 255)
+        own_solid = rgba[..., 3] == 255
+        if name in boosted:
+            own_solid |= boosted[name]
+        front |= mask & own_solid
         hashes[str(texture_path)] = texture_sha
     if native_pixels:
         rows = sorted([*native_entries, *entries], key=lambda row: row['drawOrder'])
@@ -584,7 +655,10 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
                               solid & ~native_authored_alpha[row['name']] & (rgba[..., 3] == 0))
             else:
                 rgba = textures[row['name']]
-            solid |= rgba[..., 3] == 255
+            row_solid = rgba[..., 3] == 255
+            if row['name'] in boosted:
+                row_solid |= boosted[row['name']]
+            solid |= row_solid
     with Image.open(owner_path) as im:
         if im.mode != 'L' or not np.array_equal(np.array(im), replay):
             raise ValueError('Canvas ownership map differs from registered masks')

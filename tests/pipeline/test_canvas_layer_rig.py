@@ -893,3 +893,230 @@ class CanvasLayerRigTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class SoftChainParentTests(unittest.TestCase):
+    """Soft modules may ride a soft_bend parent chain; rigid/static may not."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT/'.studio-work', prefix='soft-parent-test-')
+        self.addCleanup(tmp.cleanup); self.root = Path(tmp.name)
+        source = self.root/'original.png'; Image.new('RGBA', (128, 128), (30, 40, 50, 255)).save(source)
+        material = {'version': 1, 'material_mode': 'canvas_layers', 'source_image': str(source),
+                    'source_sha256': sha(source), 'image_size': [128, 128], 'pieces': []}
+        fixtures = [
+            # body rigid torso, head rigid, tail soft chain hanging down, fin soft riding tail
+            ('body', (40, 18, 88, 70), (30, 110, 180, 255), 'rigid', None, [64, 50]),
+            ('head', (52, 8, 76, 30), (150, 100, 90, 255), 'rigid', 'body', [64, 20]),
+            ('tail', (60, 66, 72, 120), (90, 160, 200, 255), 'soft', 'body', [64, 68]),
+            ('fin', (56, 64, 90, 104), (60, 200, 160, 255), 'soft', 'tail', [72, 90]),
+        ]
+        self.entries = {}
+        for i, (name, rect, color, kind, parent, pivot) in enumerate(fixtures):
+            rgba = np.zeros((128, 128, 4), np.uint8); x0, y0, x1, y1 = rect
+            rgba[y0:y1, x0:x1] = color; p = self.root/(name+'.png'); Image.fromarray(rgba).save(p)
+            self.entries[name] = {'id': name, 'module_id': name, 'kind': kind,
+                'parent': parent, 'pivot': pivot, 'draw_order': i,
+                'image': str(p), 'sha256': sha(p), 'provenance': {'operation': 'local-direct-split',
+                    'local_derivation': {'method': 'test_fixture', 'source_sha256': sha(source)},
+                    'source_asset_sha256': sha(source), 'result_asset_sha256': sha(p),
+                    'transform': [[1, 0, 0], [0, 1, 0]]}}
+        self.material = material
+
+    def build_parts(self, kinds=None, pivots=None):
+        material = dict(self.material, pieces=[])
+        kinds = kinds or {}
+        pivots = pivots or {}
+        for name, entry in self.entries.items():
+            piece = dict(entry)
+            if name in kinds:
+                piece['kind'] = kinds[name]
+            if name in pivots:
+                piece['pivot'] = pivots[name]
+            material['pieces'].append(piece)
+        tag = '-'.join(sorted(kinds) + sorted(pivots))
+        parts = self.root/('parts-' + tag if tag else 'parts')
+        materialize_canvas_layer_parts(material, parts, evidence_root=self.root)
+        return parts
+
+    def plan(self, kinds=None):
+        kinds = kinds or {}
+        def kind_of(name): return kinds.get(name, self.entries[name]['kind'])
+        def module(name, role, parent, pivot, centerline=None, motion=None):
+            kind = kind_of(name)
+            row = {'id': name, 'role': role, 'motion_type': kind, 'parent': parent,
+                   'pivot': [pivot[0]/128., pivot[1]/128.], 'confidence': .95,
+                   'motion': motion or ('breath' if parent is None and role == 'torso'
+                                        else 'soft_bend' if kind == 'soft' else 'sway')}
+            if centerline:
+                row['centerline'] = [[x/128., y/128.] for x, y in centerline]
+            return row
+        return {'pose_type': 'airborne', 'anatomy': 'merfolk', 'modules': [
+            module('body', 'torso', None, [64, 50]),
+            module('head', 'head', 'body', [64, 20]),
+            module('tail', 'fish_tail', 'body', [64, 68], centerline=[[64, 68], [64, 86], [64, 104], [64, 118]]),
+            module('fin', 'fin', 'tail', [72, 90], centerline=[[72, 90], [82, 96], [88, 100]])],
+            'connections': [
+                {'id': 'neck', 'type': 'joint', 'a': 'body', 'b': 'head', 'point': [64/128., 20/128.]},
+                {'id': 'tailroot', 'type': 'attachment', 'a': 'body', 'b': 'tail', 'point': [64/128., 68/128.]},
+                {'id': 'finroot', 'type': 'attachment', 'a': 'tail', 'b': 'fin', 'point': [72/128., 90/128.]}]}
+
+    def compile(self, parts, plan, name):
+        return compile_canvas_layer_bindings(parts, plan, self.root/name, evidence_root=self.root)
+
+    def test_soft_child_parents_nearest_chain_bone(self):
+        parts = self.build_parts()
+        spec = self.compile(parts, self.plan(), 'binding-soft')
+        bones = {row['name']: row for row in spec['bones']}
+        # fin pivot (72, 90): tail resampled joints are (64,68),(64,84.67),(64,101.3),(64,118);
+        # joint[1] (64, 84.67) is nearest, so the driver parents bend_tail1.
+        self.assertEqual(bones['module_fin']['parent'], 'bend_tail1')
+        self.assertEqual(bones['module_tail']['parent'], 'module_body')
+        tail_links = next(m for m in spec['moduleContract']['modules'] if m['id'] == 'tail')['softBones']
+        self.assertIn(bones['module_fin']['parent'], tail_links)
+
+    def test_soft_chain_parent_builds_valid_rig(self):
+        parts = self.build_parts()
+        spec = self.compile(parts, self.plan(), 'binding-rig')
+        report = build_rig(parts, spec, self.root/'rig', preset='agile_full', gain=1.)
+        self.assertTrue((self.root/'rig'/'rig-build-report.json').is_file())
+        renderer = SpineRenderer(self.root/'rig')
+        frame = renderer.frame(0.)
+        self.assertEqual(frame.shape[:2], (128, 128))
+        # fin must follow the animated tail chain: its pixels move over time
+        fin_mask = np.array(Image.open(self.root/'fin.png').convert('RGBA'))[..., 3] > 0
+        first = renderer.frame(0.)
+        later = renderer.frame(2.)
+        self.assertFalse(np.array_equal(first, later))
+
+    def test_soft_child_root_joint_parents_driver_bone(self):
+        # fin pivot exactly at the tail root joint -> parent is the tail driver,
+        # not a chain link.
+        plan = self.plan()
+        fin = next(m for m in plan['modules'] if m['id'] == 'fin')
+        fin['pivot'] = [64/128., 68/128.]
+        fin['centerline'] = [[64/128., 68/128.], [74/128., 76/128.], [80/128., 84/128.]]
+        conn = next(c for c in plan['connections'] if c['id'] == 'finroot')
+        conn['point'] = [64/128., 68/128.]
+        parts = self.build_parts(pivots={'fin': [64., 68.]})
+        spec = self.compile(parts, plan, 'binding-rootjoint')
+        bones = {row['name']: row for row in spec['bones']}
+        self.assertEqual(bones['module_fin']['parent'], 'module_tail')
+
+    def test_soft_chain_contact_point_beyond_tolerance_rejected(self):
+        # Reshape the fin into an L whose thin tip reaches x<=55: the pivot
+        # (53, 90) stays inside the fin mask yet is 7px left of the tail edge
+        # at x=60, beyond the 6px placement tolerance for this small canvas.
+        fin_entry = self.entries['fin']
+        rgba = np.zeros((128, 128, 4), np.uint8)
+        rgba[68:102, 66:90] = (60, 200, 160, 255)
+        rgba[88:93, 52:72] = (60, 200, 160, 255)
+        fin_image = self.root/'fin-offset.png'
+        Image.fromarray(rgba).save(fin_image)
+        fin_entry['image'] = str(fin_image)
+        fin_entry['sha256'] = sha(fin_image)
+        fin_entry['provenance']['result_asset_sha256'] = sha(fin_image)
+        parts = self.build_parts(pivots={'fin': [53., 90.]})
+        plan = self.plan()
+        fin = next(m for m in plan['modules'] if m['id'] == 'fin')
+        fin['pivot'] = [53/128., 90/128.]
+        fin['centerline'] = [[53/128., 90/128.], [64/128., 96/128.], [72/128., 100/128.]]
+        conn = next(c for c in plan['connections'] if c['id'] == 'finroot')
+        conn['point'] = [53/128., 90/128.]
+        with self.assertRaises(Exception) as ctx:
+            self.compile(parts, plan, 'binding-offset-contact')
+        self.assertIn('finroot', str(ctx.exception))
+
+    @staticmethod
+    def _chain_contract(kind):
+        import hashlib as _hashlib
+
+        from tests.pipeline.test_complete_modules import fixture
+
+        image = ROOT / '.studio-work' / ('soft-chain-' + kind + '.png')
+        contract = fixture(image)
+        cape = next(m for m in contract['modules'] if m['id'] == 'cape')
+        rider = copy.deepcopy(cape)
+        rider['id'] = 'rider'
+        rider['parent'] = 'cape'
+        rider['pieces'] = []
+        for piece in cape['pieces']:
+            clone = copy.deepcopy(piece)
+            clone['id'] = 'rider_' + clone['id']
+            clone['draw_order'] = clone['draw_order'] + 60
+            rider['pieces'].append(clone)
+        contract['modules'].append(rider)
+        contract['connections'].append({'id': 'riderroot', 'type': 'attachment',
+                                        'a': 'cape', 'b': 'rider', 'point': list(rider['pivot'])})
+        return contract, rider
+
+    def _validate_chain_contract(self, kind, mutate=None):
+        from src.studio.module_contract import validate_module_contract
+
+        contract, rider = self._chain_contract(kind)
+        if mutate:
+            mutate(contract, rider)
+        return validate_module_contract(contract, input_sha256=contract['input_sha256'],
+                                        image_size=(128, 160), material_mode='canvas_layers')
+
+    def test_contract_rejects_rigid_and_weapon_on_soft_chain(self):
+        from src.studio.vision_schema import VisionReviewRequired
+
+        def rigid(rider, contract):
+            rider['motion_type'] = 'rigid'
+            rider['motion'] = 'sway'
+            rider.pop('centerline', None)
+        with self.assertRaises(VisionReviewRequired):
+            self._validate_chain_contract('rigid', mutate=lambda contract, rider: rigid(rider, contract))
+
+        def weapon(contract, rider):
+            rider['motion_type'] = 'rigid'
+            rider['motion'] = 'follow'
+            rider['role'] = 'weapon'
+            rider.pop('centerline', None)
+        with self.assertRaises(VisionReviewRequired):
+            self._validate_chain_contract('weapon', mutate=weapon)
+
+    def test_contract_accepts_soft_rider_with_attachment(self):
+        result = self._validate_chain_contract('soft')
+        self.assertTrue(any(m['id'] == 'rider' for m in result['modules']))
+
+    def test_contract_rejects_soft_chain_cycle(self):
+        from src.studio.vision_schema import VisionValidationError
+
+        def cyclic(contract, rider):
+            rider['parent'] = 'cape'
+            cape = next(m for m in contract['modules'] if m['id'] == 'cape')
+            cape['parent'] = 'rider'
+        with self.assertRaises(VisionValidationError):
+            self._validate_chain_contract('cycle', mutate=cyclic)
+
+    def test_rigid_child_of_soft_chain_rejected(self):
+        parts = self.build_parts(kinds={'fin': 'rigid'})
+        plan = self.plan(kinds={'fin': 'rigid'})
+        fin = next(m for m in plan['modules'] if m['id'] == 'fin')
+        fin['motion'] = 'sway'
+        fin.pop('centerline', None)
+        with self.assertRaises(Exception) as ctx:
+            self.compile(parts, plan, 'binding-rigid')
+        self.assertIn('软链', str(ctx.exception))
+
+    def test_soft_child_without_attachment_rejected(self):
+        parts = self.build_parts()
+        plan = self.plan()
+        conn = next(c for c in plan['connections'] if c['id'] == 'finroot')
+        conn['type'] = 'joint'
+        with self.assertRaises(Exception) as ctx:
+            self.compile(parts, plan, 'binding-noattach')
+        self.assertIn('attachment', str(ctx.exception))
+
+    def test_static_child_of_soft_chain_rejected(self):
+        from src.studio.vision_schema import VisionReviewRequired
+
+        def make_static(contract, rider):
+            rider['motion_type'] = 'static'
+            rider['motion'] = 'static'
+            rider['static_reason'] = 'test fixture'
+            rider.pop('centerline', None)
+        with self.assertRaises(VisionReviewRequired):
+            self._validate_chain_contract('static', mutate=make_static)
