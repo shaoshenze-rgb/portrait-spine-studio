@@ -154,7 +154,35 @@ def _expand_ownership(owner, missing):
     return padded[1:-1, 1:-1].copy()
 
 
-def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None):
+def _psd_structural_gaps(outside, domain, source_alpha, distance, limit):
+    """Keep distant PSD residue attributable without treating it as missing structure."""
+    from scipy.ndimage import find_objects, label
+
+    effective = domain & (source_alpha > 15)
+    gaps = outside & effective
+    count = np.count_nonzero(gaps)
+    if not count or count > 512 or count * 2000 > np.count_nonzero(effective):
+        return gaps
+    connectivity = np.ones((3, 3), dtype=np.int8)
+    components, _ = label(gaps, structure=connectivity)
+    solid_components = []
+    for component, box in enumerate(find_objects(components), 1):
+        if any(axis.stop - axis.start > 64 for axis in box):
+            return gaps
+        solid = (components[box] == component) & (source_alpha[box] >= 180)
+        if np.count_nonzero(solid) > 32:
+            solid_components.append((box, solid))
+    if solid_components:
+        full_components, _ = label(effective, structure=connectivity)
+        supported = set(np.unique(full_components[effective & (distance <= limit)]))
+        for box, solid in solid_components:
+            if not supported.issuperset(np.unique(full_components[box][solid])):
+                return gaps
+    return np.zeros_like(gaps)
+
+
+def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None, source_alpha=None,
+            allow_psd_micro_speck=False):
     from scipy.ndimage import binary_dilation, distance_transform_edt
 
     owner = np.zeros(domain.shape, dtype=np.uint8)
@@ -188,6 +216,8 @@ def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None):
                 take = unique & eligible
                 neighboring_pieces[piece][0][take] = True
                 outside[take] = missing[take] = False
+    if allow_psd_micro_speck and outside.any():
+        outside = _psd_structural_gaps(outside, domain, source_alpha, distance, limit)
     if outside.any():
         raise ValueError('Canvas attribution leaves a gap beyond the supported neighborhood '
                          f'({int(np.count_nonzero(outside))} px; '
@@ -211,6 +241,8 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
     alpha, masks, supports = {}, {}, {}
     pending = original[..., 3] > 0 if ownership_domain is None else ownership_domain
     crop = evidence.get('psd_parent', {}).get('input_crop')
+    allow_psd_micro_speck = (parent_owned is not None
+                            and evidence.get('psd_parent', {}).get('mode') == 'partition')
     crop_slice = None
     intake_source, intake_sha = original, source_sha256
     intake_offset = (0, 0)
@@ -261,7 +293,8 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
         _check_foreground_order(pending, nodes, alpha, original)
         owners = _assign(pending, nodes, alpha, threshold,
                          neighboring_pieces={name: (mask, supports[name]) for name, mask in masks.items()}
-                         if depth == 2 else None)
+                         if depth == 2 else None, source_alpha=original[..., 3],
+                         allow_psd_micro_speck=allow_psd_micro_speck)
         unresolved = [i for i, node in enumerate(nodes, 1) if node.get('piece') is None]
         if len(unresolved) != int(depth < len(groups) - 1):
             raise ValueError('Canvas parent cannot also own subsplit pixels')

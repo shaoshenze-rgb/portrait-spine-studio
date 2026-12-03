@@ -811,6 +811,56 @@ class CanvasOwnershipTests(unittest.TestCase):
         np.testing.assert_array_equal(owner[4:6, 7:9], 2)
         np.testing.assert_array_equal(owner > 0, domain)
 
+    def test_psd_residue_is_attributed_without_changing_rest_pixels(self):
+        from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba
+        from src.pipeline.canvas_ownership import _assign
+
+        original = np.zeros((1200, 1200, 4), np.uint8)
+        original[:, :1100] = [40, 90, 130, 255]
+        registered = original.copy()
+        # The 37.5 px radius reaches through x=1136. The solid stroke crosses it.
+        original[100:118, 1136:1160] = [87, 21, 135, 255]
+        original[200:206, 1160:1170] = [62, 76, 88, 16]
+        original[200:204, 1160:1168, 3] = 180
+        original[300:400, 1160:1190] = [120, 90, 40, 5]
+        source_alpha = original[..., 3]
+        domain = source_alpha > 0
+        args = (domain, [{'node_id': 'part'}], {'part': registered}, 16)
+        owners = _assign(*args, source_alpha=source_alpha, allow_psd_micro_speck=True)
+        np.testing.assert_array_equal(owners > 0, domain)
+        replay = np.where((owners == 1)[..., None], original, 0)
+        diff = compare_premultiplied_rgba(premultiply_rgba(replay), premultiply_rgba(original))
+        self.assertEqual(diff['pixelsOver2'], 0)
+        self.assertEqual(diff['maxRGBA'], 0)
+        # Supplying alpha alone must not change ordinary Canvas or raw-leaf behavior.
+        with self.assertRaisesRegex(ValueError, 'beyond the supported neighborhood'):
+            _assign(*args, source_alpha=source_alpha)
+
+    def test_psd_residue_rejects_structural_gaps(self):
+        from src.pipeline.canvas_ownership import _assign
+
+        cases = [
+            ('pixel budget', 1100, np.s_[10:29, 1150:1177], 60),
+            ('fraction budget', 400, np.s_[10:25, 450:470], 60),
+            ('long strip', 1100, np.s_[10:75, 1150:1152], 60),
+            ('detached opaque island', 1100, np.s_[10:16, 1150:1156], 180),
+            ('diagonal opaque stroke', 1100, (np.arange(10, 50), np.arange(1150, 1190)), 255),
+        ]
+        for name, support_width, patch, opacity in cases:
+            with self.subTest(name=name):
+                source_alpha = np.zeros((1200, 1200), np.uint8)
+                source_alpha[:, :support_width] = 255
+                registered = np.zeros((*source_alpha.shape, 4), np.uint8)
+                registered[..., 3] = source_alpha
+                source_alpha[patch] = opacity
+                # A path of low-alpha pixels cannot give a detached opaque piece support.
+                if name == 'detached opaque island':
+                    source_alpha[10, 1135:1150] = 5
+                    source_alpha[10, 1135] = 16
+                with self.assertRaisesRegex(ValueError, 'beyond the supported neighborhood'):
+                    _assign(source_alpha > 0, [{'node_id': 'part'}], {'part': registered}, 16,
+                            source_alpha=source_alpha, allow_psd_micro_speck=True)
+
     def test_equidistant_assignment_favors_later_layer(self):
         from src.pipeline.canvas_ownership import _assign
 
