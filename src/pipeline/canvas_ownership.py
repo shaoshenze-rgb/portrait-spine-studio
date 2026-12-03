@@ -453,6 +453,7 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
     """Require byte-identical visible source pixels and verified, opaque underlap."""
     visible = original if visible_source is None else visible_source
     raw_artwork = original
+    artwork_sha256 = source_sha256
     first = entries[0]['canvasLayer']['provenance']
     binding = first['ownership']
     path = resolve_evidence_path(binding['file'], root=root)
@@ -515,7 +516,7 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         # normalization is always recorded against the full raw artwork that
         # entered this verification.
         raw_source = raw_artwork
-        normalized_source = verify_solid_alpha(raw_source, source_sha256, normalization, root=root)
+        normalized_source = verify_solid_alpha(raw_source, artwork_sha256, normalization, root=root)
         changed = normalized_source[..., 3] != raw_source[..., 3]
         if changed.any():
             pixels = raw_source[changed]

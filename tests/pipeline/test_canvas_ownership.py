@@ -253,6 +253,82 @@ class CanvasOwnershipTests(unittest.TestCase):
     def test_mixed_psd_partition_marks_artist_blank_backing_as_reviewed(self):
         self.check_mixed_psd_partition(hole=True)
 
+    def test_mixed_psd_partition_normalization_verifies_against_artwork_digest(self):
+        """The normalization record is produced against the full artwork digest;
+        rebinding source_sha256 to the parent leaf during PSD verification must
+        not make that record impossible to reproduce."""
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        from src.pipeline.solid_alpha import normalize_solid_interior_alpha, write_normalization
+
+        directory = self.root / 'norm-psd-artwork'
+        directory.mkdir()
+        parent = self.sets['left'] | self.sets['right']
+        native_layer = self.sets['other']
+        psd = PSDImage.new('RGBA', (320, 210), color=(0, 0, 0, 0))
+        PixelLayer.frompil(Image.fromarray(native_layer), psd, name='Native')
+        PixelLayer.frompil(Image.fromarray(parent), psd, name='Combined')
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+        visible = self.original.copy()
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        original_path = directory / 'matted.png'
+        Image.fromarray(visible).save(original_path)
+        parent_path = directory / 'parent.png'
+        Image.fromarray(parent).save(parent_path)
+        report, layers = self.import_fixture('norm-psd-split', 'artist-combined', parent_path,
+            {name: self.sets[name] for name in ('left', 'right')}, working=parent_path)
+        domain = np.zeros(visible.shape[:2], np.uint8)
+        domain[self.sets['left'][..., 3] > 0] = 1
+        domain[self.sets['right'][..., 3] > 0] = 2
+        recipe_path = report.parent / 'ownership.json'
+        recipe = dict(version=1, source_sha256=sha(parent_path),
+            root=dict(report=str(report), sha256=sha(report)),
+            root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'],
+                residual_px=row['registration']['median_residual_px'])) for row in layers],
+            psd_parent=dict(mode='partition', psd=ref(psd_path),
+                            layer=dict(index=1, path='Root / Combined'), image=ref(parent_path)))
+        owner_png = report.parent / 'owner.png'
+        Image.fromarray(domain).save(owner_png)
+        recipe['owner_map'] = ref(owner_png)
+        recipe_path.write_text(json.dumps(recipe))
+        rows = []
+        for order, name in enumerate(('native', 'left', 'right')):
+            if name == 'native':
+                rgba = native_layer
+            else:
+                rgba = self.sets[name]
+            path = directory / (name + '.png')
+            Image.fromarray(rgba).save(path)
+            provenance = dict(operation='canvas-source-attribution',
+                              source_asset_sha256=sha(original_path), result_asset_sha256=sha(path),
+                              ownership=ref(recipe_path))
+            if name == 'native':
+                provenance.update(operation='psd-native-layer', psd_indices=[0],
+                                  psd_paths=['Root / Native'])
+            rows.append(dict(name=name, drawOrder=order,
+                             canvasLayer=dict(image=str(path), sha256=sha(path), provenance=provenance)))
+
+        normalized = normalize_solid_interior_alpha(visible)
+        record = write_normalization(visible, normalized, sha(original_path),
+                                     directory / 'normalized.png')
+        from src.pipeline.canvas_ownership import verify_canvas_ownership
+        air = verify_canvas_ownership(rows[1:], source_sha256=sha(original_path), original=visible,
+                                      root=self.root, cache={}, hashes={}, native_entries=rows[:1],
+                                      normalization=record)
+        self.assertIsInstance(air, dict)
+
+        # A record produced against a different digest must still be rejected.
+        bad = dict(record, raw_source_sha256='0' * 64)
+        with self.assertRaises(ValueError):
+            verify_canvas_ownership(rows[1:], source_sha256=sha(original_path), original=visible,
+                                    root=self.root, cache={}, hashes={}, native_entries=rows[:1],
+                                    normalization=bad)
+
     def check_mixed_psd_partition(self, *, cropped=False, hole=False):
         from psd_tools import PSDImage
         from psd_tools.api.layers import PixelLayer
