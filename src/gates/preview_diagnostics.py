@@ -756,17 +756,28 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
     interior = np.asarray(Image.fromarray(initial).filter(ImageFilter.MinFilter(5))) > 180
     reference = np.zeros((*interior.shape, 4), np.uint8)
     reference[..., 3] = interior * 255
+    # Pre-existing enclosed holes/slits of the rest artwork move with their owner
+    # part. Recognize their rigid-followed copy exactly as inspect_exposure_stress
+    # does, so only genuinely new tears count as gaps; expansion beyond the
+    # old-hole footprint still remains in the missing mask.
+    rest_holes_mask, rest_holes_labels = _interior_transparency(initial)
+    rest_hole_records = _hole_records(rest_holes_mask, rest_holes_labels)
+    max_hole_shift = max(3, round(min(initial.shape) * .18))
     for index, t in enumerate(times):
         if t == 0.:
             continue
         alpha = Image.fromarray(frames[t][..., 3]).resize(size)
-        enclosed, _ = _interior_transparency(alpha)
+        enclosed, spans = _interior_transparency(alpha)
         # A closing silhouette can enclose pre-existing exterior air. Only
         # transparent pixels that replace solid rest interior are candidates.
         missing = enclosed & interior
         if not missing.any():
             continue
         missing = _rigid_voids(renderer, groups, index, t, base[..., 3], missing)
+        followed = _followed_rest_holes(rest_hole_records, enclosed, spans, max_shift=max_hole_shift)
+        missing &= ~followed
+        if not missing.any():
+            continue
         current = np.zeros_like(reference)
         current[..., 3] = np.where(missing, 0, 255)
         regions = check_missing_original_regions(reference, current, min_area=4)

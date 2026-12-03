@@ -200,6 +200,45 @@ class DynamicChecksTests(unittest.TestCase):
             self.assertIs(general_rig_review_gates(
                 {'dynamic_checks': report, 'cleanup': {}}, grip_failures=[])['no_gaps'], False)
 
+    def test_preexisting_enclosed_hole_that_moves_is_not_a_new_gap(self):
+        class Renderer:
+            build_report = {'moduleContract': {'modules': []}}
+
+            def pose(self, time):
+                pass
+
+        base = np.zeros((176, 200, 4), np.uint8)
+        base[20:156, 20:180] = 255
+        base[60:110, 80:120] = 0  # authored enclosed slit inside the solid art
+        moved = np.zeros_like(base)
+        moved[20:156, 34:194] = 255
+        moved[60:110, 94:134] = 0  # same slit, carried with the texture
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]/'.studio-work') as tmp:
+            report = inspect_dynamic(Renderer(), {0.: base, .5: moved}, base, tmp)
+            self.assertEqual(report['new_gap']['area_px'], 0)
+            self.assertIs(general_rig_review_gates(
+                {'dynamic_checks': report, 'cleanup': {}}, grip_failures=[])['no_gaps'], None)
+
+    def test_new_tear_into_solid_art_is_still_reported_beside_followed_holes(self):
+        class Renderer:
+            build_report = {'moduleContract': {'modules': []}}
+
+            def pose(self, time):
+                pass
+
+        base = np.zeros((176, 200, 4), np.uint8)
+        base[20:156, 20:180] = 255
+        base[60:110, 80:120] = 0  # authored enclosed slit inside the solid art
+        torn = np.zeros_like(base)
+        torn[20:156, 34:194] = 255
+        torn[60:110, 94:134] = 0  # same slit, carried with the texture
+        torn[120:150, 60:90] = 0   # plus a brand-new tear ripped into solid art
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]/'.studio-work') as tmp:
+            report = inspect_dynamic(Renderer(), {0.: base, .5: torn}, base, tmp)
+            self.assertGreater(report['new_gap']['area_px'], 0)
+            self.assertIs(general_rig_review_gates(
+                {'dynamic_checks': report, 'cleanup': {}}, grip_failures=[])['no_gaps'], False)
+
     def test_scans_both_soft_and_local_rigid_edges_without_role_or_coordinates(self):
         class Renderer:
             build_report={'moduleContract':{'modules':[]}}
