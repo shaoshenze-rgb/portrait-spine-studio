@@ -52,6 +52,7 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
   - 不要把 `scripts/psd_split_parts.py` 产出的旧 `local-direct-split` 清单直接当作 `psd-native-layer`——它不带 `ownership.json`，不会进 `verified_psd_native_layers`。
   - 零画布整栈必须提供一份 `ownership.json`：含 `source_sha256`、`psd_parent: {mode: "partition", psd: {file, sha256}}`（`psd` 为嵌套对象），**不含** Canvas `layer`/`image` 字段。
   - `material.json` 全部件均声明 `operation: "psd-native-layer"`、`psd_indices`、`psd_paths`、`source_asset_sha256`、`result_asset_sha256` 及指向同一 `ownership.json` 的 `ownership` 绑定；同叶切分子件保持 `drawOrder` 连续相邻且共享相同 `psd_indices`/`psd_paths`，从而进入 `verified_psd_native_layers` 并通过完整密码学重放验真。
+- **干净前景导出与预乘缩放**：有画师原 PSD 时，在调用 `prepare` 前直接隐藏背景层由 PSD 合成导出透明前景，不沿用自动抠图留有封闭负空间漏底的旧 PNG；超 4K 原图须在送入 `prepare` 前先按预乘 alpha 缩放到工作尺寸（长边 ≤4096 且宽、高均为偶数），确保 `prepare` 阶段 `resized=false`（不触发 `src/pipeline/preprocess.py` 的 straight-RGBA 二次缩放），从源头避免半透明边缘溢色。
 - **装饰花边共链**：紧贴覆盖在宿主软体上的装饰花边/包边/内衬（如腰鳍花边、衣边绣纹）**不另起独立 `soft_bend` 模块**——另起独立链条必然撕裂宿主。保留各花边自身的 PSD `drawOrder` 与不交子件验真，按原始掩码最大重叠实测归入对应宿主软体同一模块，共用同一条骨骼链（引擎原生支持同模块多 piece），撕裂直接归零。
 - **姿态、武器、软链与特效挂接**：
   - 站姿双腿 IK、单块下身与浮空姿态统一放行非刚体 `torso` 呼吸/浮空；手握刚体武器统一 `motion="sway"` + `grip` 接触，落在 1.0°–2.0° 安全通道（低于 1.0° 不过 `motion_floor.weapon`，高于 2.0° 撞刚体红线）。
@@ -60,6 +61,7 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
   - 贴画布四边的边缘特效必须解除宿主、锁根保边，不露切边。
   - 所有 `soft_bend` 中心线起点 `p0` 必须锚在真实掩码/解剖重叠带中心（如披风锚在背部领口中心而非腰外侧），中心线沿真实中轴延伸；锚点错位 100 px 级即制造结构性裂洞，不可用幅度参数代偿。
 - **零手调红线（核心）**：禁止对单张立绘手调多轮小数点 `motion_scale`。统一从干净默认 `motion_scale = 1.0` 起步直接跑 `scripts/canvas_to_spine.py --auto-calibrate`：校准器内置分辨率自适应轮廓补底上限（低分 24 px、4K 上限 48 px）、官网 Carino/Erika/Rehan 健康待机上下限（limbs/soft 既有下限也有上限，半透明超甩鳍叶会被自动收回健康包络）与硬件 ≤2° 保护。自动校准未收敛或未过门禁时，只允许检查真实结构、锚点或归属错误，禁止人工凑小数点。
+- **过门即止，严禁抠微像素**：门禁本身已有容差（如静帧 8 位预乘 RGBA 最大差 ≤2 且超差为 0、归属与覆盖验真通过、100% 接缝 4K ≤621 px、硬件 ≤2°）。只要校验已经过门，**禁止对几十/几百像素级的边缘微差、未认领碎边或非阻断提示做多轮根因深挖、像素级手修或反复重跑**，立刻进入 `--auto-calibrate` 与出片眼检。真正撞红门时，只排查通用前置步骤（前景漏底、非预乘缩放、锚点或归属错位）；单张连续排查超过 2 轮仍不收敛即停止并登记入待调整清单，绝不在单张微像素上陷入循环。
 - **原画固有结构如实核验**：右腿内侧开衩、鳍尖悬空留白等原画静止帧固有结构随动展宽不属于撕裂；核验时用静帧逐像素比对区分「随动平移的固有开衩」与「实心区新撕裂」，交付时如实说明，不为此削弱门禁也不返工。
 
 ## 自动检查（R7）
