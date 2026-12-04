@@ -74,14 +74,17 @@ def _floor_margin(row, angle_floor, tip_floor, body_height):
     return min(margins) if margins else 1.0
 
 
-def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_ids=frozenset()):
+def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_ids=frozenset(),
+                       prior=None):
     """Pure adjustment rules for one calibration round.
 
     round_state: hardware_violations (from a failed or successful build),
     floor (inspect_motion_floor result or None), needs_review entries,
     contract modules. sway_weapon_ids comes from integrated_sway_weapons()
     on the compiled contract; inspect_motion_floor rows never carry the key.
-    Returns (scales, actions, unresolved, ceiling_exceeded).
+    prior: the previous round's measurements ({mid: scale/angle/tip rows} as
+    recorded by the driver), used to estimate parent-inherited fixed bias in
+    ceiling pressing. Returns (scales, actions, unresolved, ceiling_exceeded).
     """
     sway_weapon_ids = frozenset(sway_weapon_ids)
     modules = {row['id']: row for row in round_state.get('modules', [])}
@@ -240,6 +243,30 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
             # round's fresh measurements instead of compounding presses.
             continue
         factor = CEILING_PRESS_MARGIN * min(over_deg, over_pct)
+        tip = row.get('tip_peak_from_rest_px') or 0.
+        scale_cur = float(modules[mid].get('motion_scale', 1.))
+        if prior:
+            entry = prior.get(mid) or {}
+            use_tip = over_pct < over_deg
+            val_prev = entry.get('tip') if use_tip else entry.get('angle')
+            if val_prev is None and not use_tip:
+                # Earlier rounds recorded only the angle in `value`; keep that
+                # data usable for angle-dominated presses.
+                val_prev = entry.get('value')
+            scale_prev = entry.get('scale')
+            # A module pressed once that still barely exceeds the ceiling is
+            # dominated by parent-inherited sway: the purely proportional
+            # press converges only asymptotically. Model the measurement as
+            # value = bias + own * scale from the last two rounds and solve
+            # for the scale that lands inside the ceiling in one step.
+            if entry.get('pressed') and scale_prev and 0 < scale_cur < scale_prev and val_prev:
+                val_cur = tip if use_tip else angle
+                ceil_val = (ceiling_pct * body_height / 100) if use_tip else ceiling_deg
+                own = (val_prev - val_cur) / (scale_prev - scale_cur)
+                if own > 0.05 * max(val_cur, 1e-6):
+                    target_scale = (CEILING_PRESS_MARGIN * ceil_val - (val_prev - own * scale_prev)) / own
+                    if target_scale > 0:
+                        factor = min(factor, target_scale / scale_cur)
         if factor < 1.0:
             seam_factors[mid] = min(seam_factors.get(mid, 1.0), factor)
             seam_actions.setdefault(mid, []).append({'kind': 'ceiling_press', 'factor': round(factor, 4),
@@ -331,8 +358,18 @@ def calibrate_general_plan(parts_dir, plan, work_dir, *, evidence_root, characte
                 converged = True
                 break
         body_height = _measured_body_height(state['floor']) or spec.get('body_height_px') or 1000
+        prior = None
+        if rounds:
+            last = rounds[-1]
+            prior = {mid: {'scale': last['scales'].get(mid),
+                           'angle': row.get('angle_peak_to_peak_deg'),
+                           'tip': row.get('tip_peak_from_rest_px'),
+                           'pressed': any(action['kind'] == 'ceiling_press'
+                                          for action in (last.get('actions') or {}).get(mid, []))}
+                     for mid, row in (last.get('floor_modules') or {}).items()}
         scales, actions, unresolved, ceiling_exceeded = decide_adjustments(
-            state, policy, limit_px, body_height, sway_weapon_ids=state['sway_weapon_ids'])
+            state, policy, limit_px, body_height, sway_weapon_ids=state['sway_weapon_ids'],
+            prior=prior)
         record['needs_review'] = [{'rear': row.get('rear'), 'front': row.get('front'),
                                    'required_width_px': row.get('required_width_px')}
                                   for row in state['needs_review']]

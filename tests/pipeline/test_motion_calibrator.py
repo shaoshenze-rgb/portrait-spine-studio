@@ -345,6 +345,105 @@ class DecideAdjustmentTests(unittest.TestCase):
         self.assertGreater(scales['arm'], tightest * 0.5)
         self.assertFalse(unresolved)
 
+    def test_bias_aware_ceiling_press_converges_inherited_motion(self):
+        # A child soft module measuring bias + own * scale (parent-inherited
+        # fixed sway) never converges under purely proportional pressing:
+        # each round only removes part of the excess. With two measurement
+        # points the bias-aware press solves the target scale in one step.
+        modules = [module('tail', 'tail', motion_scale=0.318)]
+        rows = [floor_row('tail', 'tail', 8.08, 10.0, True, category='soft', scale=0.318)]
+        # measured = 1.8 + 19.75 * scale  ->  scale 0.318 gives 8.08
+        prior = {'tail': {'scale': 0.448, 'angle': 10.65, 'tip': 100.0, 'pressed': True}}
+        scales, actions, unresolved, ceiling = decide_adjustments(
+            state(modules, floor_modules=rows), POLICY, 48, 1000, prior=prior)
+        kinds = [a['kind'] for a in actions.get('tail', [])]
+        self.assertIn('ceiling_press', kinds)
+        # own = (10.65 - 8.08) / (0.448 - 0.318) = 19.77, bias = 1.80
+        # target_scale = (0.95*6.0 - 1.8) / 19.77 = 0.1972
+        self.assertAlmostEqual(scales['tail'], round((0.95 * 6.0 - 1.8) / 19.7692, 4), places=2)
+        predicted = 1.8 + 19.7692 * scales['tail']
+        self.assertLessEqual(predicted, 6.0 + 1e-6)
+        self.assertGreaterEqual(predicted, 1.9 * 1.08 - 1e-9)
+        self.assertFalse(unresolved)
+
+        # First press without prior measurements stays proportional: the
+        # factor multiplies the module's base scale of 0.318.
+        proportional = 0.318 * 0.95 * 6.0 / 8.08
+        scales, actions, _, _ = decide_adjustments(
+            state(modules, floor_modules=rows), POLICY, 48, 1000)
+        self.assertAlmostEqual(scales['tail'], round(proportional, 4), places=3)
+
+        # Degenerate estimates (own <= 0) fall back to proportional pressing
+        # instead of dividing by noise.
+        bad_prior = {'tail': {'scale': 0.448, 'value': 8.08, 'pressed': True}}
+        scales, actions, _, _ = decide_adjustments(
+            state(modules, floor_modules=rows), POLICY, 48, 1000, prior=bad_prior)
+        self.assertAlmostEqual(scales['tail'], round(proportional, 4), places=3)
+
+    def test_bias_press_simulated_loop_converges_within_four_rounds(self):
+        # Simulate the full driver loop for measured = 1.5 + 10 * scale
+        # (soft angle). Proportional-only pressing cannot drop below 6deg in
+        # six rounds; bias-aware pressing must converge in at most four.
+        def measured(scale):
+            return 1.5 + 10.0 * scale
+        scale = 1.0
+        history = []
+        converged_round = None
+        for iteration in range(1, 7):
+            angle = measured(scale)
+            modules = [module('tail', 'tail', motion_scale=scale)]
+            rows = [floor_row('tail', 'tail', angle, 10.0, angle >= 1.9, category='soft', scale=scale)]
+            prior = history[-1] if history else None
+            scales, actions, unresolved, ceiling = decide_adjustments(
+                state(modules, floor_modules=rows), POLICY, 48, 1000, prior=prior)
+            if angle <= 6.0 and angle >= 1.9:
+                converged_round = iteration
+                break
+            history.append({'tail': {'scale': scale, 'angle': angle, 'tip': 10.0,
+                                     'pressed': any(a['kind'] == 'ceiling_press'
+                                                    for a in actions.get('tail', []))}})
+            scale = scales['tail']
+        self.assertIsNotNone(converged_round)
+        self.assertLessEqual(converged_round, 4)
+        self.assertGreaterEqual(measured(scale), 1.9 * 1.08 - 1e-9)
+
+    def test_tip_bias_press_simulated_loop_converges_within_four_rounds(self):
+        # Same parent-inherited bias, but the tip displacement (not the angle)
+        # dominates the ceiling excess: tip(scale) = 6.0 + 42.0 * scale px at
+        # body height 1000. The secant must read the tip component from the
+        # prior round; mixing in the angle would mis-scale the solve entirely.
+        def tip_measured(scale):
+            return 6.0 + 42.0 * scale
+        def angle_measured(scale):
+            # The angle stays comfortably above its 1.9deg floor across the
+            # whole press range, so floor headroom never blocks convergence.
+            return 4.2 + 0.4 * scale
+        scale = 1.0
+        history = []
+        converged_round = None
+        for iteration in range(1, 7):
+            tip = tip_measured(scale)
+            angle = angle_measured(scale)
+            modules = [module('tail', 'tail', motion_scale=scale)]
+            rows = [floor_row('tail', 'tail', angle, tip, angle >= 1.9 and tip >= 4.83,
+                              category='soft', scale=scale)]
+            prior = history[-1] if history else None
+            scales, actions, unresolved, ceiling = decide_adjustments(
+                state(modules, floor_modules=rows), POLICY, 48, 1000, prior=prior)
+            if tip <= 20.0 and angle >= 1.9 and tip >= 4.83:
+                converged_round = iteration
+                break
+            history.append({'tail': {'scale': scale, 'angle': angle, 'tip': tip,
+                                     'pressed': any(a['kind'] == 'ceiling_press'
+                                                    for a in actions.get('tail', []))}})
+            scale = scales['tail']
+        self.assertIsNotNone(converged_round)
+        self.assertLessEqual(converged_round, 4)
+        # Never crushed below the 1.08x floor safety cushion: the angle floor
+        # (1.9deg) binds first, so the final angle stays above 1.9 * 1.08.
+        self.assertGreaterEqual(angle_measured(scale), 1.9 * 1.08 - 1e-9)
+        self.assertGreaterEqual(tip_measured(scale), 4.83 * 1.08 - 1e-9)
+
     def test_static_and_follow_modules_are_never_adjusted(self):
         modules = [module('stand', 'lower_body', motionProfile='static', motion='static'),
                    module('weapon', 'weapon', motionProfile='follow', shape='rigid')]
