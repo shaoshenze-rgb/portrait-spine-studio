@@ -1872,6 +1872,234 @@ class CanvasOwnershipTests(unittest.TestCase):
         changed['image'] = str(outside)
         self.assertFalse(recheck(entries)['passed'])
 
+    def make_pure_psd_fixture(self, mutate=None):
+        """Build a zero-Canvas artist-PSD stack: one fused anatomy leaf split
+        into disjoint non-overlapping parts plus one front effect leaf."""
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        from src.pipeline.psd_layer_split import PsdPartSpec, split_from_psd
+
+        tag = 'pure-psd-' + self._testMethodName
+        directory = self.root / tag
+        directory.mkdir()
+        rects = {
+            'torso': np.s_[50:150, 100:160],
+            'arm_l': np.s_[60:100, 40:100],
+            'arm_r': np.s_[60:100, 160:220],
+        }
+        colors = {'torso': [180, 60, 60, 255], 'arm_l': [60, 180, 60, 255], 'arm_r': [60, 60, 180, 255]}
+        combined = np.zeros((210, 320, 4), np.uint8)
+        for name, box in rects.items():
+            combined[box] = colors[name]
+        hole = np.s_[80:96, 62:72]
+        combined[hole] = 0
+        occlusion = np.s_[65:80, 70:85]
+        front = np.zeros_like(combined)
+        front[55:110, 68:90] = [240, 220, 60, 255]
+        psd = PSDImage.new('RGBA', (320, 210), color=(0, 0, 0, 0))
+        PixelLayer.frompil(Image.fromarray(combined), psd, name='Combined')
+        PixelLayer.frompil(Image.fromarray(front), psd, name='Front')
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+        visible = np.array(PSDImage.open(psd_path).composite(force=True).convert('RGBA'))
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        def save_image(name, pixels, root=directory):
+            path = root / (name + '.png')
+            Image.fromarray(pixels).save(path)
+            return path
+
+        specs = [PsdPartSpec('body', (0,), 0), PsdPartSpec('front', (1,), 1)]
+        split = split_from_psd(visible, psd_path, specs, auto_exclude_overlays=True, defringe=False)
+        group = split.rgba['body']
+        pieces = {}
+        bands = {'torso': (100, 160), 'arm_l': (0, 100), 'arm_r': (160, 320)}
+        for name, box in rects.items():
+            x0, x1 = bands[name]
+            mask = np.zeros(combined.shape[:2], bool)
+            mask[:, x0:x1] = True
+            full = mask & (group[..., 3] > 0)
+            texture = np.zeros_like(group)
+            texture[full] = group[full]
+            pieces[name] = texture
+        original_path = save_image('matted', visible)
+        piece_paths = {name: save_image(name, pieces[name]) for name in pieces}
+        front_path = save_image('front', split.rgba['front'])
+        recipe = dict(version=1, source_sha256=sha(original_path),
+                      psd_parent=dict(mode='partition', psd=ref(psd_path)))
+        recipe_path = directory / 'ownership.json'
+        recipe_path.write_text(json.dumps(recipe))
+        rows = []
+        provenance_specs = [
+            ('torso', 0, piece_paths['torso']), ('arm_l', 1, piece_paths['arm_l']),
+            ('arm_r', 2, piece_paths['arm_r']), ('front', 3, front_path)]
+        composite = Image.new('RGBA', (320, 210))
+        for name, order, path in provenance_specs:
+            indices, paths = ([0], ['Root / Combined']) if name != 'front' else ([1], ['Root / Front'])
+            rows.append(dict(name=name, drawOrder=order, enabled=True, canvasLayer=dict(
+                image=str(path), sha256=sha(path), provenance=dict(
+                    operation='psd-native-layer', psd_indices=indices, psd_paths=paths,
+                    source_asset_sha256=sha(original_path), result_asset_sha256=sha(path),
+                    ownership=ref(recipe_path)))))
+            composite.alpha_composite(Image.open(path))
+        from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
+        self.assertTrue(rest_difference_pass(compare_premultiplied_rgba(
+            premultiply_rgba(np.array(composite)), premultiply_rgba(visible))))
+        if mutate:
+            mutate(rows)
+
+        def validate(candidate=None):
+            return check_material_source_policy(candidate or rows, sha(original_path),
+                                                original=visible, evidence_root=self.root)
+        return rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref
+
+    def test_pure_psd_partition_stack_passes_verification(self):
+        rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
+            self.make_pure_psd_fixture()
+        result = validate()
+        self.assertTrue(result['passed'], result['invalid_layers'])
+        self.assertEqual(sorted(result['verified_psd_native_layers']),
+                         ['arm_l', 'arm_r', 'front', 'torso'])
+        self.assertEqual(result['canvas_layers'], [])
+        self.assertEqual(sorted(result['psd_layers']), ['arm_l', 'arm_r', 'front', 'torso'])
+        # Zero-Canvas flows still prepare layers cleanly: the verified front
+        # effect leaf never raises the muddy-effect warning, and painter-blank
+        # holes stay unbacked without complaints.
+        manifest = dict(version=1, material_mode='canvas_layers', image_size=[320, 210],
+                        source_image=str(original_path), source_sha256=sha(original_path), pieces=[])
+        for row in rows:
+            manifest['pieces'].append(dict(id=row['name'], module_id=row['name'], kind='rigid',
+                parent=None, pivot=[20., 20.], draw_order=row['drawOrder'], **row['canvasLayer']))
+        parts = directory / 'parts-material'
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=self.root)
+        plan = dict(general_rig=True, modules=[dict(id=name, role=('effect_group' if name == 'front' else 'limb'))
+                                               for name in ('torso', 'arm_l', 'arm_r', 'front')])
+        prepared, _, diagnostics = prepare_canvas_parts(parts, plan, directory / 'prepared',
+                                                        evidence_root=self.root)
+        self.assertTrue(diagnostics['material_source_policy']['passed'])
+        self.assertFalse([w for w in diagnostics['warnings'] if w.get('code') == 'MUDDY_EFFECT_LAYER_DETECTED'])
+        revised, report = prepare_contour_backing(prepared, {'arm_l': 8.0}, directory / 'contour',
+                                                  evidence_root=self.root)
+        self.assertIsInstance(report['needs_review'], list)
+
+    def test_pure_psd_rejects_mixed_local_direct_split(self):
+        rows, validate, *_ = self.make_pure_psd_fixture()
+        poisoned = copy.deepcopy(rows)
+        poisoned[0]['canvasLayer']['provenance'].update(
+            operation='local-direct-split',
+            local_derivation=dict(method='psd_artist_layer_split', source_sha256='0' * 64))
+        result = validate(poisoned)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['verified_psd_native_layers'], [])
+
+    def test_pure_psd_rejects_declared_canvas_replacement_without_rows(self):
+        rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
+            self.make_pure_psd_fixture()
+        broken = copy.deepcopy(recipe)
+        broken['psd_parent']['layer'] = dict(index=0, path='Root / Combined')
+        broken['psd_parent']['image'] = dict(file=str(directory / 'matted.png'),
+                                             sha256=sha(directory / 'matted.png'))
+        recipe_path.write_text(json.dumps(broken))
+        for row in rows:
+            row['canvasLayer']['provenance']['ownership']['sha256'] = sha(recipe_path)
+        result = validate()
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['verified_psd_native_layers'], [])
+
+    def test_pure_psd_rejects_corrupt_psd_digest(self):
+        rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
+            self.make_pure_psd_fixture()
+        broken = copy.deepcopy(recipe)
+        broken['psd_parent']['psd'].update(sha256='0' * 64)
+        recipe_path.write_text(json.dumps(broken))
+        for row in rows:
+            row['canvasLayer']['provenance']['ownership']['sha256'] = sha(recipe_path)
+        result = validate()
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['verified_psd_native_layers'], [])
+
+    def test_pure_psd_rejects_raw_leaves_mode(self):
+        rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
+            self.make_pure_psd_fixture()
+        broken = copy.deepcopy(recipe)
+        broken['psd_parent'].pop('mode')
+        recipe_path.write_text(json.dumps(broken))
+        for row in rows:
+            row['canvasLayer']['provenance']['ownership']['sha256'] = sha(recipe_path)
+        self.assertFalse(validate()['passed'])
+
+    def test_pure_psd_rejects_overlapping_or_missing_member_pixels(self):
+        rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
+            self.make_pure_psd_fixture()
+
+        def rewrite(name, pixels, root=directory):
+            path = root / (name + '.png')
+            Image.fromarray(pixels).save(path)
+            for row in rows:
+                if row['name'] == name:
+                    row['canvasLayer']['sha256'] = sha(path)
+                    row['canvasLayer']['provenance']['result_asset_sha256'] = sha(path)
+
+        with self.subTest('one overlapping pixel'):
+            overlap = copy.deepcopy(rows)
+            with Image.open(directory / 'arm_l.png') as image:
+                pixels = np.array(image)
+            overlap_pixel = next((int(y), int(x)) for y, x in zip(*np.nonzero(
+                np.array(Image.open(directory / 'torso.png'))[..., 3] > 0)))
+            y, x = overlap_pixel
+            source = np.array(Image.open(directory / 'matted.png'))
+            pixels[y, x] = source[y, x]
+            path = directory / 'arm_l-overlap.png'
+            Image.fromarray(pixels).save(path)
+            for row in overlap:
+                if row['name'] == 'arm_l':
+                    row['canvasLayer']['image'] = str(path)
+                    row['canvasLayer']['sha256'] = sha(path)
+                    row['canvasLayer']['provenance']['result_asset_sha256'] = sha(path)
+            result = validate(overlap)
+            self.assertFalse(result['passed'])
+            self.assertEqual(result['verified_psd_native_layers'], [])
+        with self.subTest('one missing pixel'):
+            missing = copy.deepcopy(rows)
+            with Image.open(directory / 'arm_l.png') as image:
+                pixels = np.array(image)
+            ys, xs = np.nonzero(pixels[..., 3] > 0)
+            pixels[ys[0], xs[0]] = 0
+            path = directory / 'arm_l-missing.png'
+            Image.fromarray(pixels).save(path)
+            for row in missing:
+                if row['name'] == 'arm_l':
+                    row['canvasLayer']['image'] = str(path)
+                    row['canvasLayer']['sha256'] = sha(path)
+                    row['canvasLayer']['provenance']['result_asset_sha256'] = sha(path)
+            self.assertFalse(validate(missing)['passed'])
+        with self.subTest('one tampered byte'):
+            tampered = copy.deepcopy(rows)
+            with Image.open(directory / 'arm_l.png') as image:
+                pixels = np.array(image)
+            ys, xs = np.nonzero(pixels[..., 3] == 255)
+            pixels[ys[0], xs[0]] = [9, 9, 9, 255]
+            path = directory / 'arm_l-tampered.png'
+            Image.fromarray(pixels).save(path)
+            for row in tampered:
+                if row['name'] == 'arm_l':
+                    row['canvasLayer']['image'] = str(path)
+                    row['canvasLayer']['sha256'] = sha(path)
+                    row['canvasLayer']['provenance']['result_asset_sha256'] = sha(path)
+            self.assertFalse(validate(tampered)['passed'])
+
+    def test_pure_psd_recipe_digest_must_match_working_source(self):
+        rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
+            self.make_pure_psd_fixture()
+        broken = copy.deepcopy(recipe)
+        broken['source_sha256'] = '0' * 64
+        recipe_path.write_text(json.dumps(broken))
+        for row in rows:
+            row['canvasLayer']['provenance']['ownership']['sha256'] = sha(recipe_path)
+        self.assertFalse(validate()['passed'])
+
     def test_visible_ai_pixel(self):
         with self.assertRaises(InvalidMaterialSourceError):
             self.prepare(edit_layers=lambda layers: layers['right'].__setitem__((30, 220), [1, 2, 3, 255]))

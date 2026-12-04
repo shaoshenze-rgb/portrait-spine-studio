@@ -48,6 +48,10 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
 
 - **画师 PSD 优先、单次主体画布拆层**：先对原图 `write_normalization` 得到规范化原图；画师原 PSD 走 `psd_parent.mode=partition` + `input_crop` 保留混合模式光效层（`auto_exclude_overlays=True`），仅对合并的人物主体叶做**一次**画布拆层，不递归重拆。抠图边缘以干净、无背景溅墨为基准。
 - **同叶不交拆岛**：画师常把左右对称花边、飘带、发饰画在同一 PSD 图层。使用已验真的 PSD 叶内不交连通域拆分（`drawOrder` 连续相邻、`psd_indices` 完全一致、掩码两两不交、并集精确等于整叶）；部分重叠或非连续排列一律拒绝。
+- **纯画师 PSD 零画布整栈**：当画师 PSD 已分离绝大多数部件、仅剩连续皮肤/素体融合单叶时，优先走零画布整栈验真——不浪费画布次数（画布 `split-layers` 对连续皮肤/素体融合单叶无法解剖切分，已实证）。整栈 100% 为 `psd-native-layer`（分区模式 `psd_parent.mode=partition`，无 `layer`/`image` 替换声明、无 Canvas 行），融合叶沿真实解剖关节线做本机严格不交切分（两两零重叠、并集精确等于原叶、逐字节复现），照常过同叶不交拆岛验真、静帧双口径与素材策略门禁。
+  - 不要把 `scripts/psd_split_parts.py` 产出的旧 `local-direct-split` 清单直接当作 `psd-native-layer`——它不带 `ownership.json`，不会进 `verified_psd_native_layers`。
+  - 零画布整栈必须提供一份 `ownership.json`：含 `source_sha256`、`psd_parent: {mode: "partition", psd: {file, sha256}}`（`psd` 为嵌套对象），**不含** Canvas `layer`/`image` 字段。
+  - `material.json` 全部件均声明 `operation: "psd-native-layer"`、`psd_indices`、`psd_paths`、`source_asset_sha256`、`result_asset_sha256` 及指向同一 `ownership.json` 的 `ownership` 绑定；同叶切分子件保持 `drawOrder` 连续相邻且共享相同 `psd_indices`/`psd_paths`，从而进入 `verified_psd_native_layers` 并通过完整密码学重放验真。
 - **装饰花边共链**：紧贴覆盖在宿主软体上的装饰花边/包边/内衬（如腰鳍花边、衣边绣纹）**不另起独立 `soft_bend` 模块**——另起独立链条必然撕裂宿主。保留各花边自身的 PSD `drawOrder` 与不交子件验真，按原始掩码最大重叠实测归入对应宿主软体同一模块，共用同一条骨骼链（引擎原生支持同模块多 piece），撕裂直接归零。
 - **姿态、武器、软链与特效挂接**：
   - 站姿双腿 IK、单块下身与浮空姿态统一放行非刚体 `torso` 呼吸/浮空；手握刚体武器统一 `motion="sway"` + `grip` 接触，落在 1.0°–2.0° 安全通道（低于 1.0° 不过 `motion_floor.weapon`，高于 2.0° 撞刚体红线）。

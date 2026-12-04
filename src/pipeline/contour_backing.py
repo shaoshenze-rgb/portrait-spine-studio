@@ -172,9 +172,12 @@ def _verified_canvas_air(material, root, source_parts_dir):
         return {}
     attributed = [part for part in parts if part['canvasLayer']['provenance'].get('operation')
                   == 'canvas-source-attribution']
-    if not attributed:
+    native_only = [part for part in parts if part['canvasLayer']['provenance'].get('operation')
+                   == 'psd-native-layer']
+    if not attributed and not (len(native_only) == len(parts) and native_only):
         return {}
-    provenance = attributed[0]['canvasLayer']['provenance']
+    first_row = attributed[0] if attributed else native_only[0]
+    provenance = first_row['canvasLayer']['provenance']
     recipe = resolve_evidence_path(provenance['ownership']['file'], root=root)
     if recipe.stat().st_size > 2 * 1024 * 1024:
         return {}

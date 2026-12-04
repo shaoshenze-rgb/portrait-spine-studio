@@ -372,9 +372,18 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
     from .psd_layer_split import PsdPartSpec, _is_effectively_visible, _layer_path, split_from_psd
 
     parent_id = 'canvas_parent'
-    parent_order = min(row['drawOrder'] for row in canvas)
-    specs = [PsdPartSpec(id=parent_id, psd_indices=(record['layer']['index'],), draw_order=parent_order)]
-    used = {record['layer']['index']}
+    has_parent = canvas is not None and bool(canvas)
+    if has_parent:
+        parent_order = min(row['drawOrder'] for row in canvas)
+        specs = [PsdPartSpec(id=parent_id, psd_indices=(record['layer']['index'],), draw_order=parent_order)]
+        used = {record['layer']['index']}
+    else:
+        # Pure artist-PSD stack: no Canvas replacement leaf at all. Ownership
+        # ordering and byte gauges still replay through split_from_psd, but the
+        # partition carries no parent spec and no front-opaque cutoff.
+        parent_order = math.inf
+        specs = []
+        used = set()
     used_ids = {parent_id, *(row['name'] for row in [*native, *canvas])}
 
     def leaf_group_spec_id(indices_key, member_names):
@@ -464,7 +473,8 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
     for group in groups:
         if len(group['rows']) > 1:
             leaf_groups[group['spec_id']] = [row['name'] for row in group['rows']]
-    return result.rgba, result.ownership[parent_id], front_opaque, leaf_groups
+    parent_owned = result.ownership[parent_id] if has_parent else None
+    return result.rgba, parent_owned, front_opaque, leaf_groups
 
 
 def _verify_psd_parent(record, native, canvas, binding, original, visible, root, hashes,
@@ -489,20 +499,33 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     hashes[str(psd_path)] = digest
     layers = list(psd.descendants())
     size = original.shape[1::-1]
-    parent_ref = record['image']
-    path, parent_digest, parent = read_evidence_rgba(parent_ref['file'], parent_ref['sha256'], size, root=root)
-    if not np.array_equal(parent, replay_psd_layer(layers, psd.size, size, record['layer'])):
-        raise ValueError('Canvas parent PNG differs from the artist PSD leaf')
-    hashes[str(path)] = parent_digest
+    has_parent_leaf = 'layer' in record or 'image' in record
+    if has_parent_leaf != bool(canvas):
+        # Fail closed on any half-declared replacement: a record that names a
+        # Canvas replacement leaf without Canvas rows (or vice versa) cannot
+        # prove which pixels the painter authored for the missing side.
+        raise ValueError('PSD parent replacement declaration does not match the Canvas stack')
+    if has_parent_leaf:
+        parent_ref = record['image']
+        path, parent_digest, parent = read_evidence_rgba(parent_ref['file'], parent_ref['sha256'], size, root=root)
+        if not np.array_equal(parent, replay_psd_layer(layers, psd.size, size, record['layer'])):
+            raise ValueError('Canvas parent PNG differs from the artist PSD leaf')
+        hashes[str(path)] = parent_digest
+    else:
+        parent = None
+        parent_digest = None
     all_rows = sorted([*native, *canvas], key=lambda row: row['drawOrder'])
     if (len({row['drawOrder'] for row in all_rows}) != len(all_rows)
             or any(type(row['drawOrder']) is not int for row in all_rows)):
         raise ValueError('PSD and Canvas stack requires unique integer draw order')
-    positions = [i for i, row in enumerate(all_rows)
-                 if row['canvasLayer']['provenance']['operation'] == 'canvas-source-attribution']
-    if positions[-1] - positions[0] + 1 != len(canvas):
-        raise ValueError('PSD leaves require one contiguous Canvas replacement')
+    if canvas:
+        positions = [i for i, row in enumerate(all_rows)
+                     if row['canvasLayer']['provenance']['operation'] == 'canvas-source-attribution']
+        if positions[-1] - positions[0] + 1 != len(canvas):
+            raise ValueError('PSD leaves require one contiguous Canvas replacement')
     partition = record.get('mode', 'raw-leaves')
+    if not canvas and partition != 'partition':
+        raise ValueError('A pure artist-PSD stack requires partition ownership replay')
     leaf_groups = {}
     if partition == 'partition':
         expected, parent_owned, front_opaque, leaf_groups = _replay_psd_partition(
@@ -514,7 +537,7 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
         parent_owned = front_opaque = None
     else:
         raise ValueError('Unsupported PSD ownership replay mode')
-    stack = [(row['drawOrder'], record['layer']['index']) for row in canvas]
+    stack = [(row['drawOrder'], record['layer']['index']) for row in canvas] if has_parent_leaf else []
     composite = Image.new('RGBA', size)
     native_pixels = {}
     native_authored_alpha = {}
@@ -555,6 +578,8 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
                         authored[y:y+tile.shape[0], x:x+tile.shape[1]] |= tile[..., 3] > 15
             split_group = member_group
             if split_group is not None:
+                if provenance['ownership'] != binding:
+                    raise ValueError('Native PNG differs from its identified artist PSD leaf')
                 group_rgba = expected[split_group]
                 mask = rgba[..., 3] > 0
                 # A split member may only carry pixels that belong to its leaf:
@@ -594,6 +619,11 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     if expected is None and (order != sorted(order) or len(unique) != len(native) + 1):
         raise ValueError('PSD leaves must retain source order with one contiguous Canvas replacement')
     _require_psd_rest_dual_gauge(composite, visible, split_input)
+    if not has_parent_leaf:
+        # Pure artist-PSD stack: the artwork itself remains the frame of every
+        # downstream array (replay frame, texture shapes, backing domains).
+        parent = original
+        parent_digest = None
     return parent, parent_digest, parent_owned, front_opaque, native_pixels, native_authored_alpha
 
 
@@ -616,7 +646,10 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         # reference, since normalization rewrites alpha deterministically.
         from .solid_alpha import verify_solid_alpha
         normalized_artwork = verify_solid_alpha(original, source_sha256, normalization, root=root)
-    first = entries[0]['canvasLayer']['provenance']
+    first_row = entries[0] if entries else (native_entries[0] if native_entries else None)
+    if first_row is None:
+        raise ValueError('Canvas ownership requires a verified material stack')
+    first = first_row['canvasLayer']['provenance']
     binding = first['ownership']
     path = resolve_evidence_path(binding['file'], root=root)
     if path.stat().st_size > 2 * 1024 * 1024 or _sha(path) != binding['sha256']:
@@ -627,6 +660,11 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
     native_pixels = {}
     native_authored_alpha = {}
     if 'psd_parent' in evidence:
+        if not entries and evidence.get('source_sha256') != artwork_sha256:
+            # Without a Canvas ancestry the replay binding is the only digest
+            # tying this recipe to the working source; a pure artist-PSD
+            # recipe must name the artwork itself.
+            raise ValueError('Pure PSD ownership recipe does not match the working source')
         (original, source_sha256, parent_owned, psd_front_opaque,
          native_pixels, native_authored_alpha) = _verify_psd_parent(
             evidence['psd_parent'], native_entries, entries,
@@ -638,21 +676,29 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             ownership_domain = (original[..., 3] > 0) | parent_owned
     elif native_entries:
         raise ValueError('Native PSD leaves require a verified Canvas parent recipe')
-    masks, aligned, directory = replay_canvas_ownership(evidence, original=original,
-        source_sha256=source_sha256, root=root, cache=cache, hashes=hashes,
-        ownership_domain=ownership_domain, parent_owned=parent_owned)
-    if path.parent != directory or set(masks) != {entry['name'] for entry in entries}:
-        raise ValueError('Canvas ownership pieces or evidence directory mismatch')
-    owner_path = resolve_evidence_path(evidence['owner_map']['file'], root=directory)
-    owner_digest = evidence['owner_map']['sha256']
-    if owner_path.stat().st_size > 24 * 1024 * 1024 or _sha(owner_path) != owner_digest:
-        raise ValueError('Canvas ownership image digest mismatch')
+    if entries:
+        masks, aligned, directory = replay_canvas_ownership(evidence, original=original,
+            source_sha256=source_sha256, root=root, cache=cache, hashes=hashes,
+            ownership_domain=ownership_domain, parent_owned=parent_owned)
+        if path.parent != directory or set(masks) != {entry['name'] for entry in entries}:
+            raise ValueError('Canvas ownership pieces or evidence directory mismatch')
+    else:
+        # Pure artist-PSD stack: every pixel is proven by the partition replay
+        # inside _verify_psd_parent; there is no Canvas ancestry to replay.
+        masks, aligned, directory = {}, {}, path.parent
+    if entries:
+        owner_path = resolve_evidence_path(evidence['owner_map']['file'], root=directory)
+        owner_digest = evidence['owner_map']['sha256']
+        if owner_path.stat().st_size > 24 * 1024 * 1024 or _sha(owner_path) != owner_digest:
+            raise ValueError('Canvas ownership image digest mismatch')
     from .canvas_occluded_backing import replay_occluded_backing
-    orders = [evidence['root_order']]
-    if 'child_order' in evidence:
-        orders.append(evidence['child_order'])
-    if evidence.get('descendant') is not None:
-        orders.append(evidence['descendant']['order'])
+    orders = []
+    if entries:
+        orders = [evidence['root_order']]
+        if 'child_order' in evidence:
+            orders.append(evidence['child_order'])
+        if evidence.get('descendant') is not None:
+            orders.append(evidence['descendant']['order'])
     registered_nodes = {node['node_id']: node['piece'] for group in orders for node in group}
     bundles = {}
     for report, layers, receipt, _ in cache.values():
@@ -748,7 +794,7 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         # the boost would both broadcast-crash the solidity merge and silently
         # drop front occlusion, so a size mismatch is corruption, never a skip.
         solid = psd_front_opaque.copy()
-        front_cutoff = min(row['drawOrder'] for row in order)
+        front_cutoff = min((row['drawOrder'] for row in order), default=math.inf)
         for row in native_entries:
             if row['drawOrder'] <= front_cutoff or row['name'] not in boosted:
                 continue
@@ -875,12 +921,14 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             if row_boost is not None:
                 row_solid |= row_boost
             solid |= row_solid
-    with Image.open(owner_path) as im:
-        if im.mode != 'L' or not np.array_equal(np.array(im), replay):
-            raise ValueError('Canvas ownership map differs from registered masks')
-    domain = original[..., 3] > 0 if ownership_domain is None else ownership_domain
-    if not np.array_equal(replay > 0, domain):
-        raise ValueError('Canvas ownership leaves uncovered source pixels')
+    if entries:
+        with Image.open(owner_path) as im:
+            if im.mode != 'L' or not np.array_equal(np.array(im), replay):
+                raise ValueError('Canvas ownership map differs from registered masks')
+        domain = original[..., 3] > 0 if ownership_domain is None else ownership_domain
+        if not np.array_equal(replay > 0, domain):
+            raise ValueError('Canvas ownership leaves uncovered source pixels')
     hashes[str(path)] = binding['sha256']
-    hashes[str(owner_path)] = owner_digest
+    if entries:
+        hashes[str(owner_path)] = owner_digest
     return reviewed_backing

@@ -894,7 +894,9 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
         from .canvas_ownership import verify_canvas_ownership
 
         try:
-            if (invalid or not attributed or len(attributed) + len(native) != len(parts_entries)
+            pure_native = not attributed and len(native) == len(parts_entries) and len(native) > 0
+            if (invalid or (not attributed and not pure_native)
+                    or len(attributed) + len(native) != len(parts_entries)
                     or original is None or evidence_root is None):
                 raise ValueError('Canvas attribution must verify the complete material')
             verify_canvas_ownership(attributed, source_sha256=source_sha256, original=original,
