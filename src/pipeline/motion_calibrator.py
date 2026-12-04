@@ -29,6 +29,20 @@ FLOOR_SAFETY_MARGIN = 1.08
 MIN_SCALE = 0.05
 MAX_SCALE = 1.5
 RAISE_CAP = 2.0
+# Healthy idle-amplitude ceilings derived from the official Carino/Erika/Rehan
+# references (limbs peak at ~6deg / 2.3% body height, soft tissue at 2-7deg /
+# 0.5-1.9%). Motion above this band flings translucent fins, tails and cloth
+# far beyond any painted backing envelope, which is exactly what the
+# exposure_stress render gate then measures as failure.
+LIMB_CEILING_DEG = 5.5
+LIMB_CEILING_HEIGHT_PCT = 2.0
+SOFT_CEILING_DEG = 6.0
+SOFT_CEILING_HEIGHT_PCT = 2.0
+CEILING_PRESS_MARGIN = 0.95
+CEILING_CATEGORIES = {
+    'limbs': (LIMB_CEILING_DEG, LIMB_CEILING_HEIGHT_PCT),
+    'soft': (SOFT_CEILING_DEG, SOFT_CEILING_HEIGHT_PCT),
+}
 
 STATIC_PROFILES = {'static', 'follow'}
 
@@ -67,7 +81,7 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
     floor (inspect_motion_floor result or None), needs_review entries,
     contract modules. sway_weapon_ids comes from integrated_sway_weapons()
     on the compiled contract; inspect_motion_floor rows never carry the key.
-    Returns (scales, actions, unresolved).
+    Returns (scales, actions, unresolved, ceiling_exceeded).
     """
     sway_weapon_ids = frozenset(sway_weapon_ids)
     modules = {row['id']: row for row in round_state.get('modules', [])}
@@ -203,6 +217,35 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
         seam_actions.setdefault(mid, []).append({'kind': 'seam_press', 'factor': round(press, 4),
                                                  'seam': [seam.get('rear'), seam.get('front')],
                                                  'required_width_px': width, 'limit_px': limit_px})
+    ceiling_exceeded = []
+    for mid, row in rows.items():
+        if mid not in modules or not adjustable(mid):
+            continue
+        ceilings = CEILING_CATEGORIES.get(row.get('category'))
+        if not ceilings:
+            continue
+        ceiling_deg, ceiling_pct = ceilings
+        angle = row.get('angle_peak_to_peak_deg') or 0.
+        tip_pct = (row.get('tip_peak_from_rest_px') or 0.) * 100 / max(body_height, 1)
+        over_deg = ceiling_deg / max(angle, 1e-6) if angle > ceiling_deg else 1.0
+        over_pct = ceiling_pct / max(tip_pct, 1e-6) if tip_pct > ceiling_pct else 1.0
+        if min(over_deg, over_pct) >= 1.0:
+            continue
+        ceiling_exceeded.append({'module': mid, 'angle_peak_to_peak_deg': angle,
+                                 'tip_height_pct': round(tip_pct, 3),
+                                 'ceiling_deg': ceiling_deg, 'ceiling_pct': ceiling_pct})
+        if any(action['kind'] in ('floor_raise', 'hardware_press')
+               for action in actions.get(mid, [])):
+            # Same stale-metrics conflict as seam pressing: defer to the next
+            # round's fresh measurements instead of compounding presses.
+            continue
+        factor = CEILING_PRESS_MARGIN * min(over_deg, over_pct)
+        if factor < 1.0:
+            seam_factors[mid] = min(seam_factors.get(mid, 1.0), factor)
+            seam_actions.setdefault(mid, []).append({'kind': 'ceiling_press', 'factor': round(factor, 4),
+                                                     'angle_peak_to_peak_deg': round(angle, 3),
+                                                     'tip_height_pct': round(tip_pct, 3),
+                                                     'ceiling_deg': ceiling_deg, 'ceiling_pct': ceiling_pct})
     for mid, factor in seam_factors.items():
         # One tightest factor per module, applied exactly once to its base
         # scale and never below the floor-safe cushion.
@@ -211,7 +254,7 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
         actions.setdefault(mid, []).extend(seam_actions[mid])
 
     scales = {mid: round(min(MAX_SCALE, max(MIN_SCALE, value)), 4) for mid, value in scales.items()}
-    return scales, actions, unresolved
+    return scales, actions, unresolved, ceiling_exceeded
 
 
 def calibrate_general_plan(parts_dir, plan, work_dir, *, evidence_root, character,
@@ -277,19 +320,26 @@ def calibrate_general_plan(parts_dir, plan, work_dir, *, evidence_root, characte
                 'tip_peak_from_rest_px': row.get('tip_peak_from_rest_px'),
                 'meets_reference': row.get('meets_reference')}
                 for row in floor.get('modules', [])}
-            if floor.get('status') == 'pass' and not state['needs_review']:
+            scales_probe, actions_probe, _, ceiling_probe = decide_adjustments(
+                state, policy, limit_px,
+                _measured_body_height(floor) or spec.get('body_height_px') or 1000,
+                sway_weapon_ids=state['sway_weapon_ids'])
+            record['ceiling_exceeded'] = ceiling_probe
+            if floor.get('status') == 'pass' and not state['needs_review'] and not ceiling_probe:
                 record['converged'] = True
                 rounds.append(record)
                 converged = True
                 break
         body_height = _measured_body_height(state['floor']) or spec.get('body_height_px') or 1000
-        scales, actions, unresolved = decide_adjustments(state, policy, limit_px, body_height,
-                                                         sway_weapon_ids=state['sway_weapon_ids'])
+        scales, actions, unresolved, ceiling_exceeded = decide_adjustments(
+            state, policy, limit_px, body_height, sway_weapon_ids=state['sway_weapon_ids'])
         record['needs_review'] = [{'rear': row.get('rear'), 'front': row.get('front'),
                                    'required_width_px': row.get('required_width_px')}
                                   for row in state['needs_review']]
         record['actions'] = actions
         record['unresolved'] = unresolved
+        if ceiling_exceeded:
+            record['ceiling_exceeded'] = ceiling_exceeded
         rounds.append(record)
         by_id = {row['id']: row for row in state['modules']}
         changed = False

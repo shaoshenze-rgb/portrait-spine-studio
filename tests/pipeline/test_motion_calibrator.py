@@ -43,7 +43,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         modules = [module('torso', 'torso', motionProfile='breath', parent=None),
                    module('weapon', 'weapon', shape='rigid')]
         snapshot = state(modules, violations=[{'module': 'weapon', 'degrees': 2.9, 'time': 1.}])
-        scales, actions, unresolved = decide_adjustments(snapshot, POLICY, 48, 1000)
+        scales, actions, unresolved, _ceil = decide_adjustments(snapshot, POLICY, 48, 1000)
         self.assertAlmostEqual(scales['weapon'], round(WEAPON_TARGET_DEG / 2.9, 4), places=4)
         self.assertFalse(unresolved)
         self.assertEqual(actions['weapon'][0]['kind'], 'hardware_press')
@@ -54,7 +54,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         modules = [module('arm', 'arm'), module('hair', 'hair')]
         rows = [floor_row('arm', 'arm', 1.0, 1.4, False, category='limbs'),
                 floor_row('hair', 'hair', 0.9, 2.4, False, category='soft')]
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows), POLICY, 48, 1000)
         limbs = POLICY['categories']['limbs']
         expected = min(2.0, 1.12 * max(limbs['angle_peak_to_peak_deg'] / 1.0,
@@ -69,7 +69,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         modules = [module('weapon', 'weapon', shape='rigid')]
         rows = [floor_row('weapon', 'weapon', 0.5, 20.0, False, category='weapon',
                           integrated=True)]
-        scales, _, _ = decide_adjustments(state(modules, floor_modules=rows), POLICY, 48, 1000,
+        scales, _act, _unr, _ceil = decide_adjustments(state(modules, floor_modules=rows), POLICY, 48, 1000,
                                           sway_weapon_ids={'weapon'})
         # 1.0deg floor with 1.12 margin would target 1.12/0.5 = 2.24x (1.12deg),
         # but the raise must never aim beyond the 1.8deg hardware ceiling.
@@ -97,7 +97,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         row = next(r for r in floor['modules'] if r['id'] == 'weapon')
         self.assertTrue(row['meets_reference'])
         self.assertNotIn('integrated_sway', row)
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state([module('weapon', 'weapon', shape='rigid')], floor_modules=floor['modules']),
             POLICY, 48, 1000, sway_weapon_ids=weapons)
         self.assertEqual(scales['weapon'], 1.0)
@@ -110,7 +110,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         row = next(r for r in floor['modules'] if r['id'] == 'weapon')
         self.assertFalse(row['meets_reference'])
         self.assertNotIn('integrated_sway', row)
-        scales, actions, _ = decide_adjustments(
+        scales, actions, _unr, _ceil = decide_adjustments(
             state([module('weapon', 'weapon', shape='rigid')], floor_modules=floor['modules']),
             POLICY, 48, 1000, sway_weapon_ids=weapons)
         self.assertAlmostEqual(scales['weapon'], round(1.8 / 1.5, 4), places=4)
@@ -118,12 +118,12 @@ class DecideAdjustmentTests(unittest.TestCase):
 
     def test_over_limit_seam_presses_lively_side_without_breaking_floor(self):
         modules = [module('cape', 'cape'), module('arm', 'arm')]
-        rows = [floor_row('cape', 'cape', 3.9, 40.0, True, category='soft'),
+        rows = [floor_row('cape', 'cape', 3.9, 15.0, True, category='soft'),
                 floor_row('arm', 'arm', 2.1, 3.0, True, category='limbs')]
         seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 40}
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
-        # cape margin = min(3.9/1.9, 40*100/1000/0.483) = min(2.05, 8.28) = 2.05
+        # cape margin = min(3.9/1.9, 15*100/1000/0.483) = min(2.05, 3.1) = 2.05
         # arm margin = min(2.1/2.06, 3.0/2.83) = min(1.019, 1.06) = 1.019 -> barely pressable
         target = 0.92 * 24 / 40
         for mid in ('cape', 'arm'):
@@ -142,7 +142,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         rows = [floor_row('cape', 'cape', 1.93, 5.0, True, category='soft'),
                 floor_row('arm', 'arm', 2.08, 2.85, True, category='limbs')]
         seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 60}
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
         # cape margin 1.93/1.9 = 1.016 -> allowed 1.063 > 0.98 (no headroom)
         # arm margin min(2.08/2.06, 2.85/2.83) = 1.007 -> no headroom either
@@ -156,10 +156,10 @@ class DecideAdjustmentTests(unittest.TestCase):
         # factor, which is the module already hugging its floor; min() must
         # press the livelier side instead.
         modules = [module('cape', 'cape'), module('arm', 'arm')]
-        rows = [floor_row('cape', 'cape', 3.9, 40.0, True, category='soft'),
+        rows = [floor_row('cape', 'cape', 3.9, 15.0, True, category='soft'),
                 floor_row('arm', 'arm', 2.7, 4.5, True, category='limbs')]
         seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 200}
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
         # ratio = 0.92*24/200 = 0.1104; cape margin min(2.05, 8.28) = 2.05 -> allowed 0.526
         # arm margin min(1.31, 1.59) = 1.31 -> allowed 0.824; both are pressable, but the
@@ -179,7 +179,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         seams = [{'rear': 'fin', 'front': 'tail', 'required_width_px': 100},
                  {'rear': 'stream', 'front': 'tail', 'required_width_px': 160},
                  {'rear': 'fin', 'front': 'tail', 'required_width_px': 120}]
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=seams), POLICY, 24, 1000)
         # The tail has huge headroom (allowed ~0.342) while the fins hug their
         # floor (allowed ~0.79): the tail absorbs every press. Its factor must
@@ -204,7 +204,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         rows = [floor_row('cape', 'cape', 2.6, 20.0, True, category='soft'),
                 floor_row('arm', 'arm', 2.7, 4.5, True, category='limbs')]
         seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 120}
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
         # ratio = 0.92*24/120 = 0.184; cape margin min(2.6/1.9, 20/4.83) = 1.368
         # -> allowed = 1.08/1.368 = 0.789; ratio < allowed, so the press lands
@@ -222,7 +222,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         rows = [floor_row('cape', 'cape', 2.0, 5.0, True, category='soft'),
                 floor_row('weapon', 'weapon', 1.5, 20.0, True, category='weapon')]
         seam = {'rear': 'cape', 'front': 'weapon', 'required_width_px': 120}
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, violations=[{'module': 'weapon', 'degrees': 2.9, 'time': 1.}],
                   floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
         # The weapon takes exactly one hardware press this round...
@@ -240,10 +240,10 @@ class DecideAdjustmentTests(unittest.TestCase):
         # The hardware-pressed side is excluded from candidates, but the seam
         # still converges by pressing the other side when it has headroom.
         modules = [module('cape', 'cape'), module('weapon', 'weapon', shape='rigid')]
-        rows = [floor_row('cape', 'cape', 6.0, 40.0, True, category='soft'),
+        rows = [floor_row('cape', 'cape', 6.0, 20.0, True, category='soft'),
                 floor_row('weapon', 'weapon', 1.5, 20.0, True, category='weapon')]
         seam = {'rear': 'cape', 'front': 'weapon', 'required_width_px': 120}
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, violations=[{'module': 'weapon', 'degrees': 2.9, 'time': 1.}],
                   floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
         self.assertEqual([a['kind'] for a in actions.get('weapon', [])], ['hardware_press'])
@@ -258,9 +258,9 @@ class DecideAdjustmentTests(unittest.TestCase):
         modules = [module('spray', 'effect_group', motionProfile='soft_bend'),
                    module('tail', 'tail')]
         rows = [floor_row('spray', 'effect_group', 3.6, 56.0, True, category='effects'),
-                floor_row('tail', 'tail', 3.0, 30.0, True, category='soft', scale=1.0)]
+                floor_row('tail', 'tail', 3.0, 18.0, True, category='soft', scale=1.0)]
         seam = {'rear': 'spray', 'front': 'tail', 'required_width_px': 120}
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 48, 1000)
         self.assertEqual(scales['spray'], 1.0)
         self.assertNotIn('spray', actions)
@@ -271,7 +271,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         # unresolved instead of crushing the effect below its floor.
         no_headroom = [floor_row('spray', 'effect_group', 2.5, 25.0, True, category='effects'),
                        floor_row('tail', 'tail', 1.9, 19.5, True, category='soft')]
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=no_headroom, needs_review=[seam]), POLICY, 48, 1000)
         self.assertEqual(scales['spray'], 1.0)
         self.assertEqual(scales['tail'], 1.0)
@@ -283,17 +283,74 @@ class DecideAdjustmentTests(unittest.TestCase):
         seam = {'rear': 'mist', 'front': 'tail', 'required_width_px': 120}
         mods = pieces + [module('tail', 'tail')]
         rows.append(floor_row('tail', 'tail', 1.9, 19.5, True, category='soft'))
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(mods, floor_modules=rows, needs_review=[seam]), POLICY, 48, 1000)
         self.assertEqual(scales['mist'], 1.0)
         self.assertNotIn('mist', actions)
+
+    def test_ceiling_press_reins_in_overflung_soft_fins(self):
+        # Regression: a translucent fin at 15deg / 20% body height (far beyond
+        # the healthy idle envelope of the official references) must be pressed
+        # into the ceiling band, clamped at the 1.08x floor cushion and never
+        # crushed below it.
+        modules = [module('fin', 'fin')]
+        rows = [floor_row('fin', 'fin', 15.0, 200.0, True, category='soft')]
+        scales, actions, unresolved, ceiling = decide_adjustments(
+            state(modules, floor_modules=rows), POLICY, 48, 1000)
+        kinds = [a['kind'] for a in actions.get('fin', [])]
+        self.assertIn('ceiling_press', kinds)
+        self.assertEqual(len(ceiling), 1)
+        self.assertEqual(ceiling[0]['module'], 'fin')
+        # The 20% tip demands factor 0.095, but the floor cushion clamps the
+        # press at 1.08/margin so the fin is never crushed below its floor:
+        # margin = min(15/1.9, 200*100/1000/0.483) = min(7.89, 41.4) = 7.89.
+        cushion = 1.08 / (15.0 / 1.9)
+        self.assertAlmostEqual(scales['fin'], round(cushion, 4), places=3)
+        pressed_angle = 15.0 * scales['fin']
+        self.assertGreaterEqual(pressed_angle, 1.9 * 1.08 - 1e-9)
+        self.assertLess(pressed_angle, 15.0 / 2)
+        self.assertFalse(unresolved)
+
+        # A module already inside the healthy band is untouched.
+        healthy = [floor_row('fin', 'fin', 3.0, 15.0, True, category='soft')]
+        scales, actions, unresolved, ceiling = decide_adjustments(
+            state(modules, floor_modules=healthy), POLICY, 48, 1000)
+        self.assertEqual(scales['fin'], 1.0)
+        self.assertNotIn('fin', actions)
+        self.assertFalse(ceiling)
+
+    def test_ceiling_press_merges_with_seams_as_single_factor_above_floor(self):
+        # An overflung limb facing several seams must receive exactly one
+        # tightest factor (never compounded) and stay above the floor cushion.
+        modules = [module('arm', 'arm'), module('cloth', 'cloth')]
+        rows = [floor_row('arm', 'arm', 7.3, 20.0, True, category='limbs'),
+                floor_row('cloth', 'cloth', 3.0, 15.0, True, category='soft')]
+        seams = [{'rear': 'arm', 'front': 'cloth', 'required_width_px': 60},
+                 {'rear': 'cloth', 'front': 'arm', 'required_width_px': 80}]
+        scales, actions, unresolved, ceiling = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=seams), POLICY, 24, 1000)
+        arm_actions = [a['kind'] for a in actions.get('arm', [])]
+        self.assertIn('ceiling_press', arm_actions)
+        self.assertEqual(arm_actions.count('seam_press'), 2)
+        kinds_applied = [a for a in actions['arm'] if a['kind'] in ('seam_press', 'ceiling_press')]
+        tightest = min(a['factor'] for a in kinds_applied)
+        # limb margin 7.3/2.06 = 3.54 -> cushion at 1.08/3.54 = 0.305;
+        # ceiling target 0.95*5.5/7.3 = 0.7159 -> final scale == tightest factor.
+        cushion = 1.08 / (7.3 / 2.06)
+        expected = max(tightest, cushion)
+        self.assertAlmostEqual(scales['arm'], round(expected, 4), places=3)
+        self.assertGreaterEqual(7.3 * scales['arm'], 2.06 * 1.08 - 1e-9)
+        # One application only: without merging, two seam factors plus the
+        # ceiling factor would compound far below this value.
+        self.assertGreater(scales['arm'], tightest * 0.5)
+        self.assertFalse(unresolved)
 
     def test_static_and_follow_modules_are_never_adjusted(self):
         modules = [module('stand', 'lower_body', motionProfile='static', motion='static'),
                    module('weapon', 'weapon', motionProfile='follow', shape='rigid')]
         rows = [floor_row('stand', 'lower_body', 0.1, 0.2, False, category='limbs'),
                 floor_row('weapon', 'weapon', 0.2, 1.0, False, category='weapon')]
-        scales, actions, unresolved = decide_adjustments(
+        scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows), POLICY, 48, 1000)
         self.assertNotIn('floor_raise', [a['kind'] for acts in actions.values() for a in acts])
 
