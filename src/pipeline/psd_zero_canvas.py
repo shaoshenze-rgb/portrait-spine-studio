@@ -283,6 +283,91 @@ def scaled_anatomy_members(members, psd_width, psd_height, work_size, scale):
     return out
 
 
+STRAIGHT_CUT_MIN_RUN_PX = 40
+SOLID_CUT_ALPHA_THRESHOLD = 128
+
+
+def check_anatomy_straight_cuts(pieces, alpha_channel, *, min_run=STRAIGHT_CUT_MIN_RUN_PX):
+    """Reject axis-aligned straight cuts through solid interior pixels.
+
+    A long run of seam pixels sharing one row (horizontal cut) or one column
+    (vertical cut) between two members is a flush knife cut through continuous
+    material: motion then shears the two sides apart along a perfectly straight
+    line, which stays visible no matter how much seam backing hides the
+    transparent gap. Cuts must instead follow natural occlusion boundaries
+    (belts, hems, armor edges) as polylines.
+    """
+    names = list(pieces)
+    if len(names) < 2:
+        return
+    alpha = alpha_channel > 0
+    # "Solid interior" means opaque material: a seam running along an
+    # anti-aliased translucent edge does not shear continuous solid pixels,
+    # so only alpha >= the opaque threshold counts toward the straight-cut run.
+    solid = alpha_channel >= SOLID_CUT_ALPHA_THRESHOLD
+    label = np.zeros(alpha.shape, np.int32)
+    for idx, name in enumerate(names, 1):
+        label[pieces[name]] = idx
+
+    def scan(adj, up, dn, orient):
+        ys, xs = np.nonzero(adj)
+        if not len(ys):
+            return []
+        ta = up[ys, xs]; tb = dn[ys, xs]
+        if orient == 'horizontal':
+            line_of, pos_of = ys, xs
+        else:
+            line_of, pos_of = xs, ys
+        # Normalize unordered member pairs so a pair that flips handedness
+        # (A/B -> B/A) mid-run still counts as one continuous straight cut.
+        pa = np.minimum(ta, tb); pb = np.maximum(ta, tb)
+        order = np.lexsort((pos_of, line_of))
+        line_of = line_of[order]; pos_of = pos_of[order]
+        pa = pa[order]; pb = pb[order]
+        out = []
+        start = 0
+        n = len(line_of)
+        while start < n:
+            end = start + 1
+            while (end < n and line_of[end] == line_of[start]
+                   and pa[end] == pa[start] and pb[end] == pb[start]
+                   and pos_of[end] == pos_of[end - 1] + 1):
+                end += 1
+            length = end - start
+            if length >= min_run:
+                out.append((orient, names[int(pa[start]) - 1], names[int(pb[start]) - 1],
+                            int(line_of[start]),
+                            (int(pos_of[start]), int(pos_of[end - 1])), length))
+            start = end
+        return out
+
+    offenders = []
+    # Horizontal seams: same column, vertically adjacent rows.
+    up = np.zeros_like(label); dn = np.zeros_like(label)
+    adj = np.zeros(alpha.shape, bool)
+    up[:-1, :] = label[:-1, :]; dn[:-1, :] = label[1:, :]
+    adj[:-1, :] = solid[:-1, :] & solid[1:, :] & (label[:-1, :] != label[1:, :])
+    offenders += scan(adj, up, dn, 'horizontal')
+    # Vertical seams: same row, horizontally adjacent columns.
+    up = np.zeros_like(label); dn = np.zeros_like(label)
+    adj = np.zeros(alpha.shape, bool)
+    up[:, :-1] = label[:, :-1]; dn[:, :-1] = label[:, 1:]
+    adj[:, :-1] = solid[:, :-1] & solid[:, 1:] & (label[:, :-1] != label[:, 1:])
+    offenders += scan(adj, up, dn, 'vertical')
+
+    if offenders:
+        detail = '; '.join(
+            f'{orient} cut between {a}/{b} at {"y" if orient == "horizontal" else "x"}={line} '
+            f'span {span[0]}..{span[1]} ({length}px continuous collinear run)'
+            for orient, a, b, line, span, length in offenders[:4])
+        raise ValueError(
+            'anatomy partition crosses solid interior pixels with an axis-aligned straight cut '
+            f'(>= {min_run}px continuous collinear seam): {detail}. '
+            'Straight horizontal/vertical knife cuts through continuous material shear visibly '
+            'apart in motion regardless of seam backing — re-route the polygon boundary along '
+            'natural occlusion edges (belt/hem/armor lines) as a polyline.')
+
+
 def anatomy_partition(group_rgba, members, size):
     """Split a fused anatomy leaf into strictly disjoint member pieces.
 
@@ -333,6 +418,7 @@ def anatomy_partition(group_rgba, members, size):
         for b in names[i + 1:]:
             if (pieces[a] & pieces[b]).any():
                 raise ValueError(f'anatomy members {a}/{b} overlap')
+    check_anatomy_straight_cuts(pieces, group_rgba[..., 3])
     out = {}
     for name, mask in pieces.items():
         if not mask.any():

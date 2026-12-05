@@ -118,8 +118,8 @@ class AnatomyPartitionTests(unittest.TestCase):
         group = np.zeros((100, 100, 4), np.uint8)
         group[20:80, 20:80] = [150, 120, 110, 255]
         members = {
-            'arm_l': [[(20, 20), (50, 20), (50, 80), (20, 80)]],
-            'torso': [[(50, 20), (80, 20), (80, 80), (50, 80)]],
+            'arm_l': [[(20, 20), (50, 20), (50, 35), (45, 45), (52, 55), (47, 65), (50, 80), (20, 80)]],
+            'torso': [[(50, 20), (80, 20), (80, 80), (50, 80), (47, 65), (52, 55), (45, 45), (50, 35)]],
         }
         pieces = anatomy_partition(group, members, size)
         self.assertEqual(set(pieces), {'arm_l', 'torso'})
@@ -136,14 +136,127 @@ class AnatomyPartitionTests(unittest.TestCase):
         group = np.zeros((60, 60, 4), np.uint8)
         group[10:50, 10:50] = [150, 120, 110, 255]
         members = {
-            'a': [[(10, 10), (40, 10), (40, 50), (10, 50)]],
-            'b': [[(20, 10), (50, 10), (50, 50), (20, 50)]],
+            'a': [[(10, 10), (40, 10), (40, 18), (34, 26), (42, 34), (36, 42), (40, 50), (10, 50)]],
+            'b': [[(20, 10), (50, 10), (50, 50), (40, 50), (36, 42), (42, 34), (34, 26), (40, 18), (40, 10)]],
         }
         pieces = anatomy_partition(group, members, size)
         both = (pieces['a'][..., 3] > 0) & (pieces['b'][..., 3] > 0)
         self.assertFalse(both.any())
         union = (pieces['a'][..., 3] > 0) | (pieces['b'][..., 3] > 0)
         np.testing.assert_array_equal(union, group[..., 3] > 0)
+
+    def test_axis_aligned_straight_cut_through_interior_rejected(self):
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        # horizontal knife cut at y=60 across solid interior — must be refused
+        members = {
+            'torso': [[(10, 10), (110, 10), (110, 60), (10, 60)]],
+            'legs': [[(10, 60), (110, 60), (110, 110), (10, 110)]],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            anatomy_partition(group, members, size)
+        self.assertIn('straight cut', str(ctx.exception))
+
+    def test_vertical_straight_cut_through_interior_rejected(self):
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        members = {
+            'left': [[(10, 10), (60, 10), (60, 110), (10, 110)]],
+            'right': [[(60, 10), (110, 10), (110, 110), (60, 110)]],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            anatomy_partition(group, members, size)
+        self.assertIn('straight cut', str(ctx.exception))
+
+    def test_polyline_zigzag_cut_passes(self):
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        # zigzag seam: alternating varying teeth — no collinear run >= 40px
+        zig = [(10 + i * 10, 55 + (8 + (i * 5 % 3) * 7) * (1 if i % 2 else -1)) for i in range(11)]
+        top = [(10, 10), (110, 10)] + list(reversed(zig))
+        bottom = zig + [(110, 110), (10, 110)]
+        members = {'torso': [top], 'legs': [bottom]}
+        pieces = anatomy_partition(group, members, size)
+        union = (pieces['torso'][..., 3] > 0) | (pieces['legs'][..., 3] > 0)
+        np.testing.assert_array_equal(union, group[..., 3] > 0)
+        self.assertFalse(((pieces['torso'][..., 3] > 0) & (pieces['legs'][..., 3] > 0)).any())
+
+    def test_short_straight_segments_under_threshold_allowed(self):
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        # staircase with 20px straight steps — each below the 40px threshold
+        step = []
+        for i in range(5):
+            x = 10 + i * 20
+            step += [(x, 60 + (i % 2) * 12), (x + 19, 60 + (i % 2) * 12), (x + 19, 60 + ((i + 1) % 2) * 12)]
+        top = [(10, 10), (110, 10)] + list(reversed(step))
+        bottom = step + [(110, 110), (10, 110)]
+        members = {'torso': [top], 'legs': [bottom]}
+        pieces = anatomy_partition(group, members, size)
+        union = (pieces['torso'][..., 3] > 0) | (pieces['legs'][..., 3] > 0)
+        np.testing.assert_array_equal(union, group[..., 3] > 0)
+
+    def seam_fixture(self, x_end, alpha=255):
+        # Horizontal flush seam between torso/legs at rows 60/61, starting at
+        # x=10 and spanning exactly (x_end - 10) columns — x_end is exclusive,
+        # so x_end=50 yields the strict 40px boundary case (x10..49).
+        from src.pipeline.psd_zero_canvas import check_anatomy_straight_cuts
+        pieces = {
+            'torso': np.zeros((120, 120), bool),
+            'legs': np.zeros((120, 120), bool),
+        }
+        alpha_channel = np.zeros((120, 120), np.uint8)
+        pieces['torso'][20:61, 10:x_end] = True
+        pieces['legs'][61:100, 10:x_end] = True
+        alpha_channel[20:100, 10:x_end] = alpha
+        return check_anatomy_straight_cuts, pieces, alpha_channel
+
+    def test_flipped_pair_order_still_counts_as_one_run(self):
+        # Zipper interdigitation: at rows 60/61 the pair is (torso,legs) on
+        # x10..29 and flips to (legs,torso) on x30..49 — two 20px runs that an
+        # order-sensitive scan would miss, but they form one continuous 40px
+        # straight cut and must be rejected.
+        from src.pipeline.psd_zero_canvas import check_anatomy_straight_cuts
+        pieces = {
+            'torso': np.zeros((120, 120), bool),
+            'legs': np.zeros((120, 120), bool),
+        }
+        pieces['torso'][20:61, 10:30] = True      # torso down to row 60 on x10..29
+        pieces['legs'][61:100, 10:30] = True
+        pieces['legs'][20:61, 30:50] = True       # legs tooth rises into row 60 on x30..49
+        pieces['torso'][61:100, 30:50] = True     # torso dips into row 61 there
+        pieces['torso'][20:61, 50:110] = True
+        pieces['legs'][61:100, 50:110] = True
+        alpha_channel = np.zeros((120, 120), np.uint8)
+        alpha_channel[(pieces['torso'] | pieces['legs'])] = 255
+        # sanity: masks disjoint, seam rows have both labels adjacent
+        self.assertFalse((pieces['torso'] & pieces['legs']).any())
+        with self.assertRaises(ValueError) as ctx:
+            check_anatomy_straight_cuts(pieces, alpha_channel)
+        self.assertIn('straight cut', str(ctx.exception))
+
+    def test_semi_transparent_seam_pixels_pass(self):
+        # alpha=100 (< 128 solid threshold) along the seam rows: not solid
+        # material, so no straight-cut rejection even with a 60px flush seam.
+        check, pieces, alpha_channel = self.seam_fixture(70, alpha=100)
+        check(pieces, alpha_channel)  # must not raise
+
+    def test_solid_seam_pixels_at_threshold_rejected(self):
+        check, pieces, alpha_channel = self.seam_fixture(70, alpha=128)
+        with self.assertRaises(ValueError):
+            check(pieces, alpha_channel)
+
+    def test_39px_run_passes_40px_rejected(self):
+        check, pieces, alpha_channel = self.seam_fixture(49, alpha=255)  # x10..48 = 39px
+        check(pieces, alpha_channel)  # must not raise
+
+        check, pieces, alpha_channel = self.seam_fixture(50, alpha=255)  # x10..49 = exactly 40px
+        with self.assertRaises(ValueError):
+            check(pieces, alpha_channel)
 
 
 class SpecValidationTests(unittest.TestCase):
