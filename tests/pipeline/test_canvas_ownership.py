@@ -403,6 +403,37 @@ class CanvasOwnershipTests(unittest.TestCase):
         self.assertIn('isle_west', result['verified_psd_native_layers'])
         self.assertIn('isle_east', result['verified_psd_native_layers'])
 
+    def test_pure_psd_reviewed_air_only_where_artwork_is_transparent(self):
+        """Regression: pure-PSD reviewed air must follow artwork alpha<=15, not
+        front-solid occlusion — otherwise every upper piece blanket-disables
+        seam backing beneath it and contour backing stays inert for the whole
+        pure-PSD stack."""
+        from src.pipeline.contour_backing import _verified_canvas_air
+        rows, validate, split, visible, original_path = self.make_leaf_split_fixture()
+        result = validate(rows)
+        self.assertTrue(result['passed'], result.get('invalid'))
+        material = {'canvas': [320, 210], 'originalSource': str(original_path),
+                    'originalSourceSHA256': sha(original_path), 'parts': rows}
+        air = _verified_canvas_air(material, self.root, None)
+        artwork_transparent = visible[..., 3] <= 15
+        artwork_painted = ~artwork_transparent
+        for name, mask in air.items():
+            if not mask.any():
+                continue
+            self.assertFalse((mask & artwork_painted).any(),
+                             f'{name}: reviewed air leaked into painted artwork pixels')
+        # And the converse: where the artwork is transparent, unpainted and the
+        # piece itself is empty, air may be verified (enabling backing to skip it).
+        left_air = air.get('left')
+        if left_air is not None:
+            sample = artwork_transparent & (np.indices(visible.shape[:2])[1] > 10) \
+                     & (np.indices(visible.shape[:2])[1] < 60) \
+                     & (np.indices(visible.shape[:2])[0] > 150) \
+                     & (np.indices(visible.shape[:2])[0] < 200)
+            if sample.any():
+                self.assertTrue((left_air & sample).any(),
+                                'transparent artwork region should admit verified air')
+
     def test_psd_leaf_split_overlapping_island_is_rejected(self):
         def mutate(rows):
             # Copy one genuinely valid leaf pixel (identical RGBA bytes) from

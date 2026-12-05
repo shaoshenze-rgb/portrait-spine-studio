@@ -102,3 +102,83 @@ class AdaptiveBackingLimitTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class KinematicEligibilityTests(unittest.TestCase):
+    """Rigid anatomical-neighbour backing eligibility filter."""
+
+    def make_part(self, name, kind='rigid', module=None, parent=None, pivot=(10., 10.), order=0):
+        return {'name': name, 'moduleId': module or name, 'kind': kind, 'parent': parent,
+                'pivot': list(pivot), 'drawOrder': order}
+
+    def test_direct_parent_child_rigid_pair_is_eligible(self):
+        from src.pipeline.contour_backing import _kinematic_backing_eligible
+        rear = self.make_part('torso', parent='legs', pivot=(100., 500.))
+        front = self.make_part('arm', parent='torso', pivot=(230., 220.))
+        self.assertTrue(_kinematic_backing_eligible(rear, front))
+
+    def test_parentless_floater_never_backed_even_against_root(self):
+        from src.pipeline.contour_backing import _kinematic_backing_eligible
+        floater = self.make_part('crystal_wing', module='crystal_wing', parent=None, pivot=(50., 50.))
+        root_part = self.make_part('legs', module='legs', parent=None, pivot=(100., 900.))
+        torso = self.make_part('torso', module='torso', parent='legs', pivot=(100., 500.))
+        self.assertFalse(_kinematic_backing_eligible(floater, torso))
+        self.assertFalse(_kinematic_backing_eligible(floater, root_part))
+        # The chain root itself stays seam-eligible against its own child:
+        # legs/torso is the waist seam, not open air.
+        self.assertTrue(_kinematic_backing_eligible(root_part, torso))
+        self.assertTrue(_kinematic_backing_eligible(torso, root_part))
+
+    def test_two_parentless_floaters_are_not_neighbours(self):
+        from src.pipeline.contour_backing import _kinematic_backing_eligible
+        wing = self.make_part('wing', module='wing', parent=None, pivot=(50., 50.))
+        echo = self.make_part('echo', module='echo', parent=None, pivot=(90., 60.))
+        self.assertFalse(_kinematic_backing_eligible(wing, echo))
+
+    def test_chain_root_child_pair_is_eligible(self):
+        from src.pipeline.contour_backing import _kinematic_backing_eligible
+        legs = self.make_part('legs', module='legs', parent=None, pivot=(100., 900.))
+        torso = self.make_part('torso', module='torso', parent='legs', pivot=(100., 500.))
+        self.assertTrue(_kinematic_backing_eligible(legs, torso))
+        self.assertTrue(_kinematic_backing_eligible(torso, legs))
+
+    def test_sibling_rigid_pair_is_eligible(self):
+        from src.pipeline.contour_backing import _kinematic_backing_eligible
+        rear = self.make_part('arm_l', module='arm_l', parent='torso', pivot=(100., 220.))
+        front = self.make_part('arm_r', module='arm_r', parent='torso', pivot=(230., 220.))
+        self.assertTrue(_kinematic_backing_eligible(rear, front))
+
+    def test_same_module_pair_is_eligible(self):
+        from src.pipeline.contour_backing import _kinematic_backing_eligible
+        rear = self.make_part('torso', module='torso', parent=None, pivot=(100., 500.))
+        front = self.make_part('tattoo', module='torso', parent=None, pivot=(100., 500.), order=1)
+        self.assertTrue(_kinematic_backing_eligible(rear, front))
+
+    def test_unrelated_rigid_pair_is_skipped(self):
+        from src.pipeline.contour_backing import _kinematic_backing_eligible
+        rear = self.make_part('wing', module='wing', parent=None, pivot=(50., 50.))
+        front = self.make_part('arm', module='arm', parent='torso', pivot=(230., 220.))
+        self.assertFalse(_kinematic_backing_eligible(rear, front))
+
+    def test_soft_or_effect_pair_is_never_backed(self):
+        from src.pipeline.contour_backing import _kinematic_backing_eligible
+        soft = self.make_part('cape', kind='soft', module='cape', parent='torso', pivot=(100., 900.))
+        rigid = self.make_part('arm', parent='torso', pivot=(230., 220.))
+        self.assertFalse(_kinematic_backing_eligible(soft, rigid))
+        self.assertFalse(_kinematic_backing_eligible(rigid, soft))
+
+    def test_soft_soft_neighbours_are_never_backed(self):
+        from src.pipeline.contour_backing import _backing_eligible
+        skirt = self.make_part('skirt_left', kind='soft', module='skirt', parent='torso', pivot=(100., 900.))
+        sash = self.make_part('belt_sash_l', kind='soft', module='belt', parent='torso', pivot=(120., 900.))
+        # Soft chains deform non-rigidly: even direct anatomical neighbours
+        # shear apart beyond the backing envelope — never backed.
+        self.assertFalse(_backing_eligible(skirt, sash))
+        self.assertFalse(_backing_eligible(sash, skirt))
+
+    def test_mixed_rigid_soft_neighbours_are_never_backed(self):
+        from src.pipeline.contour_backing import _backing_eligible
+        soft = self.make_part('veil_flap', kind='soft', module='veil', parent='head', pivot=(100., 200.))
+        rigid = self.make_part('arm', parent='torso', pivot=(230., 220.))
+        self.assertFalse(_backing_eligible(soft, rigid))
+        self.assertFalse(_backing_eligible(rigid, soft))

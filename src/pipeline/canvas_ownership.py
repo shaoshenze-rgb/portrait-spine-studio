@@ -477,6 +477,66 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
     return result.rgba, parent_owned, front_opaque, leaf_groups
 
 
+def _verify_hidden_leaf_evidence(record, psd_obj, layers, claimed_indices):
+    """Replay the hidden-leaf evidence of a pure artist-PSD ownership recipe.
+
+    A flat background or echo silhouette may be hidden from the foreground
+    composite — but only the exact set the generic detector re-derives, and
+    manual exclusions may only name invisible or alpha-empty leaves. Every
+    other visible structural leaf must be claimed by a verified part: hiding
+    real content from the verified stack is never silent.
+    """
+    from .psd_layer_split import (_is_adjustment_kind, _is_effectively_visible,
+                                  _is_overlay_blend, _layer_path)
+    from .psd_zero_canvas import detect_hidden_layers, _layer_arrays
+
+    declared = record.get('hidden') or []
+    by_index = {}
+    for entry in declared:
+        idx = entry.get('index')
+        reason = entry.get('reason')
+        if type(idx) is not int or not 0 <= idx < len(layers) or reason not in (
+                'flat_background', 'echo_silhouette', 'manual_exclude'):
+            raise ValueError('PSD hidden-layer evidence is malformed')
+        if idx in by_index:
+            raise ValueError('PSD hidden-layer evidence lists a leaf twice')
+        layer = layers[idx]
+        if layer.is_group() or _layer_path(layer) != entry.get('path'):
+            raise ValueError('PSD hidden-layer evidence path does not match the artist PSD')
+        by_index[idx] = reason
+    manual = sorted(idx for idx, reason in by_index.items() if reason == 'manual_exclude')
+    recomputed = detect_hidden_layers(psd_obj, layers, extra_hide=manual)
+    expected = {int(h['index']): h['reason'] for h in recomputed}
+    declared_rules = {idx: reason for idx, reason in by_index.items() if reason != 'manual_exclude'}
+    if declared_rules != {idx: reason for idx, reason in expected.items() if reason != 'manual_exclude'}:
+        raise ValueError('PSD hidden-layer evidence does not replay the detection rules')
+    for idx in manual:
+        if idx not in expected:
+            raise ValueError('PSD hidden-layer evidence does not replay the detection rules')
+    cw, ch = int(psd_obj.width), int(psd_obj.height)
+    hidden_idx = set(by_index)
+    top_ids = {id(layer): pos for pos, layer in enumerate(list(psd_obj))}
+    for idx, layer in enumerate(layers):
+        if idx in hidden_idx or layer.is_group() or not _is_effectively_visible(layer):
+            continue
+        blend = str(getattr(layer, 'blend_mode', '') or '')
+        kind = str(getattr(layer, 'kind', '') or '')
+        if _is_overlay_blend(blend) or _is_adjustment_kind(kind):
+            continue
+        # Clipping leaves are masks composited onto their base leaf — the base
+        # leaf itself is the claimable structural unit; the clipping mask can
+        # never be claimed standalone, so it must not trip completeness.
+        if bool(getattr(layer, 'clipping', False)):
+            continue
+        arr = _layer_arrays(layer, (cw, ch))
+        has_alpha = arr is not None and bool((arr[..., 3] > 15).any())
+        if has_alpha and idx not in claimed_indices:
+            raise ValueError(
+                f'visible structural leaf {idx} ({_layer_path(layer)}) is neither claimed '
+                'by a verified part nor declared hidden — the pure PSD stack is incomplete')
+    return by_index
+
+
 def _verify_psd_parent(record, native, canvas, binding, original, visible, root, hashes,
                        rest_visible=None, split_input=None):
     from psd_tools import PSDImage
@@ -619,6 +679,26 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     if expected is None and (order != sorted(order) or len(unique) != len(native) + 1):
         raise ValueError('PSD leaves must retain source order with one contiguous Canvas replacement')
     _require_psd_rest_dual_gauge(composite, visible, split_input)
+    if not canvas:
+        # Pure artist-PSD stack: replay the hidden-leaf evidence and require
+        # every visible structural leaf to be claimed — real parts can never
+        # be silently hidden from the verified intake.
+        claimed = set()
+        for row in native:
+            claimed.update(row['canvasLayer']['provenance']['psd_indices'])
+        hidden_map = _verify_hidden_leaf_evidence(record, psd, layers, claimed)
+        # Independent provenance comparison: the artwork itself must be the
+        # PSD foreground composited with exactly the verified hidden set and
+        # resized through the premultiplied pipeline. Without this a forged
+        # foreground (with consistently re-signed digests) would verify.
+        from .psd_zero_canvas import composite_foreground, premultiply_resize
+        recomposited = composite_foreground(psd, sorted(hidden_map))
+        if recomposited.shape[:2] != original.shape[:2]:
+            recomposited = premultiply_resize(recomposited, original.shape[1::-1])
+        if not np.array_equal(recomposited, original):
+            raise ValueError(
+                'Pure PSD artwork does not match the PSD foreground recomposited '
+                'with the verified hidden-leaf evidence')
     if not has_parent_leaf:
         # Pure artist-PSD stack: the artwork itself remains the frame of every
         # downstream array (replay frame, texture shapes, backing domains).
@@ -912,8 +992,16 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             if layer['provenance'].get('operation') == 'psd-native-layer':
                 rgba = native_pixels[row['name']]
                 if row.get('enabled', True):
+                    # Verified air must be painter-intended transparency in the
+                    # artwork itself: pixels covered by the final composite are
+                    # painted surface, never air, or every upper piece would
+                    # blanket-disable seam backing beneath it (pure-PSD stacks
+                    # shipped with backing silently inert). The front-occlusion
+                    # solidity term stays for artist-blank backing admission
+                    # (mixed PSD+Canvas semantics) but no longer suffices alone.
                     merge_air(row['name'],
-                              solid & ~native_authored_alpha[row['name']] & (rgba[..., 3] == 0))
+                              solid & (original[..., 3] <= 15) & ~native_authored_alpha[row['name']]
+                              & (rgba[..., 3] == 0))
             else:
                 rgba = textures[row['name']]
             row_solid = rgba[..., 3] == 255

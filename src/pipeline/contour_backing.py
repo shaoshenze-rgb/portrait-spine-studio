@@ -43,6 +43,63 @@ def measure_slot_travel(skeleton, duration, fps):
     return {slot['name']: peak for slot, peak in zip(slots, peaks)}
 
 
+def _anatomical_neighbours(rear, front):
+    """Direct kinematic neighbours: same module, parent/child or siblings.
+    Rigid pieces outside this relation either never touch (no seam to back)
+    or separate far beyond the local backing envelope — backing them would
+    smear foreign material across open air. Pieces without any parent link
+    of their own are independent floaters (wings, effects, loose props):
+    they share no anatomical seam with anything and never get backing."""
+    if rear.get('moduleId') == front.get('moduleId'):
+        return True
+    rp, fp = rear.get('parent'), front.get('parent')
+    if rp == front.get('moduleId') or fp == rear.get('moduleId'):
+        # Direct parent/child — a kinematic-chain root (parent=None) is
+        # included here through its child's parent link, while independent
+        # floaters never reach this clause.
+        return True
+    if rp is None or fp is None:
+        return False
+    return rp == fp
+
+
+def _painted_canvas_piece(part):
+    """Canvas-attributed pieces carry artist-painted hidden backing verified
+    by the ownership workflow — hidden material that PSD-native pieces never
+    have, because the artist only painted what is visible."""
+    return part['canvasLayer']['provenance'].get('operation') == 'canvas-source-attribution'
+
+
+def _backing_eligible(rear, front):
+    """Backing only covers real seams: anatomically adjacent pieces whose
+    shared boundary deforms coherently, plus artist-painted canvas backing
+    (the verified painted underlap the Canvas workflow was built for).
+    Soft chains deform non-rigidly and never receive rigid seam backing —
+    neighbouring soft pieces shear apart far beyond the local envelope.
+    Incidental overlaps of independently
+    moving layers (capes over wings, props over drifting effects) are not
+    seams: their solid rest composite needs no hidden material, and
+    motion-torn gaps at such contacts lie far outside the local backing
+    envelope."""
+    rk, fk = rear.get('kind'), front.get('kind')
+    if rk != 'rigid' or fk != 'rigid':
+        # Soft chains deform non-rigidly: even anatomically neighbouring
+        # soft pieces shear against each other far beyond the local backing
+        # envelope (measured on soft skirt/sash contacts), so rigid backing
+        # can only cover rigid seams.
+        return False
+    if _anatomical_neighbours(rear, front):
+        return True
+    return _painted_canvas_piece(rear) and _painted_canvas_piece(front)
+
+
+# Backwards-compatible alias for tests written against the kinematic half.
+def _kinematic_backing_eligible(rear, front):
+    if rear.get('kind') != 'rigid' or front.get('kind') != 'rigid':
+        return False
+    return _anatomical_neighbours(rear, front)
+
+
 def _contact_weights(points, rest, triangles):
     """Locate native image pixel centers in the rest triangles."""
     vertices = np.full((len(points), 3), -1, dtype=np.int32)
@@ -106,6 +163,8 @@ def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *
             if x0 >= x1 or y0 >= y1:
                 continue
             box = np.s_[y0:y1, x0:x1]
+            if not _backing_eligible(rear, front):
+                continue
             donors = alphas[name][box] == 255
             front_alpha = _exclude_reviewed_air(alphas[other][box], reviewed_air.get(name), box)
             targets = (front_alpha == 255) & (alphas[name][box] == 0)
