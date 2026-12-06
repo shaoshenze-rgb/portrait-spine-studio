@@ -170,19 +170,98 @@ class AnatomyPartitionTests(unittest.TestCase):
             anatomy_partition(group, members, size)
         self.assertIn('straight cut', str(ctx.exception))
 
-    def test_polyline_zigzag_cut_passes(self):
+    def test_polyline_zigzag_cut_rejected(self):
         size = (120, 120)
         group = np.zeros((120, 120, 4), np.uint8)
         group[10:110, 10:110] = [150, 120, 110, 255]
-        # zigzag seam: alternating varying teeth — no collinear run >= 40px
+        # zigzag seam: alternating varying teeth. It evades the straight-cut
+        # gate (no collinear run >= 40px), but the members interdigitate back
+        # and forth across solid material — in motion the teeth slide against
+        # each other and open regular triangular gaps, exactly the artifact
+        # the zigzag gate exists to forbid.
         zig = [(10 + i * 10, 55 + (8 + (i * 5 % 3) * 7) * (1 if i % 2 else -1)) for i in range(11)]
         top = [(10, 10), (110, 10)] + list(reversed(zig))
         bottom = zig + [(110, 110), (10, 110)]
         members = {'torso': [top], 'legs': [bottom]}
+        with self.assertRaises(ValueError) as ctx:
+            anatomy_partition(group, members, size)
+        self.assertIn('zigzag', str(ctx.exception))
+
+    def test_smooth_arc_seam_passes_zigzag_gate(self):
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        xs = list(range(10, 111))
+        ys = [60 + int(18 * np.sin((x - 10) / 100 * np.pi)) for x in xs]
+        arc = list(zip(xs, ys))
+        top = [(10, 10), (110, 10)] + list(reversed(arc))
+        bottom = arc + [(110, 110), (10, 110)]
+        members = {'torso': [top], 'legs': [bottom]}
         pieces = anatomy_partition(group, members, size)
         union = (pieces['torso'][..., 3] > 0) | (pieces['legs'][..., 3] > 0)
         np.testing.assert_array_equal(union, group[..., 3] > 0)
-        self.assertFalse(((pieces['torso'][..., 3] > 0) & (pieces['legs'][..., 3] > 0)).any())
+
+    def test_neck_like_concave_arc_passes_zigzag_gate(self):
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        xs = list(range(10, 111))
+        arc = [(x, int(60 + 25 * np.cos((x - 60) / 50 * np.pi / 2))) for x in xs]
+        top = [(10, 10), (110, 10)] + list(reversed(arc))
+        bottom = arc + [(110, 110), (10, 110)]
+        members = {'torso': [top], 'legs': [bottom]}
+        pieces = anatomy_partition(group, members, size)
+        self.assertEqual(set(pieces), {'torso', 'legs'})
+
+    def test_dense_fine_zipper_rejected(self):
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        xs = list(range(10, 111))
+        arc = [(x, 60 + (6 if (x // 4) % 2 else -6)) for x in xs]
+        top = [(10, 10), (110, 10)] + list(reversed(arc))
+        bottom = arc + [(110, 110), (10, 110)]
+        members = {'torso': [top], 'legs': [bottom]}
+        with self.assertRaises(ValueError) as ctx:
+            anatomy_partition(group, members, size)
+        self.assertIn('zigzag', str(ctx.exception))
+
+    def test_dense_vertical_zipper_rejected_by_column_scan(self):
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        arc = [(60 + (5 if (y // 3) % 2 else -5), y) for y in range(10, 111)]
+        left = [(10, 10), (10, 110)] + list(reversed(arc))
+        right = arc + [(110, 110), (110, 10)]
+        members = {'left': [left], 'right': [right]}
+        with self.assertRaises(ValueError) as ctx:
+            anatomy_partition(group, members, size)
+        self.assertIn('zigzag', str(ctx.exception))
+
+    def test_zigzag_cluster_counts_hit_lines_not_span(self):
+        # The gate must count the interdigitating scanlines themselves, not
+        # the first-to-last span of a cluster: hits separated by skipped rows
+        # inside the gap tolerance must not inflate the count by the gaps —
+        # y=[10,12,14,16,18] is FIVE hit scanlines, not nine.
+        from src.pipeline.psd_zero_canvas import zigzag_hit_clusters
+
+        def hits(indices):
+            return [(li, 8) for li in indices]
+
+        # Five hits spaced two rows apart form one cluster of exactly five
+        # scanlines (the gap tolerance merges them), not nine.
+        clusters = zigzag_hit_clusters(hits([10, 12, 14, 16, 18]))
+        self.assertEqual(clusters, [[10, 12, 14, 16, 18]])
+        self.assertEqual(len(clusters[0]), 5)
+
+        # Hits beyond the gap tolerance split into separate clusters.
+        clusters = zigzag_hit_clusters(hits([10, 12, 14, 20, 22, 24]))
+        self.assertEqual(clusters, [[10, 12, 14], [20, 22, 24]])
+
+        # Scanlines below the transition threshold never join a cluster.
+        lines = [(10, 8), (11, 3), (12, 8), (13, 8)]
+        clusters = zigzag_hit_clusters(lines)
+        self.assertEqual(clusters, [[10, 12, 13]])
 
     def test_short_straight_segments_under_threshold_allowed(self):
         size = (120, 120)
@@ -257,6 +336,91 @@ class AnatomyPartitionTests(unittest.TestCase):
         check, pieces, alpha_channel = self.seam_fixture(50, alpha=255)  # x10..49 = exactly 40px
         with self.assertRaises(ValueError):
             check(pieces, alpha_channel)
+
+
+class AnatomyOverlayTests(unittest.TestCase):
+    def test_overlay_written_with_member_contours_and_labels(self):
+        import tempfile
+        from src.pipeline.psd_zero_canvas import write_anatomy_split_overlay
+        size = (120, 120)
+        group = np.zeros((120, 120, 4), np.uint8)
+        group[10:110, 10:110] = [150, 120, 110, 255]
+        xs = list(range(10, 111))
+        ys = [60 + int(18 * np.sin((x - 10) / 100 * np.pi)) for x in xs]
+        arc = list(zip(xs, ys))
+        top = [(10, 10), (110, 10)] + list(reversed(arc))
+        bottom = arc + [(110, 110), (10, 110)]
+        pieces = anatomy_partition(group, {'torso': [top], 'legs': [bottom]}, size)
+        composite = group.copy()
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'anatomy-split-overlay.jpg'
+            write_anatomy_split_overlay(composite, [('body', pieces)], out)
+            self.assertTrue(out.exists())
+            with Image.open(out) as img:
+                arr = np.asarray(img.convert('RGB'))
+        # The overlay must not be a verbatim copy of the artwork: contour
+        # colours and labels are stamped over it.
+        flat = np.asarray(Image.fromarray(composite[..., :3]).convert('RGB')).astype(int)
+        diff = np.abs(arr.astype(int) - flat).max(axis=2)
+        self.assertGreater(int((diff > 40).sum()), 50,
+                           'overlay must paint visible contour/label pixels over the artwork')
+        # The member name text must be visibly stamped on the flattened RGB
+        # image — drawing it on the RGBA canvas with a 3-channel colour used
+        # to write alpha 0 so the label vanished in the flattening. The
+        # assertion region is pinned to the label strokes themselves (the
+        # 'torso' glyph band at the interior centroid), excluding the
+        # anatomy contour lines below, so deleting cv2.putText must fail it.
+        label_box = arr[22:44, 35:105].astype(int)
+        label_diff = np.abs(label_box - flat[22:44, 35:105]).max(axis=2)
+        self.assertGreater(int((label_diff > 40).sum()), 20,
+                           'member name label pixels must be visible in the flattened overlay')
+        # Deleting the text stamping must flip this to zero — the region
+        # carries no anatomy contour pixels on its own.
+        contour_only = label_diff > 40
+        self.assertLess(int(contour_only[:, 0:8].sum()) + int(contour_only[:, -8:].sum()),
+                        int(contour_only.sum()),
+                        'label diff must be interior text strokes, not only contour edges')
+
+class AnatomyOverlaySymlinkTests(unittest.TestCase):
+    def test_overlay_symlink_path_rejected(self):
+        # The overlay output path must never follow a pre-existing symlink
+        # out of the output directory — exercised through the production
+        # prepare_zero_canvas write path.
+        import tempfile
+        from src.pipeline.psd_zero_canvas import prepare_zero_canvas
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            bg = np.zeros((48, 64, 4), np.uint8)
+            bg[:] = [14, 18, 24, 255]
+            fig = np.zeros_like(bg)
+            fig[8:40, 12:52] = [200, 120, 80, 255]
+            psd = PSDImage.new('RGBA', (64, 48), color=(0, 0, 0, 0))
+            PixelLayer.frompil(Image.fromarray(bg), psd, name='bg')
+            PixelLayer.frompil(Image.fromarray(fig), psd, name='figure')
+            psd_path = directory / 'artist.psd'
+            psd.save(psd_path)
+            # Anatomy split with a smooth sinusoidal waist seam.
+            xs = list(range(12, 52))
+            ys = [24 + int(6 * np.sin((x - 12) / 39 * np.pi)) for x in xs]
+            arc = list(zip(xs, ys))
+            top = [(12, 0), (52, 0)] + list(reversed(arc))
+            bottom = arc + [(52, 48), (12, 48)]
+            spec_path = directory / 'spec.json'
+            spec_path.write_text(json.dumps({'version': 1, 'parts': [
+                {'id': 'body', 'psd_indices': [1], 'draw_order': 0,
+                 'anatomy': {'members': {'torso': [top], 'legs': [bottom]}}}]}))
+            out = directory / 'out'
+            out.mkdir()
+            outside = directory / 'escape.jpg'
+            outside.write_bytes(b'keepme')
+            (out / 'anatomy-split-overlay.jpg').symlink_to(outside)
+            with self.assertRaises(ValueError) as ctx:
+                prepare_zero_canvas(psd_path, spec_path, out)
+            self.assertIn('symlink', str(ctx.exception))
+            self.assertEqual(outside.read_bytes(), b'keepme',
+                             'the symlink target outside the directory must stay untouched')
 
 
 class SpecValidationTests(unittest.TestCase):

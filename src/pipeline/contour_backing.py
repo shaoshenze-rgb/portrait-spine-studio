@@ -12,9 +12,23 @@ from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgb
 from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
 
 ANTIALIAS_PX = 2
+# Seam contact filtering: contacts are found within this dilation of the
+# undilated seam line, and a contact (or hidden underlap mouth) must span at
+# least the dilate margin plus this many tangential pixels along the seam.
+CONTACT_DILATE_PX = 2
+MIN_CONTACT_RUN_PX = 6
 MAX_LOCAL_WIDTH_PX = 24
 MAX_LOCAL_WIDTH_RATIO = 0.012
 MAX_LOCAL_WIDTH_CAP_PX = 48
+# Surfacing-spread ceiling: a terminating underlap surfaces only near its
+# mouth, while pass-through and grazing pieces spread their visible contacts
+# across most of their hidden extent. Empirically terminating pieces stay
+# below 0.25, pass-through/grazing pieces above 0.45.
+SURFACING_SPREAD_RATIO = 0.3
+# Mouth-entry thickness ratio: a terminating underlap mouths the boundary
+# across only part of its own width and widens inside, while pass-through
+# strips and narrow diving shafts enter across their full thickness.
+MAX_MOUTH_ENTRY_RATIO = 0.7
 
 
 def local_backing_limit_px(size) -> int:
@@ -206,8 +220,31 @@ def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *
     return pairs
 
 
+def _pca_span(pixel_mask):
+    """Projection spread of the mask's pixels onto their principal axis.
+
+    Returns (major_span, minor_span); both 0.0 for fewer than two pixels.
+    """
+    ys, xs = np.nonzero(pixel_mask)
+    if len(xs) < 2:
+        return 0.0, 0.0
+    points = np.column_stack((xs.astype(np.float64), ys.astype(np.float64)))
+    centered = points - points.mean(axis=0)
+    cov = centered.T @ centered
+    _, eigenvectors = np.linalg.eigh(cov)
+    major = float((centered @ eigenvectors[:, -1]).max() - (centered @ eigenvectors[:, -1]).min())
+    minor = float((centered @ eigenvectors[:, 0]).max() - (centered @ eigenvectors[:, 0]).min())
+    return major, minor
+
+
 def extend_under_contour(rear, front_alpha, width, *, outline_inset_px=2):
     """Copy nearest opaque rear material into empty areas under the opaque front.
+
+    Only rear pixels visible at rest may seed backing; material already
+    hidden inside the opaque front (independent rear layers passing behind
+    the figure, such as weapon shafts and chains) never expands — growing it
+    would fill interior air gaps of the front with blobs that peek out when
+    the layer swings.
 
     Anime-style linework wraps filled regions in a dark 1-2px outline, so a
     verbatim nearest-donor copy smears that outline tens of pixels into the
@@ -217,14 +254,258 @@ def extend_under_contour(rear, front_alpha, width, *, outline_inset_px=2):
     colour instead. Every other donor — coloured fills, halos, thin strokes —
     keeps its verbatim colour: the fix targets only the outline-smearing
     artifact and never repaints legitimate material."""
-    donors = rear[..., 3] == 255
+    from scipy.ndimage import distance_transform_edt
+    mass = rear[..., 3] == 255
+    if not mass.any():
+        return np.zeros(rear.shape[:2], dtype=bool)
+    visible = mass & (front_alpha < 255)
+    hidden = mass & (front_alpha == 255)
+    if not visible.any():
+        return np.zeros(rear.shape[:2], dtype=bool)
+    front_mask = (front_alpha == 255).astype(np.uint8)
+    front_inner_edge = front_mask.astype(bool) & ~cv2.erode(
+        front_mask, np.ones((3, 3), np.uint8), iterations=1).astype(bool)
+    kernel = np.ones((2 * CONTACT_DILATE_PX + 1, 2 * CONTACT_DILATE_PX + 1), np.uint8)
+    # Seam line: the inner edge of the opaque front dilated outwards by the
+    # antialias bridge, restricted to rear-empty space.
+    edge_near = cv2.dilate(front_inner_edge.astype(np.uint8), kernel, iterations=1).astype(bool)
+    seam_line = edge_near & (rear[..., 3] == 0)
+    seam_dilated = cv2.dilate(seam_line.astype(np.uint8), kernel, iterations=1).astype(bool)
+    contact = visible & seam_dilated
+    # Mouth analysis runs per raw connected component of the whole opaque
+    # mass, on the hidden/visible adjacency across the front boundary. The
+    # antialias slit and normalised seams part the visible and hidden parts
+    # of one material by a few pixels, so the adjacency bridge spans that
+    # slit — never more — and never merges independent blocks, because only
+    # pixels of THIS component participate. The rules per component C:
+    #   1. C_vis empty (purely hidden foreign block, however close it sits
+    #      to the contour or to another block) — never a donor.
+    #   2. No penetration — a pure butt seam: the visible seam edge alone
+    #      seeds backing, qualified purely by its tangential length.
+    #   3. Penetration: count the mouth segments — the connected pieces of
+    #      hidden mass adjacent to this component's own visible side. A
+    #      pass-through piece mouths the boundary at TWO spatially separated
+    #      segments (entry and exit) no matter how its outside pieces
+    #      connect around the silhouette — never a donor, visible or hidden.
+    #      A single narrow mouth is a thin strip diving under the contour
+    #      (weapon shaft, strap, hair strand) — never a donor either,
+    #      however far the hidden pixels reach inside. Only a single wide
+    #      mouth is a terminating underlap: the visible seam edge AND the
+    #      hidden continuation both seed backing.
+    threshold = 2 * CONTACT_DILATE_PX + MIN_CONTACT_RUN_PX
+    slit_kernel = np.ones((7, 7), np.uint8)
+    donors = np.zeros(mass.shape, bool)
+    # Hidden-fragment analysis runs per connected component of the hidden
+    # mass itself, never merging independent blocks. For every fragment F:
+    #   1. Continuity: F must reach this layer's visible mass within the
+    #      slit bridge — the continuation of a piece that dives under the
+    #      contour, across the antialias slit that normalisation sweeps
+    #      empty. Material meeting no visible mass of this layer at all is
+    #      an independent rear piece behind the figure: never a donor.
+    #   2. Spread: a terminating underlap surfaces in a single neighbourhood
+    #      at its mouth and dead-ends inside the front, so its surfacing
+    #      clusters sit close together relative to the fragment's extent.
+    #      A pass-through re-emerges at spatially separated mouths (entry
+    #      and exit), and a piece grazing along the contour keeps surfacing
+    #      all along its length: both spread their surfacing across most of
+    #      the fragment's extent and never seed backing, no matter how the
+    #      outside pieces connect around the silhouette.
+    # The normalised antialias slit parts one material's visible and hidden
+    # pieces by one or two pixels, so the continuation bridge spans that
+    # slit scale. Independent material parked behind the figure within the
+    # same few pixels cannot be told apart from a slit-split continuation
+    # by alpha geometry alone; the spread analysis below is what keeps
+    # pass-through and contour-grazing pieces from seeding backing.
+    one_px_kernel = np.ones((3, 3), np.uint8)
+    # Material continuity is measured at alpha > 0 (including semiopaque
+    # antialias pixels) — never bridging alpha == 0 air. Independent rear
+    # material parked behind the figure is separated from every visible
+    # piece by real transparent air, so it can never reach the visible mass
+    # and never seeds backing, however close it sits to the contour.
+    alpha_count, alpha_labels = cv2.connectedComponents(
+        (rear[..., 3] > 0).astype(np.uint8), connectivity=8)
+    hcount, hlabels = cv2.connectedComponents(hidden.astype(np.uint8), connectivity=8)
+    qualified_hidden = np.zeros(mass.shape, bool)
+    pass_through_hidden = np.zeros(mass.shape, bool)
+    # Donor qualification attaches to the whole alpha-connected material,
+    # not to one opaque connected component: the normalised antialias slit
+    # splits a single piece's opaque mass into separate components exactly
+    # at its seam, so an opaque-component-level view would either orphan the
+    # hidden continuation (no visible pixels in its own component) or
+    # wrongly disqualify it. Pass-through veto likewise covers every
+    # visible pixel of the same material.
+    qualified_alpha_ids = set()
+    pass_through_alpha_ids = set()
+    if hidden.any():
+        for frag in range(1, hcount):
+            frag_mask = hlabels == frag
+            if int(frag_mask.sum()) < 5:
+                continue
+            alpha_ids = np.unique(alpha_labels[frag_mask])
+            alpha_comp = alpha_labels == int(alpha_ids[0])
+            comp_visible = alpha_comp & visible
+            connected = bool(comp_visible.any())
+            if connected:
+                # Surfacing reach is bounded by the alpha-connected material
+                # itself: growth never crosses alpha == 0 air, it only spans
+                # the semiopaque antialias slit inside the same continuous
+                # piece. Independent material separated by real air can
+                # never be reached.
+                alpha_comp_int = alpha_comp.astype(np.uint8)
+                vis_grown = comp_visible.astype(np.uint8)
+                for _ in range(3):
+                    vis_grown = cv2.dilate(vis_grown, one_px_kernel, iterations=1) & alpha_comp_int
+                surfacing = frag_mask & vis_grown.astype(bool)
+                if not surfacing.any():
+                    pass_through_hidden |= frag_mask
+                    pass_through_alpha_ids.add(int(alpha_ids[0]))
+                    continue
+                # Mouth-entry profile: measure the thickness of the
+                # fragment's material right at the surfacing zone (its PCA
+                # minor axis, strictly inside the fragment) against the
+                # fragment's own maximum interior thickness. A strip diving
+                # through or deep inside mouths the boundary across nearly
+                # its full thickness and never widens — never a donor. A
+                # terminating underlap enters edge-first and widens behind
+                # the contour.
+                frag_depth_full = cv2.distanceTransform(frag_mask.astype(np.uint8),
+                                                        cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+                frag_max_thickness = float(frag_depth_full.max()) * 2.0
+                mouth_zone = surfacing | (frag_mask & cv2.dilate(
+                    surfacing.astype(np.uint8), slit_kernel, iterations=1).astype(bool))
+                _, mouth_minor = _pca_span(mouth_zone)
+                if (frag_max_thickness > 0 and mouth_minor > 0
+                        and mouth_minor / frag_max_thickness >= MAX_MOUTH_ENTRY_RATIO):
+                    pass_through_hidden |= frag_mask
+                    pass_through_alpha_ids.add(int(alpha_ids[0]))
+                    continue
+            else:
+                # A hidden fragment not continuous with any visible material
+                # of this layer at alpha > 0 is an independent rear piece
+                # behind the figure — separated by real transparent air, it
+                # can never be told apart from foreign material by alpha
+                # geometry, so it never seeds backing.
+                continue
+            # Re-emergence at the tip: a pass-through piece re-emerges at
+            # its exit — visible mass of the same material sits beyond the
+            # fragment's far end, separated from it only by boundary skin.
+            # A terminating underlap dead-ends inside the front: nothing
+            # surfaces past its tip. Measured by dilating the fragment by
+            # the slit scale and testing for same-material visible mass NOT
+            # part of the mouth-side contact.
+            if connected:
+                # Re-emergence reach is geometric, not alpha-bounded: a
+                # pass-through piece exits the front across the contour, so
+                # its re-emergence is separated from the hidden tip by
+                # transparent air by construction. This test only ever
+                # EXCLUDES donor qualification — it never admits material —
+                # so spanning the air gap is safe; the same-material
+                # requirement (alpha_comp) keeps foreign pieces from
+                # triggering it.
+                tip_grown = frag_mask.astype(np.uint8)
+                for _ in range(3):
+                    tip_grown = cv2.dilate(tip_grown, one_px_kernel, iterations=1)
+                tip_zone = tip_grown.astype(bool) & ~frag_mask & alpha_comp
+                # The mouth-side contact itself is not a re-emergence: only
+                # visible mass sitting beyond the tip, away from the direct
+                # one-pixel mouth adjacency (dilated once by the slit scale
+                # to absorb boundary skin), counts.
+                mouth_grown = surfacing.astype(np.uint8)
+                for _ in range(4):
+                    mouth_grown = cv2.dilate(mouth_grown, one_px_kernel, iterations=1) & alpha_comp_int
+                mouth_adjacent = mouth_grown.astype(bool)
+                beyond = (tip_zone & visible) & ~mouth_adjacent
+                if beyond.any():
+                    pass_through_hidden |= frag_mask
+                    pass_through_alpha_ids.add(int(alpha_ids[0]))
+                    continue
+            ys, xs = np.nonzero(frag_mask)
+            frag_extent = max(float(xs.max() - xs.min()), float(ys.max() - ys.min()), 1.0)
+            scount, slabels = cv2.connectedComponents(surfacing.astype(np.uint8), connectivity=8)
+            centres = []
+            for cluster in range(1, scount):
+                cluster_mask = slabels == cluster
+                if int(cluster_mask.sum()) < 5:
+                    continue
+                cys, cxs = np.nonzero(cluster_mask)
+                centres.append((float(cxs.mean()), float(cys.mean())))
+            max_separation = 0.0
+            for i in range(len(centres)):
+                for j in range(i + 1, len(centres)):
+                    separation = math.hypot(centres[i][0] - centres[j][0],
+                                            centres[i][1] - centres[j][1])
+                    max_separation = max(max_separation, separation)
+            if len(centres) >= 2 and max_separation / frag_extent > SURFACING_SPREAD_RATIO:
+                # Surfacing spread across most of the fragment: pass-through
+                # re-emerging at separate mouths, or grazing along the
+                # contour. Never a donor.
+                pass_through_hidden |= frag_mask
+                pass_through_alpha_ids.add(int(alpha_ids[0]))
+                continue
+            qualified_hidden |= frag_mask
+            qualified_alpha_ids.add(int(alpha_ids[0]))
+    mcount, mlabels = cv2.connectedComponents(mass.astype(np.uint8), connectivity=8)
+    for comp in range(1, mcount):
+        comp_mask = mlabels == comp
+        c_vis = comp_mask & visible
+        c_hid = comp_mask & hidden
+        comp_qualified = qualified_hidden & comp_mask
+        comp_alpha_ids = set(int(a) for a in np.unique(alpha_labels[comp_mask]) if a)
+        comp_pass_through_alpha = comp_alpha_ids & pass_through_alpha_ids
+        comp_qualified_alpha = comp_alpha_ids & qualified_alpha_ids
+        # A hidden fragment qualified as a terminating underlap qualifies its
+        # whole alpha-connected material as a donor source — even when the
+        # antialias slit split that material's opaque mass so the fragment's
+        # own opaque component holds no visible pixels at all.
+        if not c_vis.any():
+            if not comp_pass_through_alpha and comp_qualified_alpha and comp_qualified.any():
+                donors |= comp_qualified
+            continue
+        comp_contact = comp_mask & contact
+        seam_valid = False
+        if comp_contact.any():
+            # Tangential contact length measured on the true 1px seam: the
+            # rear-empty air inside the opaque front directly adjacent to
+            # visible material. Dilating the component's own visible side by
+            # one pixel lands the measurement exactly on the seam pixels
+            # touching this component — rear-empty and rear-opaque pixels
+            # are mutually exclusive, so measuring visible pixels on the
+            # seam line itself is impossible by construction.
+            seam_1px = ((rear[..., 3] == 0) & (front_alpha == 255)
+                        & cv2.dilate(visible.astype(np.uint8), one_px_kernel,
+                                     iterations=1).astype(bool))
+            comp_adjacent = cv2.dilate((comp_mask & visible).astype(np.uint8),
+                                       one_px_kernel, iterations=1).astype(bool)
+            scount, slabels = cv2.connectedComponents(comp_contact.astype(np.uint8), connectivity=8)
+            kernel = np.ones((2 * CONTACT_DILATE_PX + 1, 2 * CONTACT_DILATE_PX + 1), np.uint8)
+            for seg in range(1, scount):
+                seg_contact = comp_contact & (slabels == seg)
+                seg_adjacent = cv2.dilate(seg_contact.astype(np.uint8), one_px_kernel,
+                                          iterations=1).astype(bool)
+                undilated = seam_1px & comp_adjacent & seg_adjacent
+                measure = undilated if undilated.any() else seg_contact
+                span, _ = _pca_span(measure)
+                if span + 1 >= threshold:
+                    seam_valid = True
+                    break
+        if comp_pass_through_alpha:
+            # Pass-through or contour-grazing hidden mass anywhere in this
+            # material: the piece dives in and re-emerges (or hugs the
+            # silhouette all along), so its visible fringe is never a seam
+            # edge and neither side seeds backing.
+            continue
+        if not seam_valid and not comp_qualified.any():
+            continue
+        if seam_valid:
+            donors |= c_vis
+        if comp_qualified.any() and comp_qualified_alpha:
+            donors |= comp_qualified
     if not donors.any():
         return np.zeros(rear.shape[:2], dtype=bool)
     # All nearest-donor lookups use the exact euclidean coordinate transform:
     # OpenCV's fixed-size masks and scanline labels can pick different donor
     # coordinates in near-equidistant multi-colour regions, and its label ids
     # never identify donor pixels at all.
-    from scipy.ndimage import distance_transform_edt
     donor_distance, indices = distance_transform_edt(~donors, return_indices=True)
     distance = donor_distance
     patch = (distance <= width) & (rear[..., 3] == 0) & (front_alpha == 255)
@@ -238,7 +519,7 @@ def extend_under_contour(rear, front_alpha, width, *, outline_inset_px=2):
     if inset > 0:
         # Interior depth needs the transform of the donor mass itself
         # (the forward transform is zero at every donor pixel).
-        depth = cv2.distanceTransform(donors.astype(np.uint8), cv2.DIST_L2,
+        depth = cv2.distanceTransform(mass.astype(np.uint8), cv2.DIST_L2,
                                       cv2.DIST_MASK_PRECISE)
         interior = depth >= inset + 1
         if interior.any():
@@ -260,8 +541,7 @@ def extend_under_contour(rear, front_alpha, width, *, outline_inset_px=2):
             dark_donor = (fill[:, 0] < 96) & (fill[:, 1] < 96) & (fill[:, 2] < 96)
             lighter_inner = ~((inner_fill[:, 0] < 96) & (inner_fill[:, 1] < 96) & (inner_fill[:, 2] < 96))
             nearby = inner_distance[patch_y, patch_x] <= donor_distance[patch_y, patch_x] + inset + 4.0
-            components = cv2.connectedComponents(
-                donors.astype(np.uint8), connectivity=8)[1]
+            components = mlabels
             donor_depth = depth[donor_y, donor_x]
             in_band = donor_depth <= float(inset)
             same_part = components[donor_y, donor_x] == components[inner_y, inner_x]
@@ -269,6 +549,7 @@ def extend_under_contour(rear, front_alpha, width, *, outline_inset_px=2):
             fill[use_inner] = inner_fill[use_inner]
     rear[patch] = fill
     return patch
+
 
 
 

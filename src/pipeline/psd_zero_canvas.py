@@ -285,6 +285,9 @@ def scaled_anatomy_members(members, psd_width, psd_height, work_size, scale):
 
 STRAIGHT_CUT_MIN_RUN_PX = 40
 SOLID_CUT_ALPHA_THRESHOLD = 128
+ZIGZAG_MIN_TRANSITIONS = 6
+ZIGZAG_MIN_CLUSTER_LINES = 8
+ZIGZAG_SCAN_GAP_LINES = 2
 
 
 def check_anatomy_straight_cuts(pieces, alpha_channel, *, min_run=STRAIGHT_CUT_MIN_RUN_PX):
@@ -368,6 +371,151 @@ def check_anatomy_straight_cuts(pieces, alpha_channel, *, min_run=STRAIGHT_CUT_M
             'natural occlusion edges (belt/hem/armor lines) as a polyline.')
 
 
+def _line_member_transitions(labels, solid):
+    """Count sign changes between distinct member labels along one scanline.
+
+    Only solid (opaque) interior material counts: the scanline is clipped to
+    the first/last solid member pixel and zero-alpha gaps inside are skipped
+    without splitting the run. A scanline with fewer than 20 member pixels
+    carries no measurable seam."""
+    members_here = (labels > 0) & solid
+    idx = np.nonzero(members_here)[0]
+    if len(idx) < 20:
+        return 0
+    lo, hi = int(idx.min()), int(idx.max())
+    segment = labels[lo:hi + 1] * solid[lo:hi + 1].astype(np.int32)
+    dense = segment[segment != 0]
+    if len(dense) < 2:
+        return 0
+    return int((dense[1:] != dense[:-1]).sum())
+
+
+def zigzag_hit_clusters(lines, *, min_transitions=ZIGZAG_MIN_TRANSITIONS,
+                        scan_gap_lines=ZIGZAG_SCAN_GAP_LINES):
+    """Group scanlines that interdigitate into gap-tolerant clusters.
+
+    lines: iterable of (scanline_index, transition_count). Hits closer than
+    scan_gap_lines apart merge into one cluster; each cluster is returned as
+    the list of hit scanline indices themselves — the gate counts how many
+    scanlines actually interdigitate, never the first-to-last span, so
+    skipped rows inside the tolerance cannot inflate the count."""
+    out = []
+    current = []
+    last_hit = None
+    for li, transitions in lines:
+        if transitions >= min_transitions:
+            if last_hit is None or li - last_hit <= scan_gap_lines:
+                current.append(li)
+            else:
+                out.append(current)
+                current = [li]
+            last_hit = li
+    if current:
+        out.append(current)
+    return out
+
+
+def check_anatomy_zigzag_cuts(pieces, alpha_channel, *,
+                              min_transitions=ZIGZAG_MIN_TRANSITIONS,
+                              min_cluster_lines=ZIGZAG_MIN_CLUSTER_LINES,
+                              scan_gap_lines=ZIGZAG_SCAN_GAP_LINES):
+    """Reject high-frequency zigzag cuts through solid interior pixels.
+
+    A seam whose members interdigitate back and forth — triangle teeth,
+    zipper steps, sawtooth polylines — shears visibly in motion exactly like
+    a straight knife cut: the teeth slide against each other and open
+    regular triangular gaps along bare skin or continuous material. Natural
+    occlusion boundaries (belts, hems, armor edges, neck/shoulder curves)
+    never interdigitate: each scanline crosses the member boundary at most
+    once. The detector counts member-label transitions per scanline in both
+    orientations and rejects sustained clusters of scanlines with many
+    transitions."""
+    names = list(pieces)
+    if len(names) < 2:
+        return
+    label = np.zeros(alpha_channel.shape, np.int32)
+    for idx, name in enumerate(names, 1):
+        label[pieces[name]] = idx
+    solid = alpha_channel >= SOLID_CUT_ALPHA_THRESHOLD
+
+    offenders = []
+    for orient, (label_scan, solid_scan) in (('horizontal', (label, solid)),
+                                             ('vertical', (label.T, solid.T))):
+        lines = [(li, _line_member_transitions(label_scan[li], solid_scan[li]))
+                 for li in range(label_scan.shape[0])]
+        for cluster in zigzag_hit_clusters(lines, min_transitions=min_transitions,
+                                           scan_gap_lines=scan_gap_lines):
+            # The gate counts how many scanlines actually interdigitate —
+            # sparse clusters with skipped rows must not inflate the count
+            # by the gaps between hits.
+            if len(cluster) >= min_cluster_lines:
+                axis = 'y' if orient == 'horizontal' else 'x'
+                offenders.append((orient, axis, cluster[0], cluster[-1], len(cluster)))
+
+    if offenders:
+        detail = '; '.join(
+            f'{orient} zigzag seam scanlines {axis}={start}..{end} '
+            f'({hit_lines} scanlines with >= {min_transitions} member transitions)'
+            for orient, axis, start, end, hit_lines in offenders[:4])
+        raise ValueError(
+            'anatomy partition crosses solid interior pixels with a high-frequency zigzag cut '
+            '(members interdigitate back and forth): '
+            + detail + '. Zigzag/sawtooth seams shear open regular triangular gaps in motion — '
+            'route the polygon boundary along a natural occlusion edge (belt/hem/armor line) as a '
+            'smooth polyline, or split the fused leaf with the canvas workflow instead.')
+
+
+def write_anatomy_split_overlay(source_rgba, entries, out_path):
+    """Render every anatomy member's outline and name onto the artwork.
+
+    entries: list of (entry_id, {member: member_texture_rgba}) in draw order.
+    Each member contour is drawn in a distinct high-contrast colour with a
+    dark halo so it stays readable on both light and dark artwork, and the
+    member name is stamped at its largest contour's centroid. The overlay
+    makes misplaced anatomy cuts — seams wandering into the waist, crotch or
+    bare thighs — visible at a glance."""
+    canvas = np.asarray(source_rgba).copy()
+    palette = [
+        (255, 64, 64), (64, 224, 64), (64, 128, 255), (255, 200, 32),
+        (255, 64, 255), (64, 224, 224), (255, 128, 32), (160, 96, 255),
+        (128, 224, 64), (255, 96, 160), (96, 160, 255), (224, 224, 96),
+    ]
+    dark = (16, 16, 16)
+    # Member name labels are collected first and stamped AFTER the RGBA
+    # artwork is flattened to RGB — a 3-channel putText colour on an RGBA
+    # canvas writes alpha 0, so the label would vanish in the flattening.
+    labels = []
+    colour_index = 0
+    for _entry_id, members in entries:
+        for member, texture in members.items():
+            colour = palette[colour_index % len(palette)]
+            colour_index += 1
+            mask = (texture[..., 3] > 0).astype(np.uint8)
+            if not mask.any():
+                continue
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            cv2.drawContours(canvas, contours, -1, dark + (255,), 5)
+            cv2.drawContours(canvas, contours, -1, colour + (255,), 2)
+            largest = max(contours, key=cv2.contourArea)
+            moments = cv2.moments(largest)
+            if moments['m00'] <= 0:
+                continue
+            cx = int(moments['m10'] / moments['m00'])
+            cy = int(moments['m01'] / moments['m00'])
+            labels.append((member, cx - 30, cy, colour))
+    rgb = canvas[..., :3]
+    alpha = canvas[..., 3:4] / 255.0
+    background = np.full_like(rgb, 32)
+    flat = np.clip(rgb.astype(np.float32) * alpha + background.astype(np.float32) * (1 - alpha),
+                   0, 255).astype(np.uint8)
+    for member, lx, ly, colour in labels:
+        cv2.putText(flat, member, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 1.4, dark, 8, cv2.LINE_AA)
+        cv2.putText(flat, member, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 1.4, colour, 3, cv2.LINE_AA)
+    Image.fromarray(flat, 'RGB').save(out_path, quality=92)
+
+
 def anatomy_partition(group_rgba, members, size):
     """Split a fused anatomy leaf into strictly disjoint member pieces.
 
@@ -419,6 +567,7 @@ def anatomy_partition(group_rgba, members, size):
             if (pieces[a] & pieces[b]).any():
                 raise ValueError(f'anatomy members {a}/{b} overlap')
     check_anatomy_straight_cuts(pieces, group_rgba[..., 3])
+    check_anatomy_zigzag_cuts(pieces, group_rgba[..., 3])
     out = {}
     for name, mask in pieces.items():
         if not mask.any():
@@ -622,6 +771,7 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
 
     rows = []
     split_report_rows = []
+    anatomy_overlay_entries = []
     src_sha = _sha256(src_png)
     for entry in ordered:
         name = entry['id']
@@ -632,6 +782,7 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
             scaled = scaled_anatomy_members(entry['anatomy']['members'], int(psd.width), int(psd.height),
                                             work_size, scale)
             pieces = anatomy_partition(data, scaled, work_size)
+            anatomy_overlay_entries.append((name, pieces))
         elif entry['islands'] is not None:
             isl = entry['islands']
             pieces = island_partition(data, list(isl['members']), seeds=isl.get('seeds'),
@@ -690,6 +841,13 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     for row in rows:
         with Image.open(row['canvasLayer']['image']) as im:
             composite.alpha_composite(im.convert('RGBA'))
+    if anatomy_overlay_entries:
+        overlay_path = out / 'anatomy-split-overlay.jpg'
+        if overlay_path.is_symlink():
+            raise ValueError(f'anatomy split overlay path is a symlink, refusing to write: {overlay_path}')
+        if overlay_path.resolve().parent != out.resolve():
+            raise ValueError(f'anatomy split overlay path escapes the output directory: {overlay_path}')
+        write_anatomy_split_overlay(np.asarray(composite), anatomy_overlay_entries, overlay_path)
     from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
     delta = compare_premultiplied_rgba(premultiply_rgba(np.asarray(composite)), premultiply_rgba(normalized))
     passed = bool(rest_difference_pass(delta))
@@ -704,6 +862,7 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
                    rows=split_report_rows),
         rest_composite=delta,
         rest_difference_pass=passed,
+        anatomy_overlay=(str(out / 'anatomy-split-overlay.jpg') if anatomy_overlay_entries else None),
         candidate_parts=str(candidates_path),
         ownership=str(recipe_path),
     )

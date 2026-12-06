@@ -175,6 +175,198 @@ class SolidAlphaTests(unittest.TestCase):
         extend_under_contour(second, front[..., 3], 6)
         np.testing.assert_array_equal(out, second)
 
+
+    def test_contour_backing_never_extends_occluded_pass_through_layer(self):
+        # A rear layer (weapon shaft) already passes BEHIND the opaque front
+        # with interior air gaps between its strands (shaft + chain behind a
+        # boot). The hidden rear pixels inside the front must never seed
+        # backing: growing them fills interior air gaps with blobs that peek
+        # out during motion. Only the visible seam edge may expand.
+        rear = np.zeros((40, 60, 4), np.uint8)
+        front = np.zeros((40, 60, 4), np.uint8)
+        # Opaque boot front occupying the middle.
+        front[4:36, 20:50] = [90, 90, 160, 255]
+        # Two thin rear strands (shaft x24-25, chain x38-39) fully occluded
+        # where they pass behind the boot, visible only outside the boot
+        # silhouette on the left entry side... no: strands run vertical, so
+        # visibility is limited to the top/bottom edges outside the boot.
+        rear[0:4, 23:27] = [160, 60, 60, 255]    # shaft visible above the boot
+        rear[36:40, 23:27] = [160, 60, 60, 255]  # shaft visible below the boot
+        rear[4:36, 23:27] = [160, 60, 60, 255]   # shaft hidden inside the boot
+        rear[0:4, 37:41] = [60, 60, 160, 255]    # chain visible above
+        rear[36:40, 37:41] = [60, 60, 160, 255]  # chain visible below
+        rear[4:36, 37:41] = [60, 60, 160, 255]   # chain hidden inside
+        import cv2
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 8)
+        # Interior air gaps deep inside the opaque front — beyond the width
+        # budget of any genuinely visible seam edge — must stay empty. The
+        # hidden rear pixels passing behind the boot never seed backing, so
+        # the blob that nearest-hidden-donor expansion used to paint into the
+        # air corridor is impossible.
+        depth = cv2.distanceTransform((front[..., 3] == 255).astype(np.uint8),
+                                      cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        deep = patch & (depth > 8)
+        self.assertEqual(int(deep.sum()), 0,
+                         f'interior air gaps beyond the seam width budget must stay empty, got {int(deep.sum())}px')
+        # The deep air corridor between the hidden strands in particular.
+        corridor = patch[12:28, 28:37]
+        self.assertFalse(corridor.any(),
+                         f'occluded interior air corridor must stay empty, got {int(corridor.sum())}px')
+
+    def test_contour_backing_independent_hidden_block_near_seam_never_merges(self):
+        # A genuine butt seam sits next to an independent, fully occluded
+        # rear block parked only 2px inside the opaque front. Dilation-based
+        # superblock merging would glue the foreign block onto the seam mass
+        # (they are within 4px) and let it seed backing deep inside the
+        # front. The hidden block must keep its own connected-component
+        # identity: it is not the terminating continuation of the seam, so
+        # interior air far from the visible seam edge stays empty.
+        rear = np.zeros((30, 60, 4), np.uint8)
+        front = np.zeros((30, 60, 4), np.uint8)
+        front[2:28, 16:58] = [90, 90, 160, 255]
+        # Genuine seam: visible strip ends exactly at the front contour.
+        rear[6:18, 4:16] = [200, 120, 40, 255]
+        # Independent fully hidden foreign block parked flush against the
+        # front contour (x18 is 2px inside the edge), separated from the
+        # seam mass by only 2px of true transparent air and exactly matching
+        # the seam's y range (100% projection overlap) — a 10px-thick block,
+        # so thickness or end-face coverage heuristics could never keep it
+        # donorless. Only strict material continuity at alpha > 0 (never
+        # bridging alpha == 0 air) separates it from a genuine slit-split
+        # continuation.
+        rear[6:18, 18:28] = [60, 160, 60, 255]
+        import cv2
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 6)
+        self.assertTrue(patch.any(), 'the genuine seam itself must still back')
+        depth = cv2.distanceTransform((front[..., 3] == 255).astype(np.uint8),
+                                      cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        # Beyond the seam's own width budget only the hidden foreign block
+        # could reach: it must never seed backing.
+        deep = patch & (depth > 6)
+        self.assertEqual(int(deep.sum()), 0,
+                         f'independent hidden block must not seed backing, got {int(deep.sum())}px')
+        # Nothing filled with the foreign block's green anywhere.
+        filled = out[patch]
+        green = ((filled[:, 1] > 120) & (filled[:, 0] < 120)).sum()
+        self.assertEqual(int(green), 0, 'foreign hidden block colour must never appear in backing')
+
+    def test_contour_backing_u_shape_pass_through_never_extends(self):
+        # Pass-through piece whose two emergences connect around the outside
+        # of the front silhouette (U-shaped externals): visible connectivity
+        # tests cannot tell it apart from a terminating underlap, because
+        # everything outside is one component — which even mouths the contour
+        # as a valid flush seam at the entry. The hidden interior span still
+        # re-emerges at the exit, and must never seed backing.
+        rear = np.zeros((40, 70, 4), np.uint8)
+        front = np.zeros((40, 70, 4), np.uint8)
+        front[8:26, 20:50] = [90, 90, 160, 255]
+        colour = [160, 60, 60, 255]
+        # Valid flush seam entry: the piece runs flat along the bottom contour.
+        rear[26:30, 24:40] = colour
+        # Hidden interior span diving into the front at the left end of the
+        # seam mouth and running straight up through the interior.
+        rear[8:28, 24:34] = colour
+        # Exit emergence above the front.
+        rear[0:6, 24:34] = colour
+        # U-shaped external connection around the left side, outside the
+        # front silhouette: both emergences are ONE connected component.
+        rear[0:2, 12:34] = colour
+        rear[0:30, 12:14] = colour
+        rear[28:30, 12:24] = colour
+        import cv2
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 6)
+        # Interior air beyond the seam mouth's own width budget must stay
+        # empty: only the hidden pass-through span could ever reach it.
+        depth = cv2.distanceTransform((front[..., 3] == 255).astype(np.uint8),
+                                      cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        deep = patch & (depth > 8)
+        self.assertEqual(int(deep.sum()), 0,
+                         f'U-shaped pass-through must not seed interior backing, got {int(deep.sum())}px')
+        # The corridor right of the hidden span, high up inside the front, is
+        # more than one backing width away from every visible piece (the seam
+        # approach at the bottom and both emergences), so only a pass-through
+        # hidden donor could ever fill it.
+        corridor = patch[14:20, 38:43]
+        self.assertFalse(corridor.any(),
+                         f'interior air corridor beside the hidden span must stay empty, got {int(corridor.sum())}px')
+
+    def test_contour_backing_terminating_underlap_still_extends(self):
+        # Positive control for the pass-through filter: the same flush seam
+        # entry and the same 10px-wide hidden span, but the material
+        # terminates inside the front without ever re-emerging. Its hidden
+        # continuation is a legitimate underlap and must keep seeding backing.
+        rear = np.zeros((40, 70, 4), np.uint8)
+        front = np.zeros((40, 70, 4), np.uint8)
+        front[8:26, 20:50] = [90, 90, 160, 255]
+        colour = [160, 60, 60, 255]
+        rear[26:30, 24:40] = colour  # valid flush seam entry along the bottom edge
+        rear[8:28, 24:34] = colour   # terminating hidden continuation (10px wide)
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 6)
+        # Air right next to the hidden continuation (within the width budget
+        # of the terminating end) must receive backing — same probe corridor
+        # as the pass-through negative test.
+        near = patch[14:20, 38:43]
+        self.assertTrue(near.any(), 'terminating underlap backing must not regress')
+
+    def test_contour_backing_diagonal_crossing_corner_does_not_seed(self):
+        # Rotation invariance of the tangential contact measurement: a thin
+        # strip crossing the front contour diagonally at 45 degrees touches
+        # the boundary only across its own strip width, exactly like the
+        # perpendicular crossing, and must never seed backing.
+        import cv2
+        rear = np.zeros((40, 50, 4), np.uint8)
+        front = np.zeros((40, 50, 4), np.uint8)
+        front[6:34, 16:46] = [90, 90, 160, 255]
+        # 45-degree strip ~4px wide diving under the left contour edge.
+        strip = np.zeros((40, 50), np.uint8)
+        pts = np.array([[0, 30], [0, 34], [22, 12], [22, 8]], np.int32)
+        cv2.fillPoly(strip, [pts], 255)
+        rear[..., 3] = strip
+        rear[..., 0] = 200; rear[..., 1] = 80; rear[..., 2] = 80
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 8)
+        self.assertFalse(patch.any(),
+                         f'diagonal crossing corner must not seed backing at all, got {int(patch.sum())}px')
+
+    def test_contour_backing_isolated_crossing_corner_does_not_seed(self):
+        # A thin independent rear sliver that just dives under the front
+        # contour: its visible contact with the front edge is a tiny corner
+        # below the contiguous-run threshold, so it must never seed backing.
+        rear = np.zeros((30, 40, 4), np.uint8)
+        front = np.zeros((30, 40, 4), np.uint8)
+        front[4:26, 16:38] = [90, 90, 160, 255]
+        # Thin sliver diving perpendicularly under the front contour: it
+        # ends a couple of pixels inside the opaque front, so its visible
+        # seam contact is only its own width (2px) — far below the
+        # contiguous-run threshold. Such isolated crossing corner points
+        # (a weapon shaft or chain passing behind the body) must never seed
+        # backing expansions.
+        rear[15:17, 6:18] = [200, 80, 80, 255]
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 8)
+        self.assertFalse(patch.any(),
+                         'isolated crossing corner must not seed backing at all')
+
+    def test_contour_backing_true_seam_still_backs(self):
+        # Genuine butt seam: the rear arm ends exactly at the torso contour.
+        # Backing must still extend under the front within the width budget.
+        rear = np.zeros((20, 30, 4), np.uint8)
+        rear[4:16, 2:12] = [200, 120, 40, 255]
+        front = np.zeros((20, 30, 4), np.uint8)
+        front[4:16, 12:28] = [80, 80, 160, 255]
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 6)
+        self.assertTrue(patch.any(), 'true seam backing must not regress')
+        self.assertTrue(patch[5, 13], 'backing should begin right at the seam edge')
+        # Colours come from the visible seam edge mass.
+        filled = out[patch]
+        skin = ((filled[:, 0] > 150) & (filled[:, 1] > 80)).sum()
+        self.assertEqual(int(skin), int(patch.sum()))
+
     def test_contour_backing_closes_interior_alpha_pinholes_without_static_drift(self):
         front = np.zeros((18, 24, 4), np.uint8)
         rear = np.zeros_like(front)

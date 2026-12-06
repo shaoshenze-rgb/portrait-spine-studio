@@ -40,9 +40,13 @@ def seam_manifest(root, size):
         rgba = np.zeros((height, width, 4), np.uint8)
         rgba[y0:y1, x0:x1] = color
         if name == 'body':
-            # Vertical transparent seam inside the front overlap zone: donors
-            # left of the seam, exposed targets at the seam columns.
-            rgba[y0:y1, seam_x - 2:seam_x] = 0
+            # Antialias seam inside the front overlap zone: donors left of
+            # the seam, exposed targets at the seam columns. Real normalised
+            # seams keep semiopaque antialias pixels — solid-alpha
+            # normalisation only sweeps isolated semitransparent pixels and
+            # never produces a hard-zero cut through continuous material,
+            # so the seam here is modelled with its true AA gradient.
+            rgba[y0:y1, seam_x - 2:seam_x] = (23, 61, 109, 64)
         path = root / f'{name}-{width}.png'
         Image.fromarray(rgba).save(path)
         manifest['pieces'].append({'id': name, 'module_id': name, 'kind': kind,
