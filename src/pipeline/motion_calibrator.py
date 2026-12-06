@@ -173,6 +173,16 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
             allowed_min[mid] = headroom_allowed(mid)
     base_scales = dict(scales)
     seam_factors = {}
+    def ancestor_of(ancestor, mid):
+        """True when `ancestor` is a strict parent-chain ancestor of `mid`."""
+        seen, cur = set(), modules.get(mid, {}).get('parent')
+        while cur is not None and cur not in seen:
+            if cur == ancestor:
+                return True
+            seen.add(cur)
+            cur = modules.get(cur, {}).get('parent')
+        return False
+
     seam_actions = {}
     for seam in round_state.get('needs_review') or []:
         width = seam.get('required_width_px', 0.)
@@ -180,10 +190,28 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
             continue
         ratio = PRESS_MARGIN * limit_px / width
         sides = [piece_owner.get(seam.get('rear')), piece_owner.get(seam.get('front'))]
+        # A rigid integrated sway weapon rotates around its own pivot regardless
+        # of its ancestors: scaling an ancestor side never reduces the weapon's
+        # independent rotation, so an ancestor-vs-weapon seam separation can only
+        # shrink by pressing the weapon itself. Pressing the ancestor (the old
+        # min-headroom pick) consumed that side's floor headroom for zero seam
+        # improvement and deadlocked the calibration loop (portrait 19 scythe).
+        sway_sides = [mid for mid in dict.fromkeys(sides) if mid in sway_weapon_ids]
+        restrict_to = None
+        for sway_mid in sway_sides:
+            other = next((mid for mid in sides if mid != sway_mid), None)
+            if other is not None and ancestor_of(other, sway_mid):
+                restrict_to = sway_mid
+                break
         candidates = []
         conflicts = []
         for mid in dict.fromkeys(sides):
             if mid is None or not adjustable(mid):
+                continue
+            if restrict_to is not None and mid != restrict_to:
+                # Excluded ancestor sides must not shadow the restricted weapon's
+                # own state: their floor_raise/hardware conflicts are irrelevant
+                # to a seam only the weapon can close.
                 continue
             if any(action['kind'] in ('floor_raise', 'hardware_press')
                    for action in actions.get(mid, [])):
@@ -201,6 +229,12 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
                 continue
             if allowed < 0.98:
                 candidates.append((mid, allowed))
+        if not candidates and restrict_to is not None and not conflicts:
+            unresolved.append({'seam': [seam.get('rear'), seam.get('front')],
+                               'required_width_px': width, 'limit_px': limit_px,
+                               'reason': 'sway_weapon_not_pressable_above_floor',
+                               'module': restrict_to})
+            continue
         if not candidates:
             if conflicts:
                 first = conflicts[0]

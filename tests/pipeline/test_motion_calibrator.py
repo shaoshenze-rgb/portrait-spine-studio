@@ -251,6 +251,112 @@ class DecideAdjustmentTests(unittest.TestCase):
         self.assertAlmostEqual(scales['cape'], round(1.08 / (6.0 / 1.9), 4), places=3)
         self.assertFalse(unresolved)
 
+    def test_sway_weapon_ancestor_seam_presses_weapon_not_ancestor(self):
+        # Regression (portrait 19 scythe): a rigid integrated sway weapon rotates
+        # around its own pivot regardless of torso scaling, so pressing the torso
+        # side of the weapon-body seam never reduces their separation. The old
+        # min-headroom pick crushed the torso from 1.0 toward 0.39 across six
+        # rounds while the seam width stayed constant. Only the weapon side may
+        # absorb the press.
+        modules = [module('torso', 'torso', motionProfile='breath', parent=None),
+                   module('weapon', 'weapon', shape='rigid')]
+        rows = [floor_row('torso', 'torso', 2.5, 30.0, True, category='limbs'),
+                floor_row('weapon', 'weapon', 3.2, 50.0, True, category='weapon')]
+        seam = {'rear': 'weapon', 'front': 'torso', 'required_width_px': 52}
+        scales, actions, unresolved, _ceil = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 47, 3942,
+            sway_weapon_ids={'weapon'})
+        self.assertEqual(scales['torso'], 1.0)
+        self.assertLess(scales['weapon'], 1.0)
+        self.assertEqual(actions['weapon'][0]['kind'], 'seam_press')
+        # ratio = 0.92*47/52 = 0.8315; weapon margin is generous so the press
+        # lands near that ratio rather than the floor cushion.
+        self.assertAlmostEqual(scales['weapon'], round(max(0.92 * 47 / 52, 0.0), 4), places=3)
+        self.assertFalse(unresolved)
+
+    def test_sway_weapon_ancestor_seam_unpressable_reports_honestly(self):
+        # When the sway weapon itself hugs its floor, the seam must surface as
+        # unresolved instead of silently crushing the ineffective ancestor.
+        modules = [module('torso', 'torso', motionProfile='breath', parent=None),
+                   module('weapon', 'weapon', shape='rigid')]
+        rows = [floor_row('torso', 'torso', 2.5, 18.0, True, category='limbs'),
+                floor_row('weapon', 'weapon', 1.02, 10.2, True, category='weapon')]
+        seam = {'rear': 'weapon', 'front': 'torso', 'required_width_px': 80}
+        scales, actions, unresolved, _ceil = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 47, 1000,
+            sway_weapon_ids={'weapon'})
+        self.assertEqual(scales['torso'], 1.0)
+        self.assertEqual(scales['weapon'], 1.0)
+        self.assertEqual(len(unresolved), 1)
+        self.assertEqual(unresolved[0]['reason'], 'sway_weapon_not_pressable_above_floor')
+        self.assertEqual(unresolved[0]['module'], 'weapon')
+
+    def test_sway_restriction_does_not_apply_to_non_ancestor_seams(self):
+        # A sway weapon pressed against an unrelated module keeps the ordinary
+        # min-headroom selection: both sides move independently there.
+        modules = [module('cape', 'cape', parent=None),
+                   module('weapon', 'weapon', shape='rigid', parent=None)]
+        rows = [floor_row('cape', 'cape', 3.9, 15.0, True, category='soft'),
+                floor_row('weapon', 'weapon', 1.5, 20.0, True, category='weapon')]
+        seam = {'rear': 'weapon', 'front': 'cape', 'required_width_px': 200}
+        scales, actions, unresolved, _ceil = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000,
+            sway_weapon_ids={'weapon'})
+        # The cape carries far more headroom; with no ancestor relation the
+        # ordinary rule presses the livelier side.
+        self.assertLess(scales['cape'], 1.0)
+        self.assertEqual(scales['weapon'], 1.0)
+        self.assertFalse(unresolved)
+
+    def test_sway_unpressable_not_shadowed_by_ancestor_conflict(self):
+        # Regression: when the sway weapon has no floor headroom AND its excluded
+        # ancestor side happens to take a floor_raise the same round, the report
+        # must still be sway_weapon_not_pressable_above_floor — the ancestor's
+        # conflict is irrelevant to a seam only the weapon can close.
+        modules = [module('torso', 'torso', motionProfile='breath', parent=None),
+                   module('weapon', 'weapon', shape='rigid')]
+        rows = [floor_row('torso', 'torso', 1.0, 1.4, False, category='limbs'),
+                floor_row('weapon', 'weapon', 1.02, 10.2, True, category='weapon')]
+        seam = {'rear': 'weapon', 'front': 'torso', 'required_width_px': 80}
+        scales, actions, unresolved, _ceil = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 47, 1000,
+            sway_weapon_ids={'weapon'})
+        # The torso was floor-raised this round (sanity: the conflict exists)...
+        self.assertEqual(actions['torso'][0]['kind'], 'floor_raise')
+        # ...but the seam must still be attributed to the weapon honestly.
+        self.assertEqual(len(unresolved), 1)
+        self.assertEqual(unresolved[0]['reason'], 'sway_weapon_not_pressable_above_floor')
+        self.assertEqual(unresolved[0]['module'], 'weapon')
+        self.assertEqual(scales['torso'], round(scales['torso'], 4))  # only the floor_raise applies
+        self.assertFalse(any(a['kind'] == 'seam_press' for acts in actions.values() for a in acts))
+
+    def test_sway_restriction_covers_multi_hop_ancestor_chains(self):
+        # Regression: weapon -> grip host -> torso — a seam against any rigid
+        # ancestor in the chain may only be closed by pressing the weapon.
+        modules = [module('torso', 'torso', motionProfile='breath', parent=None),
+                   module('grip_arm', 'arm', parent='torso'),
+                   module('weapon', 'weapon', shape='rigid', parent='grip_arm')]
+        rows = [floor_row('torso', 'torso', 2.5, 18.0, True, category='limbs'),
+                floor_row('grip_arm', 'arm', 2.5, 4.0, True, category='limbs'),
+                floor_row('weapon', 'weapon', 3.2, 50.0, True, category='weapon')]
+        seam = {'rear': 'weapon', 'front': 'torso', 'required_width_px': 52}
+        scales, actions, unresolved, _ceil = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 47, 3942,
+            sway_weapon_ids={'weapon'})
+        self.assertEqual(scales['torso'], 1.0)
+        self.assertEqual(scales['grip_arm'], 1.0)
+        self.assertLess(scales['weapon'], 1.0)
+        self.assertEqual(actions['weapon'][0]['kind'], 'seam_press')
+        self.assertFalse(unresolved)
+        # Same for the direct grip host seam.
+        seam2 = {'rear': 'weapon', 'front': 'grip_arm', 'required_width_px': 52}
+        scales2, actions2, unresolved2, _c2 = decide_adjustments(
+            state(modules, floor_modules=rows, needs_review=[seam2]), POLICY, 47, 3942,
+            sway_weapon_ids={'weapon'})
+        self.assertEqual(scales2['grip_arm'], 1.0)
+        self.assertLess(scales2['weapon'], 1.0)
+        self.assertFalse(unresolved2)
+
     def test_effect_group_modules_are_never_seam_pressed_below_floor(self):
         # Shape-preserved locked effects ride the parent chain: pressing their
         # motion_scale does not reduce seam travel, so it must never be applied
