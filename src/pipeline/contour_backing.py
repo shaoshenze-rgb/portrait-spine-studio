@@ -206,19 +206,70 @@ def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *
     return pairs
 
 
-def extend_under_contour(rear, front_alpha, width):
-    """Copy nearest opaque rear material into empty areas under the opaque front."""
+def extend_under_contour(rear, front_alpha, width, *, outline_inset_px=2):
+    """Copy nearest opaque rear material into empty areas under the opaque front.
+
+    Anime-style linework wraps filled regions in a dark 1-2px outline, so a
+    verbatim nearest-donor copy smears that outline tens of pixels into the
+    backing (visible as grey-black debris when motion exposes the seam).
+    When the nearest donor is such a dark outline pixel and the mass behind
+    it continues into a lighter interior, the backing copies that interior
+    colour instead. Every other donor — coloured fills, halos, thin strokes —
+    keeps its verbatim colour: the fix targets only the outline-smearing
+    artifact and never repaints legitimate material."""
     donors = rear[..., 3] == 255
     if not donors.any():
         return np.zeros(rear.shape[:2], dtype=bool)
-    distance, labels = cv2.distanceTransformWithLabels(
-        (~donors).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    # All nearest-donor lookups use the exact euclidean coordinate transform:
+    # OpenCV's fixed-size masks and scanline labels can pick different donor
+    # coordinates in near-equidistant multi-colour regions, and its label ids
+    # never identify donor pixels at all.
+    from scipy.ndimage import distance_transform_edt
+    donor_distance, indices = distance_transform_edt(~donors, return_indices=True)
+    distance = donor_distance
     patch = (distance <= width) & (rear[..., 3] == 0) & (front_alpha == 255)
-    if patch.any():
-        samples = np.zeros((int(labels.max()) + 1, 4), dtype=np.uint8)
-        samples[labels[donors]] = rear[donors]
-        rear[patch] = samples[labels[patch]]
+    if not patch.any():
+        return patch
+    patch_y, patch_x = np.nonzero(patch)
+    donor_y = indices[0][patch_y, patch_x]
+    donor_x = indices[1][patch_y, patch_x]
+    fill = rear[donor_y, donor_x].copy()
+    inset = max(0, int(outline_inset_px))
+    if inset > 0:
+        # Interior depth needs the transform of the donor mass itself
+        # (the forward transform is zero at every donor pixel).
+        depth = cv2.distanceTransform(donors.astype(np.uint8), cv2.DIST_L2,
+                                      cv2.DIST_MASK_PRECISE)
+        interior = depth >= inset + 1
+        if interior.any():
+            inner_distance, interior_indices = distance_transform_edt(
+                ~interior, return_indices=True)
+            inner_y = interior_indices[0][patch_y, patch_x]
+            inner_x = interior_indices[1][patch_y, patch_x]
+            # Interior colours come from the exact same coordinates so
+            # tie-breaking can never pair a donor with a foreign interior.
+            inner_fill = rear[inner_y, inner_x]
+            # Replacement is restricted to dark outline donors whose interior
+            # continuation is both lighter and reasonably close — interior
+            # behind distant thin strokes belongs to another mass. The donor
+            # must itself sit inside the outline depth band, and donor and
+            # interior sample must belong to the same opaque connected
+            # component: a black stroke of one part must never borrow the
+            # bright interior of a neighbouring independent piece, and wide
+            # dark shading must never be mistaken for linework.
+            dark_donor = (fill[:, 0] < 96) & (fill[:, 1] < 96) & (fill[:, 2] < 96)
+            lighter_inner = ~((inner_fill[:, 0] < 96) & (inner_fill[:, 1] < 96) & (inner_fill[:, 2] < 96))
+            nearby = inner_distance[patch_y, patch_x] <= donor_distance[patch_y, patch_x] + inset + 4.0
+            components = cv2.connectedComponents(
+                donors.astype(np.uint8), connectivity=8)[1]
+            donor_depth = depth[donor_y, donor_x]
+            in_band = donor_depth <= float(inset)
+            same_part = components[donor_y, donor_x] == components[inner_y, inner_x]
+            use_inner = dark_donor & lighter_inner & nearby & in_band & same_part
+            fill[use_inner] = inner_fill[use_inner]
+    rear[patch] = fill
     return patch
+
 
 
 def _verified_canvas_air(material, root, source_parts_dir):

@@ -42,6 +42,139 @@ class SolidAlphaTests(unittest.TestCase):
                         verify_solid_alpha(raw, 'a'*64, dict(record, normalized_source_sha256=_sha(path)),
                                            root=folder)
 
+    def test_contour_backing_copies_interior_fill_not_black_outline(self):
+        # Region: 2px black outline wrapping a colored fill interior.
+        rear = np.zeros((20, 30, 4), np.uint8)
+        rear[4:16, 2:12] = [10, 10, 10, 255]  # black shell
+        rear[6:14, 4:10] = [200, 120, 40, 255]  # colored interior fill
+        front = np.zeros((20, 30, 4), np.uint8)
+        front[2:18, 12:28] = [80, 80, 160, 255]  # front covering area to the right
+        width = 8
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], width)
+        self.assertTrue(patch.any())
+        filled = out[patch]
+        # Pixels close to the contour must carry the interior fill colour,
+        # never the black outline that a verbatim nearest-donor copy smears.
+        blacks = ((filled[:, 0] < 60) & (filled[:, 1] < 60) & (filled[:, 2] < 60)).sum()
+        colored = ((filled[:, 0] > 150) & (filled[:, 1] > 80)).sum()
+        self.assertEqual(int(blacks), 0)
+        self.assertGreater(int(colored), int(patch.sum()) // 2)
+
+    def test_contour_backing_thin_stroke_keeps_true_colour(self):
+        # 2px-wide pure black stroke: eroded interior is empty, so the backing
+        # must fall back to the true nearest donor instead of dropping pixels.
+        rear = np.zeros((16, 26, 4), np.uint8)
+        rear[4:14, 4:6] = [12, 12, 12, 255]  # 2px black stroke
+        front = np.zeros((16, 26, 4), np.uint8)
+        front[2:15, 8:24] = [200, 200, 200, 255]
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 6)
+        self.assertTrue(patch.any())
+        filled = out[patch]
+        blacks = ((filled[:, 0] < 60) & (filled[:, 1] < 60) & (filled[:, 2] < 60)).sum()
+        self.assertEqual(int(blacks), int(patch.sum()))
+
+    def test_contour_backing_black_stroke_never_borrows_foreign_bright_piece(self):
+        # A 2px black stroke of one part is the nearest donor for backing
+        # pixels, while a separate thick bright piece sits close by. The
+        # stroke backing must keep the stroke's own black: sampling the
+        # bright interior of the neighbouring independent piece would be a
+        # cross-part colour leak.
+        rear = np.zeros((30, 30, 4), np.uint8)
+        rear[4:16, 12:14] = [12, 12, 12, 255]  # vertical 2px black stroke
+        rear[2:18, 20:29] = [200, 120, 40, 255]  # separate bright thick piece
+        front = np.zeros((30, 30, 4), np.uint8)
+        front[2:18, 14:28] = [90, 90, 160, 255]
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 6)
+        self.assertTrue(patch.any())
+        # Pixels hugging the stroke (x 14-15, well inside the front alpha and
+        # nearer to the stroke than to the bright piece) must stay black.
+        stroke_side = patch.copy()
+        stroke_side[:, 16:] = False
+        stroke_side[:, :14] = False
+        self.assertTrue(stroke_side.any())
+        filled = out[stroke_side]
+        blacks = ((filled[:, 0] < 60) & (filled[:, 1] < 60) & (filled[:, 2] < 60)).sum()
+        self.assertEqual(int(blacks), int(stroke_side.sum()))
+
+    def test_contour_backing_wide_dark_shading_is_not_treated_as_outline(self):
+        # A wide dark mass (depth well beyond the 1-2px linework band) is
+        # shading, not an outline: its backing must keep the dark colour even
+        # when a lighter interior exists deeper inside the same component.
+        rear = np.zeros((24, 40, 4), np.uint8)
+        rear[2:22, 2:14] = [30, 28, 30, 255]  # wide dark shell, depth ~6
+        rear[10:14, 6:10] = [190, 130, 60, 255]  # small bright core deep inside
+        front = np.zeros((24, 40, 4), np.uint8)
+        front[2:22, 14:38] = [90, 90, 160, 255]
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 6)
+        self.assertTrue(patch.any())
+        filled = out[patch]
+        darks = ((filled[:, 0] < 96) & (filled[:, 1] < 96) & (filled[:, 2] < 96)).sum()
+        self.assertEqual(int(darks), int(patch.sum()))
+
+    def test_contour_backing_equidistant_donors_pick_consistent_coordinate(self):
+        # Donors of different colours at different distances: every backing
+        # pixel must copy the colour of its exact euclidean nearest donor,
+        # never a blend, a farther donor, or a foreign colour. Repeated calls
+        # must be deterministic.
+        rear = np.zeros((22, 30, 4), np.uint8)
+        rear[4:18, 2:8] = [10, 10, 10, 255]  # black outline shell, left
+        rear[6:16, 4:7] = [200, 120, 40, 255]  # bright interior, left
+        rear[4:18, 14:20] = [180, 140, 60, 255]  # solid bright block, right
+        front = np.zeros((22, 30, 4), np.uint8)
+        front[2:20, 8:14] = [90, 90, 160, 255]
+        expected = rear.copy()
+        out = rear.copy()
+        patch = extend_under_contour(out, front[..., 3], 6)
+        self.assertTrue(patch.any())
+        # Exact expectation per pixel, computed with the reference euclidean
+        # coordinate transform: nearest donor wins, interior replacement is
+        # only correct when that donor is black outline inside the depth band.
+        from scipy.ndimage import distance_transform_edt
+        import cv2
+        donors = rear[..., 3] == 255
+        indices = distance_transform_edt(~donors, return_indices=True)[1]
+        depth = cv2.distanceTransform(donors.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        interior = depth >= 3
+        py, px = np.nonzero(patch)
+        for y, x in zip(py.tolist(), px.tolist()):
+            dy, dx = int(indices[0][y, x]), int(indices[1][y, x])
+            donor_colour = tuple(int(v) for v in rear[dy, dx][:3])
+            got = tuple(int(v) for v in out[y, x][:3])
+            is_black = all(v < 96 for v in donor_colour)
+            if is_black and depth[dy, dx] <= 2.0 and interior.any():
+                inner_idx = distance_transform_edt(~interior, return_indices=True)[1]
+                iy, ix = int(inner_idx[0][y, x]), int(inner_idx[1][y, x])
+                comp = cv2.connectedComponents(donors.astype(np.uint8), connectivity=8)[1]
+                same = comp[dy, dx] == comp[iy, ix]
+                inner_colour = tuple(int(v) for v in rear[iy, ix][:3])
+                lighter = not all(v < 96 for v in inner_colour)
+                inner_dist = distance_transform_edt(~interior)[y, x]
+                donor_dist = distance_transform_edt(~donors)[y, x]
+                if same and lighter and inner_dist <= donor_dist + 2 + 4.0:
+                    self.assertEqual(got, inner_colour,
+                                     f'({x},{y}) interior replacement colour mismatch')
+                    continue
+            self.assertEqual(got, donor_colour,
+                             f'({x},{y}) must copy exact nearest donor colour')
+        # Right corridor pixels must come from the right bright block, left
+        # corridor pixels from the outlined piece — never crossed over.
+        right = patch.copy()
+        right[:, :11] = False
+        self.assertTrue(right.any(), 'right corridor patch pixels missing')
+        left = patch.copy()
+        left[:, 11:] = False
+        self.assertTrue(left.any(), 'left corridor patch pixels missing')
+        right_colours = {tuple(int(v) for v in row[:3]) for row in out[right]}
+        self.assertEqual(right_colours, {(180, 140, 60)})
+        # Determinism: identical input must produce byte-identical output.
+        second = rear.copy()
+        extend_under_contour(second, front[..., 3], 6)
+        np.testing.assert_array_equal(out, second)
+
     def test_contour_backing_closes_interior_alpha_pinholes_without_static_drift(self):
         front = np.zeros((18, 24, 4), np.uint8)
         rear = np.zeros_like(front)
