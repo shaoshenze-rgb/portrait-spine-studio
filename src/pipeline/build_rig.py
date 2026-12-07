@@ -2,7 +2,7 @@
 
 Supports:
 - `region` attachments and weighted `mesh` attachments (`grid_mesh`);
-- weight recipes: `chain`, `linear_y`, `linear_x`, `limb`, `radial`, and `contact_dist`
+- weight recipes: `chain`, `linear_y`, `linear_x`, `limb`, `radial`, `planted`, and `contact_dist`
   (distance-based contact weights matching Erika v2's CONTACT_DIST so overlapping arm/hair/torso seams never slide);
 - 1-bone and 2-bone IK constraints (auto-computing `bendPositive` when omitted);
 - zero-at-start cubic-bezier 8s periodic loop + optional `twitch` + preset application + `gain`;
@@ -452,6 +452,25 @@ def _compute_mesh_weights(
         cols = [base_w] + ws_list
         names = [base_bone] + cnames
         slot_bone = recipe.get("slot_bone", base_bone)
+    elif rtype == "planted":
+        # Grounded long weapon: the sway driver rotates around its grip pivot while a
+        # static plant bone at the ground tip holds the contact end in place. The pin
+        # lives purely in vertex weights, so baking or calibration scaling of the
+        # driver motion can never lift or slide the tip.
+        driver = recipe["bone"]
+        plant_bone = recipe["plant_bone"]
+        pivot = np.asarray(recipe["pivot"], dtype=np.float64)
+        tip = np.asarray(recipe["tip"], dtype=np.float64)
+        axis = tip - pivot
+        length = float(np.linalg.norm(axis))
+        if length < 32.0:
+            raise ValueError("planted weapon requires a shaft length of at least 32px")
+        u0, u1 = recipe.get("blend", [0.5, 0.9])
+        f = np.clip(((P - pivot) @ axis) / (length * length), 0.0, 1.0)
+        u = smoothstep(float(u0), float(u1), f)
+        cols = [1.0 - u, u]
+        names = [driver, plant_bone]
+        slot_bone = recipe.get("slot_bone", driver)
     elif rtype == "contact_dist":
         base_bone = recipe["base_bone"]
         contacts = recipe["contacts"]  # list of {part, bone, d_in, d_out}

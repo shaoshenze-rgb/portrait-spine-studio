@@ -810,6 +810,70 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
                 matrix=renderer.sk.by_name[m['bone']].matrix()[:,:2]
                 rigid_error=max(rigid_error,float(np.abs(np.linalg.svd(matrix,compute_uv=False)-1).max()))
     report['rigid_max_singular_deviation']=rigid_error
+    # Planted weapon tips must stay within 0.5px of their rest ground contact
+    # for the whole loop. Drift is measured on the actual skinned mesh
+    # vertices nearest the rest contact point, so an open lift-off gap cannot
+    # hide behind enclosed-hole-only gap accounting.
+    planted_report={}
+    has_planted=any((m.get('plantedParts')or[])and isinstance(m.get('plantTip'),(list,tuple))and len(m.get('plantTip'))==2 for m in modules)
+    slot_by_name={row['name']:row for row in renderer.sk.slots}if has_planted else {}
+    alpha_nz=np.nonzero(base[...,3]>8)
+    body_h=float(alpha_nz[0].max()-alpha_nz[0].min()+1)if alpha_nz[0].size else float(base.shape[0])
+    tip_limit=max(0.5,0.5*body_h/1080.0)
+    for m in modules:
+        planted=[name for name in (m.get('plantedParts')or[])if name in slot_by_name]
+        tip=m.get('plantTip')
+        if not planted or not isinstance(tip,(list,tuple))or len(tip)!=2:
+            continue
+        tip_xy=np.asarray(tip,dtype=float)*np.array([float(getattr(renderer,'_canvas_sx',1.0)),float(getattr(renderer,'_canvas_sy',1.0))])
+        record={'pieces':planted,'maxTipDriftPx':0.0,'time':0.0,'measuredPieces':[],'limitPx':tip_limit,'passed':True}
+        renderer.pose(None)
+        rest_vertices={}
+        anchor_index={}
+        plant_bi=renderer.sk.bone_index.get(m.get('plantBone'))
+        for name in planted:
+            slot=slot_by_name[name]
+            world,_,_,att=renderer.sk.attachment_vertices(slot)
+            rest=np.asarray(renderer.to_canvas(world),dtype=float)
+            # Measure every fully pinned vertex (plant weight >= 0.99), independent
+            # of any radius or the declared tip: a tampered plantTip cannot narrow
+            # the anchor set, and render scale cannot cut vertices out.
+            idx=np.array([],dtype=int)
+            if plant_bi is not None and att.get('type')=='mesh' and len(att.get('vertices',[]))!=len(att.get('uvs',[])):
+                data=att['vertices'];i=0;k=0
+                n=len(rest)
+                pw=np.zeros(n)
+                while i<len(data) and k<n:
+                    cnt=int(data[i]);i+=1
+                    for _ in range(cnt):
+                        bi,wt=int(data[i]),float(data[i+3]);i+=4
+                        if bi==plant_bi:pw[k]=wt
+                    k+=1
+                idx=np.nonzero(pw>=0.99)[0]
+            rest_vertices[name]=rest
+            anchor_index[name]=idx
+        for t in times:
+            renderer.pose(t)
+            for name in planted:
+                if not len(anchor_index[name]):
+                    continue
+                world,_,_,_=renderer.sk.attachment_vertices(slot_by_name[name])
+                cur=np.asarray(renderer.to_canvas(world),dtype=float)
+                if cur.shape!=rest_vertices[name].shape:
+                    continue
+                idx=anchor_index[name]
+                drift=float(np.linalg.norm(cur[idx]-rest_vertices[name][idx],axis=1).max())
+                if drift>record['maxTipDriftPx']:
+                    record['maxTipDriftPx']=drift;record['time']=t
+                if name not in record['measuredPieces']:
+                    record['measuredPieces'].append(name)
+        # Every declared planted piece must contribute measured pin anchors:
+        # a piece whose weights are all blended (< 0.99) is not anchored at all
+        # and must not hide behind a sibling that is.
+        record['passed']=(sorted(record['measuredPieces'])==sorted(planted))and record['maxTipDriftPx']<=tip_limit
+        planted_report[m['id']]=record
+    if planted_report:
+        report['planted_tip']=planted_report
     report['material_seams'] = _material_seams(frames, times, parts_dir, material) if parts_dir is not None and material else []
     rows.extend(('Seam: ' + ' / '.join(record['pair']), record) for record in report['material_seams'])
     if stress_renderer is not None and parts_dir is not None and material:

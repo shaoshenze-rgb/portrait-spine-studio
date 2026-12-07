@@ -28,8 +28,11 @@ def general_rig_review_gates(diagnostics, *, grip_failures):
     pressure = primary_pressure_status(diagnostics.get('exposure_stress'))
     issues = {'local_layer_pixel_bleed', 'separated_soft_islands', 'duplicate_layer_silhouette', 'visible_layer_residue'}
     warnings = diagnostics['cleanup'].get('warnings', [])
+    planted_tip = dynamic.get('planted_tip') or {}
+    planted_tip_failed = any(record.get('passed') is False for record in planted_tip.values())
     gates.update(
         no_gaps=False if (dynamic['new_gap']['area_px'] or pressure == 'fail'
+                          or planted_tip_failed
                           or has_contour_backing_limit(diagnostics)) else None,
         no_deformation=dynamic['rigid_max_singular_deviation'] < 1e-5,
         one_object_per_part=False if any(warning.get('code') in issues for warning in warnings) else None,
