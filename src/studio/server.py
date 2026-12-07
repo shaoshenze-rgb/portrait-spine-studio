@@ -1740,10 +1740,15 @@ class StudioJobManager:
                     or payload.get('seams_at_100_percent') is not True):
                 raise ValueError('请记录执行方或 lead、实际复核人、完整循环、100% 接缝查看及至少八个有效帧号。')
             pending = {key for key, value in machine.items() if value is None}
-            if (not isinstance(gates, dict) or not pending <= gates.keys() <= machine.keys()
+            provided = gates if isinstance(gates, dict) else {}
+            missing = sorted(pending - set(provided))
+            if (not isinstance(gates, dict) or missing or not set(provided) <= set(machine)
                     or any(type(value) is not bool or (key not in pending and value)
-                           for key, value in gates.items())):
-                raise ValueError('请逐项填写待人工复核的硬门槛。')
+                           for key, value in provided.items())):
+                detail = '请逐项填写待人工复核的硬门槛。'
+                if missing:
+                    detail += '还缺：' + '、'.join(missing)
+                raise ValueError(detail)
             failures = [key for key, value in {**machine, **gates}.items() if value is False]
             note = payload.get('fix_note')
             if failures and (not isinstance(note, str) or not note.strip()):

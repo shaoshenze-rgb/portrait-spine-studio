@@ -23,6 +23,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def parse_selfcheck_gates(items):
+    """Each human gate is one --gate name=pass|fail. A repeated name is an error."""
+    gates = {}
+    for item in items or []:
+        name, separator, value = str(item).partition('=')
+        if not separator or not name or value not in ('pass', 'fail'):
+            raise ValueError('人工门结论只能是 pass 或 fail')
+        if name in gates:
+            raise ValueError(f'人工门 {name} 重复了，请只保留一个结论')
+        gates[name] = value == 'pass'
+    return gates
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='通过当前 Cindy 对话准备立绘、提交分析并查看本机任务。应用不直接调用模型。')
     parser.add_argument('--base-url', default='http://127.0.0.1:8765', help='本机 Studio 地址；默认 http://127.0.0.1:8765')
@@ -51,10 +64,11 @@ def main(argv=None) -> int:
     selfcheck.add_argument('--evidence', required=True, type=Path)
     record = sub.add_parser('selfcheck', help='执行方或 lead 记录当前版本的人工复核')
     record.add_argument('--job', required=True)
-    record.add_argument('--role', required=True, choices=('executor', 'lead'))
-    record.add_argument('--reviewer', required=True)
-    record.add_argument('--frames', required=True, help='逗号分隔的帧号，至少 8 个')
-    record.add_argument('--gate', action='append', default=[], help='人工门结论，例如 no_visible_effect_cut=pass')
+    record.add_argument('--list-pending', action='store_true', help='只列出当前待人工复核的门，不写入')
+    record.add_argument('--role', choices=('executor', 'lead'))
+    record.add_argument('--reviewer')
+    record.add_argument('--frames', help='逗号分隔的帧号，至少 8 个')
+    record.add_argument('--gate', action='append', default=[], help='每个人工门单独传一次，例如 --gate no_gaps=pass')
     record.add_argument('--full-loop-observed', action='store_true')
     record.add_argument('--seams-at-100', action='store_true')
     record.add_argument('--fix-note', default='')
@@ -117,15 +131,16 @@ def main(argv=None) -> int:
         elif args.command == 'general-rig-selfcheck':
             output = request('/api/jobs/' + args.job + '/general-rig-selfcheck',
                              json.loads(args.evidence.read_text(encoding='utf-8')))
+        elif args.command == 'selfcheck' and args.list_pending:
+            current = request('/api/jobs/' + args.job)
+            measured = (current.get('canvas_diagnostics') or {}).get('general_rig_gates') or {}
+            output = {'job_id': current['job_id'], 'pending_gates': [key for key, value in measured.items() if value is None]}
         elif args.command == 'selfcheck':
+            if not args.role or not args.reviewer or not args.frames:
+                raise ValueError('记录复核需要 --role、--reviewer 和 --frames')
             current = request('/api/jobs/' + args.job)
             frames = [int(item) for item in args.frames.split(',') if item.strip()]
-            gates = {}
-            for item in args.gate:
-                name, _, value = item.partition('=')
-                if value not in ('pass', 'fail'):
-                    raise ValueError('人工门结论只能是 pass 或 fail')
-                gates[name] = value == 'pass'
+            gates = parse_selfcheck_gates(args.gate)
             output = request('/api/jobs/' + args.job + '/general-rig-selfcheck', {
                 'expected_rig_version': current['rig_version'], 'role': args.role,
                 'reviewer': args.reviewer, 'frames': frames, 'gates': gates,

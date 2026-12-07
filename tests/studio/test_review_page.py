@@ -227,6 +227,29 @@ class ReviewPageTests(unittest.TestCase):
         diagnostics.pop('review_gates', None)
         return diagnostics
 
+    def test_selfcheck_names_pending_gates_from_the_real_review(self):
+        from src.gates.human_preview import general_rig_review_gates
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        measured = general_rig_review_gates({
+            'dynamic_checks': {'new_gap': {'area_px': 0}, 'rigid_max_singular_deviation': 0},
+            'motion_floor': {'status': 'pass', 'independent_motion_groups': {'review_moving_count': 2}},
+            'cleanup': {'warnings': []},
+            'original_material_composite_diff': {'maxRGBA': 0, 'pixelsOver2': 0},
+            'original_rest_composite_diff': {'maxRGBA': 0, 'pixelsOver2': 0},
+        }, grip_failures=[])
+        self.assertIsNone(measured['no_gaps'])
+        self.assertIsNone(measured['one_object_per_part'])
+        self.assertIsNone(measured['no_visible_effect_cut'])
+        internal['canvas_diagnostics']['general_rig_gates'] = measured
+        status, body = self.host.post(path + '/general-rig-selfcheck', {
+            'expected_rig_version': job['rig_version'], 'role': 'executor', 'reviewer': 'Ana',
+            'frames': list(range(8)), 'full_loop_observed': True, 'seams_at_100_percent': True,
+            'gates': {'no_visible_effect_cut': True}})
+        self.assertEqual(status, 400, body)
+        self.assertIn('no_gaps', body['message'])
+        self.assertIn('one_object_per_part', body['message'])
+
     def test_p4_preview_records_both_reviews_before_signoff(self):
         path, _, job = self.host.preview_fixture()
         internal = self.host.manager._jobs[job['job_id']]
@@ -482,6 +505,14 @@ class ReviewBoundaryTests(unittest.TestCase):
             {'review_policy': 'not-a-known-policy'}, general_rig_contract=True))
         self.assertIsNone(validate_signoff_gate_evidence(
             {'review_policy': 'not-a-known-policy', 'general_rig_gates': gates}, general_rig_contract=True))
+
+    def test_duplicate_selfcheck_gate_is_rejected(self):
+        from scripts.portrait_task import parse_selfcheck_gates
+        with self.assertRaises(ValueError) as raised:
+            parse_selfcheck_gates(['no_gaps=pass', 'no_gaps=fail'])
+        self.assertIn('no_gaps', str(raised.exception))
+        self.assertEqual(parse_selfcheck_gates(['no_gaps=pass', 'no_visible_effect_cut=fail']),
+                         {'no_gaps': True, 'no_visible_effect_cut': False})
 
     def test_advisory_mark_cannot_waive_backing_limit(self):
         from src.gates.human_preview import has_contour_backing_limit
