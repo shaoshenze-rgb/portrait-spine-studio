@@ -695,6 +695,32 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     spec_data, spec_parts = load_spec(spec_path)
+    # Polygon coordinate frames must be declared, never defaulted: with no
+    # declaration the polygons used to be read as full-resolution PSD pixels,
+    # which silently shrinks artwork-frame annotations into a corner and the
+    # nearest-member fallback then hides the misassignment completely (every
+    # member still ends up non-empty). Any part carrying anatomy polygons or
+    # island seeds requires the spec to state the PSD-to-frame ratio its
+    # coordinates were authored at (polygon_scale). This is ONLY a coordinate
+    # frame declaration for scaled_anatomy_members: the output working size is
+    # still governed by the explicit CLI scale or the usual even_work_size /
+    # long_edge path — polygon_scale=1.0 (full-resolution annotations) on a PSD
+    # longer than the 4096px cap stays legal because the frame is downscaled as
+    # before and the polygons are remapped onto it.
+    needs_frame = any(entry['anatomy'] is not None or entry['islands'] is not None
+                      for entry in spec_parts)
+    declared = spec_data.get('polygon_scale')
+    if needs_frame:
+        if declared is None:
+            raise ValueError(
+                'spec declares anatomy/islands partitions but no top-level polygon_scale: '
+                'authoring at the scaled working frame requires "polygon_scale": <psd-to-frame '
+                'ratio> (for example 0.7654 for a 5351px PSD on a 4096px frame); '
+                'full-resolution PSD coordinates require "polygon_scale": 1.0. '
+                'Undeclared frames double-shrink polygons into a corner and the nearest-member '
+                'fallback hides the misassignment, so this fails closed.')
+        if type(declared) not in (int, float) or not 0 < float(declared) <= 1.0:
+            raise ValueError('polygon_scale must be a number within (0, 1], got {!r}'.format(declared))
     psd_path = Path(psd_path).resolve()
     # The intake must be self-contained evidence: copy the artist PSD into the
     # output directory (unless it already lives there) so the ownership recipe
@@ -780,7 +806,7 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
         pieces = None
         if entry['anatomy'] is not None:
             scaled = scaled_anatomy_members(entry['anatomy']['members'], int(psd.width), int(psd.height),
-                                            work_size, scale)
+                                            work_size, float(declared) if declared is not None else scale)
             pieces = anatomy_partition(data, scaled, work_size)
             anatomy_overlay_entries.append((name, pieces))
         elif entry['islands'] is not None:

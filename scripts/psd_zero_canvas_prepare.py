@@ -8,6 +8,7 @@ The spec JSON declares which PSD leaf indices form which part, plus optional
 strictly non-overlapping anatomy partitions of fused body leaves:
 
   {"version": 1,
+   "polygon_scale": 0.7654,
    "parts": [
      {"id": "legs", "psd_indices": [8]},
      {"id": "body_leaf", "psd_indices": [13],
@@ -16,6 +17,14 @@ strictly non-overlapping anatomy partitions of fused body leaves:
         "arm_r":  [[[2130,770], ...]],
         "torso":  [[[1780,600], ...]]}}}
    ]}
+
+polygon_scale is REQUIRED whenever any part carries anatomy polygons or island
+seeds: it declares the PSD-to-frame ratio those coordinates were authored at
+(working-frame annotations → the ratio, e.g. 4096/5351 ≈ 0.7654; full-resolution
+PSD annotations → 1.0). It only names the coordinate frame — the output working
+size still comes from the usual even frame cap or an explicit --scale. Missing
+or malformed declarations fail closed: undeclared frames double-shrink polygons
+into a corner and the nearest-member fallback then hides the misassignment.
 
 Never write one-off per-portrait Python scripts for this pipeline — extend
 the spec JSON instead. See .agents/skills/portrait-spine-idle/SKILL.md.
@@ -41,7 +50,9 @@ def main():
                         help='extra PSD leaf indices to hide from the foreground composite')
     parser.add_argument('--long-edge', type=int, default=MAX_EDGE_PX)
     parser.add_argument('--scale', type=float, default=None,
-                        help='explicit PSD-to-working-frame scale (e.g. 0.5); anatomy polygons are declared at this scale')
+                        help='optional explicit output working-frame scale (rarely needed; the default '
+                             'even frame cap is correct in almost every case). Does NOT describe anatomy '
+                             'polygon coordinates — those follow the spec top-level polygon_scale')
     args = parser.parse_args()
     if args.long_edge > MAX_EDGE_PX:
         parser.error(f'--long-edge must be <= {MAX_EDGE_PX}px (SKILL hard limit)')
