@@ -237,13 +237,13 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                              character=character, preset=preset, fps=fps, gain=gain, cleanup=cleanup,
                              tweaks=tweaks, recover_missing=recover_missing,
                              motion_floor_required=motion_floor_required,
-                             auto_calibrate=auto_calibrate, review_policy=review_policy)
+                             auto_calibrate=auto_calibrate, review_policy=review_policy, _staged=_staged)
 
 
 def _run_preview_impl(parts_dir, plan_path, out_dir, *, evidence_root=None,
                       character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
                       cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False,
-                      auto_calibrate=False, review_policy=None):
+                      auto_calibrate=False, review_policy=None, _staged=False):
     parts_dir, plan_path = Path(parts_dir).resolve(), Path(plan_path).resolve()
     out = Path(out_dir).resolve()
     if not isinstance(fps, int) or fps <= 0: raise ValueError('fps must be a positive integer')
@@ -269,7 +269,11 @@ def _run_preview_impl(parts_dir, plan_path, out_dir, *, evidence_root=None,
     root = Path(evidence_root).resolve() if evidence_root else Path(os.path.commonpath([parts_dir, plan_path.parent]))
     # Existing compiler keeps all binding evidence under its declared root.
     out.relative_to(root)
-    if out.exists(): raise ValueError('Use a new output directory; existing previews are preserved')
+    # A staged P4 recursion renders into the fresh staging directory the
+    # wrapper just created; the emptiness proof is the wrapper's publish
+    # contract, so only direct callers hit the preservation guard.
+    if out.exists() and not _staged:
+        raise ValueError('Use a new output directory; existing previews are preserved')
     plan = json.loads(plan_path.read_text(encoding='utf-8'))
     source_parts_dir = parts_dir
     from src.pipeline.module_rig import canvas_motion_policy

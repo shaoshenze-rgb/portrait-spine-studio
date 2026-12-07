@@ -232,7 +232,7 @@ class P4StagingPublishTest(unittest.TestCase):
             work, parts = self._setup(tmp)
             with mock.patch.object(c2s, '_run_preview_impl', return_value={}) as impl:
                 c2s.run_preview(parts, work / 'plan.json', work / 'production', character='hero')
-            self.assertIsNone(impl.call_args.kwargs.get('_staged'))
+            self.assertFalse(impl.call_args.kwargs.get('_staged'))
             self.assertFalse(list(work.glob('.preview-staging-*')))
 
 
