@@ -109,16 +109,23 @@ def general_rig_review_gates(diagnostics, *, grip_failures):
         gates['independent_motion'] = False
     dynamic = diagnostics['dynamic_checks']
     pressure = primary_pressure_status(diagnostics.get('exposure_stress'))
-    issues = {'local_layer_pixel_bleed', 'separated_soft_islands', 'duplicate_layer_silhouette', 'visible_layer_residue'}
+    issues = {'local_layer_pixel_bleed', 'duplicate_layer_silhouette', 'visible_layer_residue'}
     warnings = diagnostics['cleanup'].get('warnings', [])
     planted_tip = dynamic.get('planted_tip') or {}
     planted_tip_failed = any(record.get('passed') is False for record in planted_tip.values())
+    # One object per part is judged by measured motion, not by counting
+    # disconnected alpha islands: the original art legitimately occludes one
+    # cloth into several islands, and the same-island verdict comes from the
+    # coherence measurement on rendered frames (frozen islands or diverging
+    # rim vertices). Pixel bleed, duplicate silhouettes and residue keep
+    # their warning-based verdicts unchanged.
+    coherence_failures = (diagnostics.get('motion_floor') or {}).get('island_coherence_failures') or []
     gates.update(
         no_gaps=False if (dynamic['new_gap']['area_px'] or pressure == 'fail'
                           or planted_tip_failed
                           or has_contour_backing_limit(diagnostics)) else None,
         no_deformation=dynamic['rigid_max_singular_deviation'] < 1e-5,
-        one_object_per_part=False if any(warning.get('code') in issues for warning in warnings) else None,
+        one_object_per_part=False if (coherence_failures or any(warning.get('code') in issues for warning in warnings)) else None,
         # Boundary anchoring constrains motion. It cannot tell an authored hard edge
         # from a visible crop inside the picture, which both reviewers inspect.
         no_visible_effect_cut=None,
@@ -162,6 +169,9 @@ def review_warnings(diagnostics):
         lines.append('主体覆盖待复核')
     if (diagnostics.get('dynamic_checks') or {}).get('rigid_max_singular_deviation', 0) >= 1e-5:
         lines.append('刚体保形待复核')
+    for advisory in motion.get('island_phase_advisories') or []:
+        lines.append('遮挡分隔布岛疑似反相摆动：{} 第 {} 岛相位一致性 {:.2f}（提示线 {}，需双人复核确认是否同一块布）'.format(
+            advisory['piece'], advisory['island'], advisory['phase_coherence'], advisory['threshold']))
     lines.extend(dynamic_gap_lines(diagnostics))
     lines.extend(planted_tip_lines(diagnostics))
     lines.extend(contour_backing_advisory_lines(diagnostics))

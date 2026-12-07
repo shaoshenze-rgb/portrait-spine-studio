@@ -351,7 +351,9 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 elif gate == 'no_deformation':
                     d['dynamic_checks']['rigid_max_singular_deviation'] = .1
                 elif gate == 'one_object_per_part':
-                    d['cleanup']['warnings'].append({'code': 'separated_soft_islands'})
+                    d['motion_floor']['island_coherence_failures'] = [
+                        {'piece': 'cape_backing', 'island': 1, 'code': 'frozen_island',
+                         'island_amplitude_px': 0.3, 'main_amplitude_px': 9.0}]
                 d['general_rig_gates'] = general_rig_review_gates(d, grip_failures=[])
                 endpoint = path + '/general-rig-selfcheck'
                 result = None

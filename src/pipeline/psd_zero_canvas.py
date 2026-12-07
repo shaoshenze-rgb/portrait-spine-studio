@@ -683,10 +683,11 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
                         scale=None):
     """Prepare the zero-canvas intake. Returns a report dict.
 
-    scale: optional explicit PSD-to-working-frame ratio (e.g. 0.5). Anatomy
-    polygon coordinates in the spec are declared in the scaled working frame;
-    any residual rounding difference between the declared scale and the final
-    even working size is absorbed by rescaling the polygons proportionally.
+    scale: optional output-size control only (PSD-to-working-frame ratio,
+    e.g. 0.5). It never describes where anatomy polygons live: the spec must
+    declare polygon_scale for its coordinate frame (1.0 = original PSD
+    resolution), and polygon coordinates are mapped once into the final
+    working frame regardless of the output size chosen.
     """
     from psd_tools import PSDImage
     from .psd_layer_split import PsdPartSpec, split_from_psd, _layer_path

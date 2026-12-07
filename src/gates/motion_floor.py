@@ -1,6 +1,7 @@
 """Measure bound, visible attachment motion over the baked 100% idle loop."""
 
 import hashlib
+import math
 import io
 import json
 from pathlib import Path
@@ -209,6 +210,276 @@ def _visibility(tips, vertices, depths, depth, textures, canvas, origin):
     return visible
 
 
+def _piece_island_masks(piece, image_dir):
+    """Connected opaque islands of one part's texture in canvas coordinates.
+
+    Uses the same >=120 alpha rule and connectivity as the cleanup-time
+    separated_soft_islands probe so coherence bookkeeping covers exactly the
+    islands that probe reports."""
+    try:
+        import cv2
+    except ImportError:
+        return []
+    with Image.open(image_dir / piece['image']) as image:
+        alpha = np.asarray(image.convert('RGBA'))[..., 3]
+    x, y, w, h = piece['bbox']
+    mask = alpha[:max(0, min(h, alpha.shape[0])), :max(0, min(w, alpha.shape[1]))] >= 120
+    count, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=4)
+    islands = []
+    for island in range(1, count):
+        rows, cols = np.nonzero(labels == island)
+        if len(rows) < 300:
+            continue
+        points = np.stack([cols + x + .5, rows + y + .5], axis=1)
+        islands.append({'area': int(len(rows)), 'points': points,
+                        'bbox': (int(cols.min() + x), int(rows.min() + y),
+                                 int(cols.max() + x + 1), int(rows.max() + y + 1))})
+    islands.sort(key=lambda item: -item['area'])
+    return islands
+
+
+
+def _kd_nearest_deterministic(tree, points, k=8):
+    """Nearest-neighbour query with array-order tie-breaking.
+
+    cKDTree returns any equidistant leaf for exact ties, while the quadratic
+    broadcast this replaces used argmin — i.e. the lowest array index. Island
+    pixels are half-open integer lattice points, so exact distance ties are
+    routine (every vertex centred between two pixels). To keep the pairing
+    bit-compatible with the broadcast version, query a small neighbourhood
+    and among candidates tied at the best distance pick the lowest index."""
+    count = len(tree.data)
+    k = min(k, count)
+    if k <= 1:
+        dist, idx = tree.query(points, k=1)
+        return np.atleast_1d(dist), np.atleast_1d(idx)
+    dist, idx = tree.query(points, k=k)
+    best = dist[:, 0].copy()
+    pick = idx[:, 0].copy()
+    for row in range(len(points)):
+        tied = dist[row] <= best[row] + 1e-12
+        pick[row] = idx[row][tied].min()
+    return best, pick
+
+
+def measure_island_coherence(skeleton, parts_dir, modules, active_slots, duration, canvas, origin, parts):
+    """Measure whether separated islands of one cloth part move as one cloth.
+
+    Rationale: the geometry probe (separated_soft_islands) cannot tell cloth
+    that continues behind an occluder from accidentally shredded material,
+    and a static count proves nothing about the binding. What physically
+    makes islands the same cloth is coherent motion where they meet: vertices
+    on opposite rims of the occlusion gap must track each other through the
+    idle loop, and no sizeable island may freeze while the main body moves.
+    This samples rest-position mesh vertices per island, replays the baked
+    loop, and reports per-island centroid amplitudes plus the worst rim-pair
+    displacement divergence normalized by the pair's own amplitude. The gate
+    consumes only these measured quantities, never the binding metadata."""
+    slot_by_piece = {}
+    for slot in skeleton.slots:
+        slot_by_piece[slot['name']] = slot
+    pieces_by_name = {item['name']: item for item in parts.get('parts', [])}
+    by_piece = {}
+    for module in modules:
+        if _category(module['role']) != 'soft':
+            continue
+        for piece in module.get('pieces', []):
+            if piece in by_piece or piece not in active_slots or piece not in pieces_by_name:
+                continue
+            islands = _piece_island_masks(pieces_by_name[piece], parts_dir)
+            if len(islands) < 2:
+                continue
+            by_piece[piece] = islands
+    if not by_piece:
+        return {}
+    times = np.linspace(0, duration, max(2, round(duration * 30) + 1))
+    canvas = np.asarray(canvas, dtype=float)
+    report = {}
+    for piece, islands in by_piece.items():
+        slot = slot_by_piece.get(piece)
+        if slot is None:
+            continue
+        skeleton.apply('idle', 0.0, gain=1)
+        world0, uv0, _tris, _att = skeleton.attachment_vertices(slot)
+        xy0 = np.column_stack((world0[:, 0] + origin[0], origin[1] - world0[:, 1]))
+        main = islands[0]
+        from scipy.spatial import cKDTree
+        selected = []
+        for island in islands:
+            # cKDTree nearest-neighbour: identical membership to the quadratic
+            # broadcast (dist <= 1.5 hit test, ties broken by array order) but
+            # linear in memory — a 200k-pixel island against 3k mesh vertices
+            # used to allocate ~10GB of broadcast temporaries and kill the
+            # preview on real 4K cloth pieces.
+            tree = cKDTree(island['points'])
+            nearest, _nearest_idx = _kd_nearest_deterministic(tree, xy0)
+            vertex_hit = (nearest <= 1.5)
+            members = np.flatnonzero(vertex_hit)
+            if len(members) == 0:
+                # Sparse mesh: fall back to nearest vertex per island centroid.
+                centroid = island['points'].mean(axis=0)
+                members = np.array([int(np.argmin(np.linalg.norm(xy0 - centroid, axis=1)))])
+            selected.append(members)
+        rim_pairs = []
+        main_members = selected[0]
+        # Rim pairing is only meaningful across NARROW occlusion gaps, where
+        # rest positions of continuing cloth nearly touch. Across wide gaps
+        # the geometrically closest vertex is usually a different part of the
+        # cloth (a far tip rather than the continuation), which fabricates
+        # divergence that has nothing to do with binding coherence; such
+        # islands rely on the amplitude test alone.
+        rim_reach = max(24.0, 0.012 * float(max(canvas[0], canvas[1])))
+        main_tree = cKDTree(xy0[main_members]) if len(main_members) else None
+        for index in range(1, len(islands)):
+            minor_members = selected[index]
+            if main_tree is None or len(minor_members) == 0:
+                rim_pairs.append([])
+                continue
+            nearest_dist, partner_idx = _kd_nearest_deterministic(main_tree, xy0[minor_members])
+            order = np.argsort(nearest_dist)[:4]
+            pairs = []
+            for pick in order:
+                if nearest_dist[pick] > rim_reach:
+                    continue
+                pairs.append((int(minor_members[pick]), int(main_members[partner_idx[pick]])))
+            rim_pairs.append(pairs)
+        tracks = np.zeros((len(times), len(islands), 2))
+        max_pairs = max((len(pairs) for pairs in rim_pairs), default=0)
+        pair_tracks = np.zeros((len(times), len(islands) - 1, max(max_pairs, 1), 2, 2))
+        pair_counts = [len(pairs) for pairs in rim_pairs]
+        for ti, time in enumerate(times):
+            skeleton.apply('idle', float(time), gain=1)
+            world, _uv, _tris, _att = skeleton.attachment_vertices(slot)
+            xy = np.column_stack((world[:, 0] + origin[0], origin[1] - world[:, 1]))
+            for ii, members in enumerate(selected):
+                tracks[ti, ii] = xy[members].mean(axis=0)
+            for pi, pairs in enumerate(rim_pairs):
+                for qi, (va, vb) in enumerate(pairs):
+                    pair_tracks[ti, pi, qi, 0] = xy[va]
+                    pair_tracks[ti, pi, qi, 1] = xy[vb]
+        disp = tracks - tracks[0]
+        amplitudes = np.linalg.norm(disp, axis=2).max(axis=0)
+        pair_rows = []
+        # Wide-gap coherence: rim pairing is meaningless across a wide gap, so
+        # the vertices cannot be compared pairwise. What can still be measured
+        # objectively is whether the island centroids move in phase as one
+        # cloth: encode each centroid's per-frame displacement as a complex
+        # number and take the cosine over the whole period (dot of the motion
+        # vectors over time). 1.0 = same direction at every frame, 0 =
+        # uncorrelated jitter, negative = counter-phase — which no continuous
+        # cloth ever does across an occlusion.
+        phase_rows = []
+        z_main = disp[:, 0, 0] + 1j * disp[:, 0, 1]
+        for index in range(1, len(islands)):
+            z_minor = disp[:, index, 0] + 1j * disp[:, index, 1]
+            norm = float(np.linalg.norm(z_main) * np.linalg.norm(z_minor))
+            coherence = float(np.real(np.vdot(z_main, z_minor)) / norm) if norm > 1e-9 else None
+            phase_rows.append({'island': index, 'phase_coherence': None if coherence is None else round(coherence, 3)})
+        for pi in range(len(islands) - 1):
+            if not pair_counts[pi]:
+                pair_rows.append({'island': pi + 1, 'rim_divergence_px': None,
+                                  'rim_amplitude_px': None, 'unmeasurable': 'wide_gap',
+                                  'phase_coherence': phase_rows[pi]['phase_coherence']})
+                continue
+            worst = 0.0
+            self_amp = 0.0
+            for qi in range(pair_counts[pi]):
+                a = pair_tracks[:, pi, qi, 0]
+                b = pair_tracks[:, pi, qi, 1]
+                da = a - a[0]
+                db = b - b[0]
+                div = np.linalg.norm(da - db, axis=1).max()
+                amp = max(np.linalg.norm(da, axis=1).max(), np.linalg.norm(db, axis=1).max())
+                worst = max(worst, float(div))
+                self_amp = max(self_amp, float(amp))
+            pair_rows.append({'island': pi + 1, 'rim_divergence_px': round(worst, 2),
+                              'rim_amplitude_px': round(self_amp, 2)})
+        report[piece] = {
+            'islands': [{'area': islands[i]['area'], 'bbox': list(islands[i]['bbox']),
+                         'amplitude_px': round(float(amplitudes[i]), 2)} for i in range(len(islands))],
+            'rim_pairs': pair_rows,
+        }
+    skeleton.apply('idle', 0.0, gain=1)
+    return report
+
+
+ISLAND_PHASE_COHERENCE_MIN = 0.2
+
+
+def island_main_amp(entry):
+    islands = entry.get('islands') or []
+    return islands[0]['amplitude_px'] if islands else 0.0
+
+
+def island_coherence_failures(report, body_height):
+    """Objective coherence verdicts from measured island motion.
+
+    Two independent failure shapes, both measured on rendered frames rather
+    than self-certified by the binding:
+    - frozen island: a sizeable island stays put (amplitude below the noise
+      floor) while another island of the same cloth moves — the historical
+      Euclidean-projection misbinding, checked in both directions;
+    - rim divergence: vertices across the occlusion gap track each other
+      worse than 40% of their own motion amplitude plus a small absolute
+      tolerance — cloth that does not move as one piece where it is continuous.
+    Tiny fragments below the separated_soft_islands area floor never reach
+    this measurement and stay out of the verdict entirely."""
+    noise = max(2.0, 0.0008 * float(body_height or 0))
+    failures = []
+    for piece, entry in sorted((report or {}).items()):
+        islands = entry['islands']
+        if len(islands) < 2:
+            continue
+        amps = [island['amplitude_px'] for island in islands]
+        # Symmetric: any island that moves significantly while a sibling of
+        # the same cloth stays below noise means the two are not one piece —
+        # regardless of which one is the largest. Judging only main→minor
+        # misses the inverse case (main frozen, minor animate).
+        moving = [i for i, amp in enumerate(amps) if amp >= noise * 2]
+        frozen = [i for i, amp in enumerate(amps) if amp < noise]
+        if moving and frozen:
+            anchor = max(range(len(amps)), key=lambda i: amps[i])
+            for index in frozen:
+                failures.append({'piece': piece, 'island': index, 'code': 'frozen_island',
+                                 'island_amplitude_px': amps[index],
+                                 'main_amplitude_px': amps[anchor]})
+        for row in entry['rim_pairs']:
+            amp = row['rim_amplitude_px']
+            if amp is None or amp < noise:
+                continue
+            tolerance = 0.4 * amp + max(2.0, 0.0005 * float(body_height or 0))
+            if row['rim_divergence_px'] > tolerance:
+                failures.append({'piece': piece, 'island': row['island'], 'code': 'rim_divergence',
+                                 'divergence_px': row['rim_divergence_px'],
+                                 'amplitude_px': amp, 'tolerance_px': round(tolerance, 2)})
+    return failures
+
+
+def island_phase_advisories(report, body_height):
+    """Non-blocking phase-incoherence observations for human review.
+
+    Wide-gap phase coherence only has three real-portrait samples behind its
+    threshold; long-cloth travelling waves can legitimately lag beyond the
+    margin those samples imply, so a low value must not hard-fail the motion
+    floor. It is still suspicious enough to list verbatim for the double
+    human review every wide-gap island already receives."""
+    noise = max(2.0, 0.0008 * float(body_height or 0))
+    advisories = []
+    for piece, entry in sorted((report or {}).items()):
+        islands = entry['islands']
+        if len(islands) < 2:
+            continue
+        for row in entry['rim_pairs']:
+            coherence = row.get('phase_coherence')
+            if (coherence is not None and coherence < ISLAND_PHASE_COHERENCE_MIN
+                    and island_main_amp(entry) >= noise * 2
+                    and islands[row['island']]['amplitude_px'] >= noise):
+                advisories.append({'piece': piece, 'island': row['island'], 'code': 'phase_incoherent',
+                                   'phase_coherence': coherence,
+                                   'threshold': ISLAND_PHASE_COHERENCE_MIN})
+    return advisories
+
+
 def _trace_modules(skeleton, image_dir, modules, active_slots, duration, canvas, origin, pose_type):
     slots = {slot['name']: slot for slot in skeleton.slots if slot['name'] in active_slots}
     depth = {name: index for index, name in enumerate(slots)}
@@ -286,6 +557,35 @@ def _trace_modules(skeleton, image_dir, modules, active_slots, duration, canvas,
     return measured
 
 
+# Reference cloth length the website floors were measured on, as a fraction
+# of body height. The source-of-truth numbers themselves pin it without any
+# tuned constant: the soft category takes BOTH its floors from the same
+# reference cloth (carino.hair — angle_floor_tracks and
+# displacement_floor_tracks in torchlight-2d-motion-reference.json), a
+# 0.483%-of-height tip displacement floor paired with a 1.9° direction floor.
+# For one cloth those two numbers are the same physical lever, so the
+# reference cloth's lever length is 0.483% / tan(1.9°) = 14.56% of body
+# height. Because the floors are proportional to that lever, a cloth whose
+# chain length is L times the reference can only be asked for the same
+# fraction of both numbers — this is the entire derivation, no fitted 800px.
+SOFT_REFERENCE_LEVER_HEIGHT_RATIO = 0.00483 / math.tan(math.radians(1.9))
+SOFT_REFERENCE_CHAIN_HEIGHT_RATIO = SOFT_REFERENCE_LEVER_HEIGHT_RATIO
+SOFT_CHAIN_SCALE_CAP = 1.0
+
+
+def cloth_chain_scale(chain_length_px, body_height):
+    """Reference-length ratio for a cloth chain; 1.0 for long cloth, less for short.
+
+    Short cloth cannot displace its tip as far as long cloth at equal joint
+    rotation, so the reference displacement/angle floors scale down with the
+    chain-length ratio. Cloth at or beyond the reference length keeps the
+    original floors exactly (cap at 1)."""
+    if not chain_length_px or not body_height:
+        return SOFT_CHAIN_SCALE_CAP
+    ratio = chain_length_px / (SOFT_REFERENCE_CHAIN_HEIGHT_RATIO * body_height)
+    return min(SOFT_CHAIN_SCALE_CAP, float(ratio))
+
+
 def evaluate_motion_floor(modules, measurements, body_height, policy, inventory, exposure_proof=None, *, pose_type=None, anchored_grip=False, bake_gain=1.):
     """Evaluate metrics and source-bound applicability independently of the renderer."""
     diagnostics = {'status': 'pass', 'sample_gain': 1.0, 'sample_hz': 60, 'body_height_px': body_height,
@@ -305,6 +605,9 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
         issues.append({'code': 'duplicate_category_credit', 'piece': piece, 'categories': sorted(classes)})
     tuned = []
     for module in modules:
+        if _category(module['role']) == 'soft':
+            module['cloth_chain_scale'] = cloth_chain_scale(module.get('chain_length_px'), body_height)
+    for module in modules:
         module_id = module['id']
         effective = module['effective_scale']
         support = _support_kind(module, pose_type)
@@ -323,6 +626,10 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
                'support': support,
                'angle_peak_to_peak_deg': None, 'tip_peak_from_rest_px': None,
                'tip_peak_from_rest_height_pct': None, 'moving': False, 'meets_reference': False}
+        if module.get('chain_length_px'):
+            row['chain_length_px'] = _round(module['chain_length_px'])
+        if 'cloth_chain_scale' in module:
+            row['cloth_chain_scale'] = _round(module['cloth_chain_scale'])
         if metric and (level or module.get('generalRig')):
             tracks = metric if isinstance(metric, list) else [metric]
             floor = policy['categories'].get(level)
@@ -333,6 +640,10 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
                 if general and (level is None or module.get('motionProfile') == 'follow'):
                     return not static and track['absolute_tip_peak_px'] >= 1.0
                 return not static and track['relative_to_torso_px'] > EPSILON and track['absolute_tip_peak_px'] > EPSILON
+
+            chain_scale = module.get('cloth_chain_scale', 1.0) if level == 'soft' else 1.0
+            floor_angle = floor['angle_peak_to_peak_deg'] * chain_scale if floor and floor['angle_peak_to_peak_deg'] is not None else None
+            floor_tip_pct = floor['tip_peak_from_rest_height_pct'] * chain_scale if floor and floor['tip_peak_from_rest_height_pct'] is not None else None
 
             def qualifies(track):
                 if floor is None:
@@ -345,10 +656,10 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
                 if general and module.get('integrated_sway'):
                     return (moving(track) and track['angle_peak_to_peak_deg'] >= 1.
                             and track['tip_peak_from_rest_px'] * 100 / body_height
-                            >= floor['tip_peak_from_rest_height_pct'])
+                            >= floor_tip_pct)
                 return not conflicts.keys() & set(module.get('pieces', [])) and moving(track) and (effective >= floor['minimum_motion_scale'] if level == 'effects' else
-                    track['angle_peak_to_peak_deg'] >= floor['angle_peak_to_peak_deg'] and
-                    track['tip_peak_from_rest_px'] * 100 / body_height >= floor['tip_peak_from_rest_height_pct'])
+                    track['angle_peak_to_peak_deg'] >= floor_angle and
+                    track['tip_peak_from_rest_px'] * 100 / body_height >= floor_tip_pct)
 
             best = max(tracks, key=lambda track: (qualifies(track), moving(track), track['tip_peak_from_rest_px']))
             shift = best['tip_peak_from_rest_px']
@@ -371,6 +682,9 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
         row = {'label': LABELS[key], 'status': 'pass', 'moving_modules': sum(item['moving'] for item in rows),
                'qualified_modules': passing, 'minimum_moving_modules': necessary, 'modules': [item['id'] for item in rows],
                'angle_floor_deg': floor['angle_peak_to_peak_deg'], 'displacement_floor_height_pct': floor['tip_peak_from_rest_height_pct']}
+        scales = [item['cloth_chain_scale'] for item in rows if 'cloth_chain_scale' in item]
+        if scales:
+            row['cloth_chain_scale_min'] = min(scales)
         if key == 'limbs' and not rows and anchored_grip:
             row.update(status='not_applicable', reason='双手与武器共用握持组，站地固定下盘按支撑验收')
         elif key == 'limbs' and not rows and all(
@@ -497,6 +811,15 @@ def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=
     sway = integrated_sway_weapons(contract)
     modules = [dict(module, generalRig=general, integrated_sway=module['id'] in sway, effective_scale=build['gain'] * module.get('motion_scale', 1.) * ratios.get(module['id'], 1.))
                for module in modules]
+    # Cloth drive chains carry their own length: a physically short cloth
+    # cannot displace its tip as far as a long one at equal joint rotation,
+    # so the reference floors scale by chain length (see evaluate_motion_floor).
+    for module in modules:
+        chain = (rig_spec.get('chains') or {}).get('bend_' + module['id']) or {}
+        pts = chain.get('pts') or []
+        if len(pts) >= 2:
+            seg = np.diff(np.asarray(pts, dtype=float), axis=0)
+            module['chain_length_px'] = float(np.linalg.norm(seg, axis=1).sum())
     source = Path(parts['originalSource'])
     source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
     with Image.open(source) as image:
@@ -557,6 +880,18 @@ def inspect_motion_floor(skeleton_path, rig_spec, parts, plan, *, evidence_root=
     if structure:
         result['status'] = 'fail'
         result['issues'].extend(structure)
+    if general:
+        coherence_parts_dir = Path(parts_root) if parts_root else skeleton_path.parent.parent
+        coherence = measure_island_coherence(skeleton, coherence_parts_dir, modules, active, float(rig_spec['duration']),
+                                             build['canvas'], build['origin'], parts)
+        failures = island_coherence_failures(coherence, height)
+        result['island_coherence'] = coherence
+        result['island_coherence_failures'] = failures
+        result['island_phase_advisories'] = island_phase_advisories(coherence, height)
+        if failures:
+            for failure in failures:
+                result['issues'].append({'code': 'island_motion_incoherent', **failure})
+            result['status'] = 'fail'
     result['structure_checked'] = True
     result.update(source_sha256=source_sha, binding_sha256=binding, bake_gain=build['gain'],
                   qualified_reduction_module=proof, measurement='projected_visible_texture_pair_screen_space',
