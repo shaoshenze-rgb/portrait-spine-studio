@@ -251,13 +251,14 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     get('canvasMotionFloor').replaceChildren(...motionFloorLines(motion, job.human_preview)
       .map(line => element('li', '', line)));
     const general = job.canvas_diagnostics?.general_rig_gates;
-    const reviewChecks = general ? generalChecks
+    const pendingReview = job.canvas_diagnostics?.review_policy === 'p4-pending-review' && !general;
+    const reviewChecks = (general || pendingReview) ? generalChecks
       : job.human_preview ? { original_rest: '静帧保留原画', independent_motion: '至少两个独立运动组' } : stageChecks;
     const results = job.human_preview?.gates || general || job.canvas_checks;
     for (const listId of ['canvasHardChecks', 'canvasReviewChecks']) {
       get(listId).replaceChildren(...Object.entries(reviewChecks).map(([key, text]) => {
         const pass = results?.[key];
-        const prefix = pass === null ? '待复核 · ' : pass ? '✓ ' : '！';
+        const prefix = pass == null ? '尚未测量，签收时复测 · ' : pass === true ? '✓ ' : '！';
         return element('li', pass === false ? 'cw-check-fail' : '', prefix + text);
       }));
     }

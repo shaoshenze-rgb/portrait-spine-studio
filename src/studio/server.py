@@ -2520,10 +2520,14 @@ class StudioJobManager:
         diagnostics = (job or {}).get('canvas_diagnostics') or {}
         policy = diagnostics.get('review_policy', None)
         if policy not in (None, REVIEW_POLICY) and 'general_rig_gates' not in diagnostics:
-            return {'gates': {key: False for key in (
-                        'original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
-                        'one_object_per_part', 'no_visible_effect_cut')},
-                    'passed': False, 'review_roles': [], 'label': '六项验收待复核', 'warnings': []}
+            measured = review_gates(diagnostics)
+            pending = ('no_gaps', 'no_deformation', 'one_object_per_part', 'no_visible_effect_cut')
+            gates = {'original_rest': measured.get('original_rest') is True,
+                     'independent_motion': measured.get('independent_motion') is True,
+                     **{key: None for key in pending}}
+            return {'gates': gates, 'passed': False, 'review_roles': [],
+                    'unmeasured_gates': list(pending),
+                    'label': '两项已测，其余签收时复测', 'warnings': review_warnings(diagnostics)}
         if 'general_rig_gates' in diagnostics:
             gates = dict(diagnostics['general_rig_gates'])
             if (diagnostics.get('motion_floor') or {}).get('status') != 'pass':

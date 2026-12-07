@@ -250,6 +250,53 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn('no_gaps', body['message'])
         self.assertIn('one_object_per_part', body['message'])
 
+    def test_unmeasured_p4_preview_shows_two_real_gates(self):
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        diagnostics = internal['canvas_diagnostics']
+        diagnostics['review_policy'] = 'p4-pending-review'
+        diagnostics.pop('general_rig_gates', None)
+        view = self.host.manager._human_preview_result(internal)
+        self.assertIs(view['gates']['original_rest'], True)
+        self.assertIn(view['gates']['independent_motion'], (True, False))
+        for key in ('no_gaps', 'no_deformation', 'one_object_per_part', 'no_visible_effect_cut'):
+            self.assertIsNone(view['gates'][key], key)
+        self.assertNotIn(True, (view['gates'][key] for key in view['unmeasured_gates']))
+        self.assertFalse(view['passed'])
+
+    def test_p4_signoff_remeasures_six_gates_on_the_fixture(self):
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        diagnostics = internal['canvas_diagnostics']
+        diagnostics['review_policy'] = 'p4-pending-review'
+        diagnostics.pop('general_rig_gates', None)
+        self.host.manager._persist_job_meta(internal)
+        approval = {'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
+        status, body = self.host.post(path + '/user-signoff', approval)
+        gates = internal['canvas_diagnostics'].get('general_rig_gates') or {}
+        self.assertEqual(set(gates), {
+            'original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
+            'one_object_per_part', 'no_visible_effect_cut'})
+        self.assertNotIn('缺少', body.get('message', ''))
+        if status == 200:
+            self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
+            self.assertTrue(all(value is True for value in gates.values()))
+        else:
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body.get('errorCode'), 'HARD_CHECK_FAILED', body)
+            self.assertIn('存在独立动作', body.get('message', ''))
+            self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
+            self.assertIs(gates['independent_motion'], False)
+            self.assertIs(gates['original_rest'], True)
+        failing = json.loads(json.dumps(internal['canvas_diagnostics']))
+        failing['original_rest_composite_diff'] = {'maxRGBA': 20, 'pixelsOver2': 4}
+        failing.pop('general_rig_gates', None)
+        from src.studio.signoff_recheck import apply_gate_contract
+        report = json.loads((Path(internal['canvas_output']) / 'rig' / 'rig-build-report.json').read_text())
+        report.setdefault('moduleContract', {})['generalRig'] = True
+        apply_gate_contract(report, failing)
+        self.assertIs(failing['general_rig_gates']['original_rest'], False)
+
     def test_p4_preview_records_both_reviews_before_signoff(self):
         path, _, job = self.host.preview_fixture()
         internal = self.host.manager._jobs[job['job_id']]
