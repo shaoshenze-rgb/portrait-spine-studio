@@ -353,8 +353,11 @@ def _cmd_attach(args: argparse.Namespace) -> int:
             raise ValueError("任务角色与批次角色不一致")
         if job.get("locked"):
             raise ValueError("任务已锁定，不能挂到批次。")
-        if any(row.get("job_id") == args.job and row.get("character") != args.character for row in batch["items"]):
-            raise ValueError("任务已经挂在批次的其他角色上。")
+        occupied = bm.find_item_by_job_id(args.job, exclude_item=(args.batch, item["item_id"]))
+        if occupied:
+            raise ValueError("任务已经挂在其他批次或角色上。")
+        if job.get("batch_id") not in (None, "", args.batch):
+            raise ValueError("任务已经属于另一个批次。")
         job_id = args.job
     else:
         job = register_review_production(manager, args.production, character=args.character)

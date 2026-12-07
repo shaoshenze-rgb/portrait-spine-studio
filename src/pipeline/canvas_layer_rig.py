@@ -470,9 +470,7 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
         'occlusions': occlusion_rows, 'visibleMaskSHA256': hashes,
         'partsJsonSHA256': hashlib.sha256(manifest_bytes).hexdigest(),
         'semanticFidelity': 'pending_original_art_and_full_loop_review',
-        'advisoryNotes': advisory_notes}
-    if general_rig:
-        projected['generalRig'] = True
+        'advisoryNotes': advisory_notes, 'generalRig': general_rig}
     rig = {'character': character, 'duration': 8., 'fps': 30, 'key_step': .125,
            'origin': [w/2., float(h)], 'body_height_px': body_h, 'pose_type': contract['pose_type'],
            'bones': bones, 'chains': chains, 'skin': skin, 'ik': ik,

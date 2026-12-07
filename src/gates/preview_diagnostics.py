@@ -786,7 +786,7 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
                                'bbox':[v*4 for v in regions[0]['bbox']]}
     arms=[m for m in modules if m.get('role') in ('arm','upper_arm','forearm','hand')]
     anchors=[m for m in modules if m.get('role') in ('head','torso','body')]
-    rows=[];rigid_error=0.
+    rows=[];rigid_error=0.;rigid_where=None
     for arm in arms:
         for anchor in anchors:
             record={'pair':[anchor['id'],arm['id']],'max_relative_angle_degrees':0.,'time':0.}
@@ -808,8 +808,18 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
         for m in modules:
             if m.get('shape')=='rigid' and m.get('partClass') != 'effect':
                 matrix=renderer.sk.by_name[m['bone']].matrix()[:,:2]
-                rigid_error=max(rigid_error,float(np.abs(np.linalg.svd(matrix,compute_uv=False)-1).max()))
+                deviation=float(np.abs(np.linalg.svd(matrix,compute_uv=False)-1).max())
+                if deviation>=rigid_error:
+                    rigid_error=deviation
+                    pivot=m.get('pivot')
+                    bbox=None
+                    if isinstance(pivot,(list,tuple)) and len(pivot)>=2 and all(isinstance(value,(int,float)) for value in pivot[:2]):
+                        x,y=int(pivot[0]),int(pivot[1])
+                        bbox=[x,y,x+1,y+1]
+                    rigid_where={'part':m.get('id'),'time':t,'bbox':bbox}
     report['rigid_max_singular_deviation']=rigid_error
+    if rigid_where:
+        report['rigid_max_singular_where']=rigid_where
     # Planted weapon tips must stay within 0.5px of their rest ground contact
     # for the whole loop. Drift is measured on the actual skinned mesh
     # vertices nearest the rest contact point, so an open lift-off gap cannot

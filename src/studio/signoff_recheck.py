@@ -34,13 +34,29 @@ def hard_check_digest(diagnostics: dict) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
+def _strict_review_policy(diagnostics: dict) -> bool:
+    """P4 and any unknown review policy must use the six-gate contract."""
+    from src.gates.human_preview import REVIEW_POLICY
+    policy = diagnostics.get('review_policy', None)
+    return policy not in (None, REVIEW_POLICY)
+
+
 def hard_check_failures(diagnostics: dict) -> list:
+    strict = _strict_review_policy(diagnostics)
     gates = diagnostics.get('general_rig_gates')
+    if strict and (not isinstance(gates, dict) or any(key not in gates for key in _GENERAL_GATES)):
+        return [{
+            'gate': 'general_rig_gates',
+            'label': '六项硬门槛不完整',
+            'locations': [_location('合同未能重算完整六门')],
+        }]
     if not isinstance(gates, dict):
         gates = diagnostics.get('review_gates') if isinstance(diagnostics.get('review_gates'), dict) else {}
     failures = []
     for key, value in gates.items():
-        if value is not False:
+        if value is False or (strict and value is not True):
+            pass
+        else:
             continue
         failures.append({
             'gate': key,
@@ -95,7 +111,9 @@ def _locations(diagnostics: dict, gate: str) -> list:
             rows.append(_location(warning.get('code') or '部件不独立', part=warning.get('layer'),
                                   bbox=island.get('bbox') if isinstance(island, dict) else None))
     elif gate == 'no_deformation':
-        rows.append(_location(f"刚体形变 {dynamic.get('rigid_max_singular_deviation')}"))
+        where = dynamic.get('rigid_max_singular_where') or {}
+        rows.append(_location(f"刚体形变 {dynamic.get('rigid_max_singular_deviation')}",
+                              part=where.get('part'), time=where.get('time'), bbox=where.get('bbox')))
     elif gate == 'original_rest':
         diff = diagnostics.get('original_rest_composite_diff') or {}
         rows.append(_location(f"静帧差 {diff.get('maxRGBA')}", bbox=diff.get('bbox')))
@@ -132,15 +150,16 @@ def apply_gate_contract(report: dict, diagnostics: dict) -> None:
     contract = report.get('moduleContract') if isinstance(report, dict) else None
     if not isinstance(contract, dict):
         raise ValueError('骨骼构建报告缺少门禁合同。')
-    general = contract.get('generalRig', False)
-    if type(general) is not bool:
-        raise ValueError('门禁合同的 generalRig 无效。')
+    if 'generalRig' not in contract or type(contract.get('generalRig')) is not bool:
+        raise ValueError('门禁合同缺少有效的 generalRig。')
+    general = contract['generalRig']
     dynamic = diagnostics.get('dynamic_checks') if isinstance(diagnostics.get('dynamic_checks'), dict) else None
     if dynamic is None or 'new_gap' not in dynamic or 'rigid_max_singular_deviation' not in dynamic:
         raise ValueError('硬检查缺少裂缝或保形测量。')
     if not isinstance(diagnostics.get('motion_floor'), dict) or 'status' not in diagnostics['motion_floor']:
         raise ValueError('硬检查缺少当前动作底线。')
-    if general:
+    strict = _strict_review_policy(diagnostics)
+    if general or strict:
         from src.gates.human_preview import general_rig_review_gates
         gates = general_rig_review_gates(diagnostics, grip_failures=report.get('gripFailures'))
         groups = (diagnostics.get('motion_floor') or {}).get('independent_motion_groups') or {}
@@ -150,6 +169,8 @@ def apply_gate_contract(report: dict, diagnostics: dict) -> None:
         if any(key not in gates for key in _GENERAL_GATES):
             raise ValueError('六项硬门槛不完整。')
         diagnostics['general_rig_gates'] = gates
+        if strict:
+            diagnostics.pop('review_gates', None)
     else:
         diagnostics.pop('general_rig_gates', None)
         from src.gates.human_preview import review_gates, review_warnings

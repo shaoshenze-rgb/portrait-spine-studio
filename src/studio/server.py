@@ -1901,6 +1901,22 @@ class StudioJobManager:
                 raise InvalidJobStateError('签收后的硬检查已变化，请重新签收。', 409)
         return signoff
 
+    def _quarantine_export_dir(self, folder):
+        """Move this job's export directory aside. Never follow a link or leave the work dir."""
+        folder = Path(folder)
+        try:
+            if folder.is_symlink() or not folder.is_dir():
+                return
+            folder.resolve().relative_to(self.work_dir.resolve())
+        except (OSError, ValueError):
+            return
+        target = folder.with_name(folder.name + '.revoked')
+        index = 1
+        while target.exists():
+            index += 1
+            target = folder.with_name(f'{folder.name}.revoked-{index}')
+        folder.rename(target)
+
     def _revoke_signoff_authorization(self, job):
         """Drop a stale sign-off, its export grant, and any lock that depended on it."""
         output = job.get('canvas_output')
@@ -1908,6 +1924,10 @@ class StudioJobManager:
             signoff = Path(output) / 'user-signoff.json'
             if signoff.is_symlink() or signoff.is_file():
                 signoff.unlink()
+            self._quarantine_export_dir(Path(output) / 'exports')
+        job_dir = job.get('job_dir')
+        if job_dir:
+            self._quarantine_export_dir(Path(job_dir) / 'exports')
         job['canvas_signoff'] = None
         job['exports'] = {}
         if job.get('status') == 'ready':
@@ -1965,6 +1985,48 @@ class StudioJobManager:
         for key in failed:
             gates[key] = False
 
+    def _recheck_canvas_authorization(self, job):
+        """Remeasure first. Any failed recheck revokes the old grant before the error is reported."""
+        self._refresh_signoff_hard_checks(job)
+        from src.gates.human_preview import has_contour_backing_limit
+        from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
+        if has_contour_backing_limit(job.get('canvas_diagnostics') or {}):
+            self._revoke_signoff_authorization(job)
+            raise InvalidJobStateError('轮廓补底超过本地上限，须完成调整。', 409,
+                                       code='CONTOUR_BACKING_LIMIT')
+        failures = hard_check_failures(job.get('canvas_diagnostics') or {})
+        if failures:
+            self._revoke_signoff_authorization(job)
+            refused = InvalidJobStateError(format_hard_check_failure(failures), 409, code='HARD_CHECK_FAILED')
+            refused.failures = failures
+            raise refused
+
+    def export_download_allowed(self, rel: str) -> bool:
+        parts = [part for part in rel.split('/') if part]
+        if 'exports' not in parts:
+            return True
+        job = self._jobs.get(parts[0]) if parts else None
+        if not job or not job.get('exports'):
+            return False
+        if job.get('canvas_mode'):
+            signoff = job.get('canvas_signoff')
+            if not signoff or not Path(signoff).is_file() or Path(signoff).is_symlink():
+                return False
+        needle = '/'.join(parts)
+        for record in job['exports'].values():
+            if not isinstance(record, dict):
+                continue
+            for item in record.get('files') or []:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get('url') or '')
+                filename = item.get('filename')
+                if url.endswith('/' + needle) or url.endswith(needle):
+                    return True
+                if filename and filename == parts[-1]:
+                    return True
+        return False
+
     def canvas_signoff_job(self, job_id, payload):
         self._acquire_serial(job_id)
         try:
@@ -1978,21 +2040,17 @@ class StudioJobManager:
                     raise InvalidJobStateError('请从当前版本提交验收。', 409)
                 if expected is not None and expected != job['rig_build_count']:
                     raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
-                self._refresh_signoff_hard_checks(job)
-                self._require_contour_backing_within_limit(job)
-                from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
-                failures = hard_check_failures(job.get('canvas_diagnostics') or {})
-                if failures:
+                self._recheck_canvas_authorization(job)
+                if not self._canvas_checks_allow_review(job):
                     self._revoke_signoff_authorization(job)
-                    refused = InvalidJobStateError(format_hard_check_failure(failures), 409, code='HARD_CHECK_FAILED')
-                    refused.failures = failures
-                    raise refused
-                if payload.get('decision') != 'pass' or not self._canvas_checks_allow_review(job):
+                    raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
+                if payload.get('decision') != 'pass':
                     raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
                 self._require_canvas_material_source(job)
                 self._check_canvas_pressure(job)
                 if (self._motion_floor_required(job_id)
                         and not self._canvas_motion_pass(job)):
+                    self._revoke_signoff_authorization(job)
                     raise InvalidJobStateError('本版缺少通过的动作底线体检，暂不能人工签收。')
                 self._require_reference_comparison(job)
                 self._assert_unlocked(job)
@@ -2013,8 +2071,9 @@ class StudioJobManager:
             raise InvalidJobStateError('轮廓补底超过本地上限，须完成调整。', 409,
                                        code='CONTOUR_BACKING_LIMIT')
 
-    def _require_current_export_job(self, job):
-        self._require_contour_backing_within_limit(job)
+    def _require_current_export_job(self, job, *, contour=True):
+        if contour:
+            self._require_contour_backing_within_limit(job)
         from src.gates.review_binding import resolve_evidence_path
         try:
             job_dir = Path(job['job_dir']).resolve(strict=True)
@@ -2048,6 +2107,9 @@ class StudioJobManager:
                 job = self._jobs.get(job_id)
                 if job is None:
                     raise JobNotFoundError(job_id)
+                self._require_current_export_job(job, contour=False)
+                if job.get('canvas_mode'):
+                    self._recheck_canvas_authorization(job)
                 self._require_current_export_job(job)
                 link = self._export_batch_link(job_id)
                 if link != queued_link:
@@ -2251,6 +2313,12 @@ class StudioJobManager:
                                              review_gates, review_warnings)
 
         diagnostics = (job or {}).get('canvas_diagnostics') or {}
+        policy = diagnostics.get('review_policy', None)
+        if policy not in (None, REVIEW_POLICY) and 'general_rig_gates' not in diagnostics:
+            return {'gates': {key: False for key in (
+                        'original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
+                        'one_object_per_part', 'no_visible_effect_cut')},
+                    'passed': False, 'review_roles': [], 'label': '六项验收待复核', 'warnings': []}
         if 'general_rig_gates' in diagnostics:
             gates = dict(diagnostics['general_rig_gates'])
             if (diagnostics.get('motion_floor') or {}).get('status') != 'pass':
@@ -2308,34 +2376,30 @@ class StudioJobManager:
             raise InvalidJobStateError("预览版本已经变化，请刷新后再锁定。", 409)
         if job.get('batch_lock_owner') or self.batch_manager.find_item_by_job_id(job_id, locked_only=True):
             raise InvalidJobStateError('该任务已有批次锁定，请在批量验收台操作。', 409, code='JOB_LOCKED')
-        self._require_contour_backing_within_limit(job)
-        if job.get("locked"):
-            return self._public_view(job)
+        if not job.get('canvas_mode'):
+            self._require_contour_backing_within_limit(job)
         if not job.get('canvas_mode') and self._motion_floor_required(job_id) and not self._canvas_motion_pass(job):
             raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
         if job.get("canvas_mode"):
             if job["status"] not in ("canvas_preview", "ready"):
                 raise InvalidJobStateError("当前没有可确认锁定的动画预览。")
-            self._refresh_signoff_hard_checks(job)
+            self._recheck_canvas_authorization(job)
             fresh_floor = (job.get('canvas_diagnostics') or {}).get('motion_floor') or {}
             if self._motion_floor_required(job_id) and fresh_floor.get('status') != 'pass':
+                self._revoke_signoff_authorization(job)
                 raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
             if type(payload.get('expected_rig_version')) is not int:
                 raise InvalidJobStateError('请从当前版本提交锁定确认。', 409)
-            from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
-            failures = hard_check_failures(job.get('canvas_diagnostics') or {})
-            if failures:
-                self._revoke_signoff_authorization(job)
-                refused = InvalidJobStateError(format_hard_check_failure(failures), 409, code='HARD_CHECK_FAILED')
-                refused.failures = failures
-                raise refused
             if not self._canvas_checks_allow_review(job):
+                self._revoke_signoff_authorization(job)
                 raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
             self._require_canvas_material_source(job)
             self._check_canvas_pressure(job)
             self._require_reference_comparison(job)
         elif job["status"] != "ready":
             raise InvalidJobStateError("任务未就绪，无法确认锁定。")
+        if job.get("locked"):
+            return self._public_view(job)
         evidence = self._human_review_attestation(job, payload)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='microseconds')
         if job.get("canvas_mode"):
@@ -2685,6 +2749,9 @@ class StudioJobManager:
                     raise InvalidJobStateError('批量导出排队后锁定项已变化，请重新审核。', 409)
                 if job is None:
                     raise JobNotFoundError(jid)
+                self._require_current_export_job(job, contour=False)
+                if job.get('canvas_mode'):
+                    self._recheck_canvas_authorization(job)
                 self._require_current_export_job(job)
                 legacy = self._require_batch_lock_owner(batch_id, current, job)
                 self._require_reference_comparison(job)
@@ -3010,6 +3077,9 @@ def create_studio_server(
                 target = _safe_resolve_under(job_manager.work_dir, rel)
                 if target is None:
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "FORBIDDEN", "message": "非法路径"})
+                    return
+                if not job_manager.export_download_allowed(rel):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "EXPORT_REVOKED", "message": "这份导出已经失效。"})
                     return
                 self._send_file(target)
                 return
