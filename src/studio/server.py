@@ -490,6 +490,7 @@ class StudioJobManager:
                     data.setdefault("warnings", [])
                     data.setdefault("stages", _initial_stages())
                     data.setdefault("preserved_intermediates", {})
+                    self._discard_unbound_canvas_output(data)
                     self._jobs[jid] = data
                 elif status_file.is_file():
                     pub = json.loads(status_file.read_text(encoding="utf-8"))
@@ -510,6 +511,7 @@ class StudioJobManager:
                         if revs:
                             pub["canvas_output"] = str(revs[-1])
                             pub.setdefault("canvas_revision", len(revs))
+                    self._discard_unbound_canvas_output(pub)
                     self._jobs[jid] = pub
             except Exception:
                 continue
@@ -1846,7 +1848,7 @@ class StudioJobManager:
         return evidence
 
     def _record_canvas_signoff(self, job, evidence):
-        signoff = Path(job['canvas_output'])/'user-signoff.json'
+        signoff = self._bound_canvas_output(job)/'user-signoff.json'
         if evidence.get('reference_comparison_observed'):
             from src.gates.review_binding import verify_reference_comparison
             video = verify_reference_comparison(signoff.parent)
@@ -1859,6 +1861,7 @@ class StudioJobManager:
                                        'date': _now_iso()},
                                       ensure_ascii=False, indent=2), encoding='utf-8')
         os.replace(pending, signoff)
+        self._clear_revocation_marker(job)
         job.update(status='ready', canvas_signoff=str(signoff), updated_at=_now_iso())
 
     def _require_batch_lock_owner(self, batch_id, item, job):
@@ -1878,11 +1881,11 @@ class StudioJobManager:
             raise InvalidJobStateError('批次锁定记录、修订或骨架产物不一致，请重新审核。', 409) from exc
 
     def _canvas_signoff_path(self, job, *, legacy=False):
+        if self._authorization_revoked(job):
+            raise InvalidJobStateError('上一轮验收已失效，请重新签收。', 409, code='AUTHORIZATION_REVOKED')
         self._require_canvas_material_source(job)
-        revision = Path(job['canvas_output']).resolve()
+        revision = self._bound_canvas_output(job)
         signoff = revision/'user-signoff.json'
-        if revision != Path(job['job_dir']).resolve()/f"canvas-r{job['canvas_revision']}":
-            raise InvalidJobStateError('验收目录与当前版本不一致。', 409)
         if job.get('canvas_signoff') != str(signoff) or not signoff.is_file() or signoff.is_symlink():
             raise InvalidJobStateError('请先人工验收签收。')
         evidence = json.loads(signoff.read_bytes())
@@ -1901,6 +1904,69 @@ class StudioJobManager:
                 raise InvalidJobStateError('签收后的硬检查已变化，请重新签收。', 409)
         return signoff
 
+    def _bound_job_dir(self, job):
+        job_id = job.get('job_id')
+        if not isinstance(job_id, str) or not job_id or job_id in {'.', '..'} or '/' in job_id or '\\' in job_id:
+            raise InvalidJobStateError('任务目录与当前任务不一致。', 409)
+        expected = (self.work_dir / job_id).resolve()
+        try:
+            actual = Path(job.get('job_dir') or '').resolve(strict=True)
+        except OSError as exc:
+            raise InvalidJobStateError('任务目录与当前任务不一致。', 409) from exc
+        if actual != expected:
+            raise InvalidJobStateError('任务目录与当前任务不一致。', 409)
+        return actual
+
+    def _bound_canvas_output(self, job):
+        """Return the canvas directory only when it is exactly this job's current revision."""
+        revision = job.get('canvas_revision')
+        if type(revision) is not int:
+            raise InvalidJobStateError('验收目录与当前版本不一致。', 409)
+        expected = (self._bound_job_dir(job) / f'canvas-r{revision}').resolve()
+        try:
+            actual = Path(job.get('canvas_output') or '').resolve(strict=True)
+        except OSError as exc:
+            raise InvalidJobStateError('验收目录与当前版本不一致。', 409) from exc
+        if actual != expected:
+            raise InvalidJobStateError('验收目录与当前版本不一致。', 409)
+        return actual
+
+    def _discard_unbound_canvas_output(self, data):
+        raw = data.get('canvas_output')
+        if not raw:
+            return
+        revision = data.get('canvas_revision')
+        job_id = data.get('job_id')
+        try:
+            if not isinstance(job_id, str) or type(revision) is not int:
+                raise ValueError('missing binding')
+            expected = (self.work_dir / job_id / f'canvas-r{revision}').resolve()
+            if Path(raw).resolve(strict=True) != expected:
+                raise ValueError('foreign canvas path')
+        except (OSError, ValueError, TypeError):
+            data['canvas_output'] = None
+            data['authorization_revoked'] = data.get('authorization_revoked') or {
+                'reason': 'canvas path is not bound to this job', 'at': _now_iso()}
+
+    def _authorization_revoked(self, job) -> bool:
+        if job.get('authorization_revoked'):
+            return True
+        try:
+            marker = self._bound_job_dir(job) / 'authorization-revoked.json'
+        except InvalidJobStateError:
+            return True
+        return marker.is_file() and not marker.is_symlink()
+
+    def _clear_revocation_marker(self, job):
+        job.pop('authorization_revoked', None)
+        try:
+            marker = self._bound_job_dir(job) / 'authorization-revoked.json'
+        except InvalidJobStateError:
+            return
+        if marker.is_symlink() or not marker.is_file():
+            return
+        marker.unlink()
+
     def _quarantine_export_dir(self, folder):
         """Move this job's export directory aside. Never follow a link or leave the work dir."""
         folder = Path(folder)
@@ -1917,40 +1983,75 @@ class StudioJobManager:
             target = folder.with_name(f'{folder.name}.revoked-{index}')
         folder.rename(target)
 
-    def _revoke_signoff_authorization(self, job, reason=None):
-        """Drop the current sign-off, export grant, and lock before reporting a failed recheck."""
-        output = job.get('canvas_output')
-        if output:
-            signoff = Path(output) / 'user-signoff.json'
-            if signoff.is_symlink() or signoff.is_file():
-                signoff.unlink()
-            self._quarantine_export_dir(Path(output) / 'exports')
-        job_dir = job.get('job_dir')
-        if job_dir:
-            self._quarantine_export_dir(Path(job_dir) / 'exports')
-        job['canvas_signoff'] = None
-        job['exports'] = {}
-        if job.get('status') == 'ready':
-            job['status'] = 'canvas_preview'
-        if job.get('locked') or job.get('batch_lock_owner'):
+    def _revoke_signoff_authorization(self, job, reason='recheck failed'):
+        """Mark the grant revoked first. Later cleanup cannot bring the old grant back."""
+        token = job.get('job_id') or id(job)
+        guard = getattr(self, '_revocation_guard', None)
+        if guard is None:
+            guard = set()
+            self._revocation_guard = guard
+        if token in guard:
+            return
+        guard.add(token)
+        try:
+            record = {'reason': str(reason), 'at': _now_iso()}
+            job['authorization_revoked'] = record
+            job['canvas_signoff'] = None
+            job['exports'] = {}
+            if job.get('status') == 'ready':
+                job['status'] = 'canvas_preview'
             job['locked'] = False
             job['batch_lock_owner'] = None
             job['locked_at'] = None
             job['locked_revision'] = None
             job['locked_rig_version'] = None
-        linked = self.batch_manager.find_item_by_job_id(job['job_id']) if job.get('job_id') else None
-        if linked and linked[1].get('locked'):
-            self.batch_manager.unlock_item(linked[0], linked[1]['item_id'])
-        job['updated_at'] = _now_iso()
-        self._persist_job_meta(job)
+            job['updated_at'] = record['at']
+            try:
+                marker = self._bound_job_dir(job) / 'authorization-revoked.json'
+                temporary = marker.with_suffix('.json.tmp')
+                temporary.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+                os.replace(temporary, marker)
+            except (OSError, InvalidJobStateError):
+                pass
+            try:
+                self._persist_job_meta(job)
+            except Exception:
+                pass
+            try:
+                output = self._bound_canvas_output(job)
+            except InvalidJobStateError:
+                output = None
+            if output is not None:
+                signoff = output / 'user-signoff.json'
+                try:
+                    if signoff.is_symlink() or signoff.is_file():
+                        signoff.unlink()
+                    self._quarantine_export_dir(output / 'exports')
+                except OSError:
+                    pass
+            try:
+                self._quarantine_export_dir(self._bound_job_dir(job) / 'exports')
+            except (OSError, InvalidJobStateError):
+                pass
+            try:
+                linked = self.batch_manager.find_item_by_job_id(job['job_id']) if job.get('job_id') else None
+                if linked and linked[1].get('locked'):
+                    self.batch_manager.unlock_item(linked[0], linked[1]['item_id'])
+            except Exception:
+                pass
+        finally:
+            guard.discard(token)
 
     def _refresh_signoff_hard_checks(self, job):
         from src.gates.contact_motion import original_rest_pass
         from src.studio.signoff_recheck import remeasure_canvas_diagnostics
         current = job.get('canvas_diagnostics') if isinstance(job.get('canvas_diagnostics'), dict) else {}
         try:
-            diagnostics = remeasure_canvas_diagnostics(Path(job['canvas_output']), current)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            output = self._bound_canvas_output(job)
+            diagnostics = remeasure_canvas_diagnostics(output, current)
+        except InvalidJobStateError:
+            raise
+        except Exception as exc:
             self._revoke_signoff_authorization(job, exc)
             raise InvalidJobStateError('硬检查未能完成，未写入签收：' + str(exc), 409,
                                        code='HARD_CHECK_FAILED') from exc
@@ -1966,7 +2067,12 @@ class StudioJobManager:
         self._merge_human_gate_evidence(job, diagnostics)
         job['canvas_diagnostics'] = diagnostics
         job['canvas_checks'] = checks
-        self._persist_job_meta(job)
+        try:
+            self._persist_job_meta(job)
+        except Exception as exc:
+            self._revoke_signoff_authorization(job, exc)
+            raise InvalidJobStateError('硬检查未能完成，未写入签收：' + str(exc), 409,
+                                       code='HARD_CHECK_FAILED') from exc
 
     @staticmethod
     def _merge_human_gate_evidence(job, diagnostics):
@@ -2023,7 +2129,7 @@ class StudioJobManager:
         if 'exports' not in parts:
             return True
         job = self._jobs.get(parts[0]) if parts else None
-        if not job or not job.get('exports'):
+        if not job or not job.get('exports') or self._authorization_revoked(job):
             return False
         if job.get('canvas_mode'):
             signoff = job.get('canvas_signoff')
@@ -2058,22 +2164,23 @@ class StudioJobManager:
                 if expected is not None and expected != job['rig_build_count']:
                     raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
                 self._recheck_canvas_authorization(job)
-                if not self._canvas_checks_allow_review(job) or payload.get('decision') != 'pass':
-                    raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
-                self._require_canvas_material_source(job)
                 try:
+                    if not self._canvas_checks_allow_review(job):
+                        raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
+                    if payload.get('decision') != 'pass':
+                        raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
+                    self._require_canvas_material_source(job)
                     self._check_canvas_pressure(job)
-                except InvalidJobStateError:
-                    self._revoke_signoff_authorization(job, 'pressure')
+                    if (self._motion_floor_required(job_id)
+                            and not self._canvas_motion_pass(job)):
+                        raise InvalidJobStateError('本版缺少通过的动作底线体检，暂不能人工签收。')
+                    self._require_reference_comparison(job)
+                    self._assert_unlocked(job)
+                    self._record_canvas_signoff(job, self._human_review_attestation(job, payload))
+                    self._persist_job_meta(job)
+                except Exception as exc:
+                    self._revoke_signoff_authorization(job, exc)
                     raise
-                if (self._motion_floor_required(job_id)
-                        and not self._canvas_motion_pass(job)):
-                    self._revoke_signoff_authorization(job, 'motion floor')
-                    raise InvalidJobStateError('本版缺少通过的动作底线体检，暂不能人工签收。')
-                self._require_reference_comparison(job)
-                self._assert_unlocked(job)
-                self._record_canvas_signoff(job, self._human_review_attestation(job, payload))
-                self._persist_job_meta(job)
                 return self._public_view(job)
         finally: self._release_serial()
 
@@ -2412,15 +2519,15 @@ class StudioJobManager:
                 raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
             if type(payload.get('expected_rig_version')) is not int:
                 raise InvalidJobStateError('请从当前版本提交锁定确认。', 409)
-            if not self._canvas_checks_allow_review(job):
-                raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
-            self._require_canvas_material_source(job)
             try:
+                if not self._canvas_checks_allow_review(job):
+                    raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
+                self._require_canvas_material_source(job)
                 self._check_canvas_pressure(job)
-            except InvalidJobStateError:
-                self._revoke_signoff_authorization(job, 'pressure')
+                self._require_reference_comparison(job)
+            except Exception as exc:
+                self._revoke_signoff_authorization(job, exc)
                 raise
-            self._require_reference_comparison(job)
         elif job["status"] != "ready":
             raise InvalidJobStateError("任务未就绪，无法确认锁定。")
         if job.get("locked"):

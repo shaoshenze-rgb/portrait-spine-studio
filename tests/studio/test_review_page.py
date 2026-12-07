@@ -255,6 +255,99 @@ class ReviewPageTests(unittest.TestCase):
             status, body = self.host.post(path + '/user-signoff', approval)
         self.assertEqual(status, 200, body)
         self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
+        self.assertFalse(internal.get('authorization_revoked'))
+
+    def test_recheck_exception_and_persist_failure_keep_authorization_revoked(self):
+        import urllib.request
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        destination = Path(internal['canvas_output'])
+        signoff = destination / 'user-signoff.json'
+        signoff.write_text('{"decision": "pass"}', encoding='utf-8')
+        internal.update(locked=True, canvas_signoff=str(signoff), exports={'spine_package': {'files': [
+            {'filename': 'package.zip', 'url': '/jobs/' + job['job_id'] + '/canvas-r1/exports/package.zip'}]}})
+        export_dir = destination / 'exports'
+        export_dir.mkdir()
+        (export_dir / 'package.zip').write_bytes(b'package')
+        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=RuntimeError('boom')):
+            status, body = self.host.post(path + '/user-signoff', {
+                'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL})
+        self.assertEqual(status, 409, body)
+        marker = Path(internal['job_dir']) / 'authorization-revoked.json'
+        self.assertTrue(marker.is_file())
+        self.assertTrue(internal.get('authorization_revoked'))
+        self.assertFalse(internal.get('locked'))
+        self.assertFalse(internal.get('exports'))
+        self.assertFalse(signoff.exists())
+        signoff.write_text('{"decision": "pass"}', encoding='utf-8')
+        internal['canvas_signoff'] = str(signoff)
+        internal.pop('authorization_revoked', None)
+        self.assertTrue(self.host.manager._authorization_revoked(internal))
+        status, body = self.host.post(path + '/export', {'kind': 'spine_package', 'expected_rig_version': job['rig_version']})
+        self.assertNotEqual(status, 200, body)
+        self.assertTrue(marker.is_file())
+
+        fresh_path, _, fresh = self.host.preview_fixture()
+        fresh_job = self.host.manager._jobs[fresh['job_id']]
+        fresh_job['canvas_diagnostics'].setdefault('cleanup', {})['contour_backing'] = {
+            'needs_review': [{'rear': 'body', 'front': 'head'}]}
+        original = self.host.manager._persist_job_meta
+
+        def fail_after_marker(target):
+            if target.get('authorization_revoked'):
+                raise OSError('disk full')
+            return original(target)
+
+        with patch.object(self.host.manager, '_persist_job_meta', side_effect=fail_after_marker):
+            status, body = self.host.post(fresh_path + '/user-signoff', {
+                'decision': 'pass', 'expected_rig_version': fresh['rig_version'], **flow.HUMAN_APPROVAL})
+        self.assertEqual(status, 409, body)
+        fresh_marker = Path(fresh_job['job_dir']) / 'authorization-revoked.json'
+        self.assertTrue(fresh_marker.is_file())
+        self.assertTrue(fresh_job.get('authorization_revoked'))
+        fresh_job.pop('authorization_revoked', None)
+        self.assertTrue(self.host.manager._authorization_revoked(fresh_job))
+        status, body = self.host.post(fresh_path + '/export', {'kind': 'spine_package'})
+        self.assertNotEqual(status, 200, body)
+        self.assertTrue(fresh_marker.is_file())
+
+    def test_unbound_canvas_output_is_refused_without_deleting_it(self):
+        from src.studio.server import StudioJobManager
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        sibling = Path(internal['job_dir']).parent / 'other-job' / 'canvas-r1'
+        sibling.mkdir(parents=True)
+        planted = sibling / 'user-signoff.json'
+        planted.write_text('{"decision": "pass"}', encoding='utf-8')
+        internal['canvas_output'] = str(sibling)
+        status, body = self.host.post(path + '/user-signoff', {
+            'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(planted.read_text(encoding='utf-8'), '{"decision": "pass"}')
+        self.assertFalse(list(sibling.glob('exports.revoked*')))
+        outside = self.host.root / 'outside-canvas'
+        outside.mkdir()
+        outside_signoff = outside / 'user-signoff.json'
+        outside_signoff.write_text('keep', encoding='utf-8')
+        internal['canvas_output'] = str(outside)
+        self.host.manager._revoke_signoff_authorization(internal, 'foreign')
+        self.assertEqual(outside_signoff.read_text(encoding='utf-8'), 'keep')
+        self.assertTrue((Path(internal['job_dir']) / 'authorization-revoked.json').is_file())
+
+        work = self.host.root / 'restored'
+        foreign = self.host.root / 'foreign-canvas'
+        foreign.mkdir()
+        kept = foreign / 'user-signoff.json'
+        kept.write_text('kept', encoding='utf-8')
+        job_dir = work / 'job1'
+        job_dir.mkdir(parents=True)
+        (job_dir / 'job-state.json').write_text(json.dumps({
+            'job_id': 'job1', 'canvas_mode': True, 'canvas_revision': 1,
+            'canvas_output': str(foreign), 'status': 'ready'}))
+        restored = StudioJobManager(work)
+        self.assertIsNone(restored._jobs['job1'].get('canvas_output'))
+        self.assertTrue(restored._jobs['job1'].get('authorization_revoked'))
+        self.assertEqual(kept.read_text(encoding='utf-8'), 'kept')
 
 
 class ReviewBoundaryTests(unittest.TestCase):
@@ -429,3 +522,46 @@ class ReviewBoundaryTests(unittest.TestCase):
             saved = next(row for row in BatchManager(work).get_batch(second['batch_id'])['items']
                          if row['character'] == '10')
             self.assertIsNone(saved.get('job_id'))
+
+    def test_attach_claims_are_serialized_across_batches(self):
+        import tempfile
+        import threading
+        from scripts.batch_portrait import main
+        from src.studio.batch_manager import BatchManager
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first_src, second_src = root / 'a', root / 'b'
+            first_src.mkdir()
+            second_src.mkdir()
+            (first_src / '10.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            (second_src / '10.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            work = root / 'studio'
+            batches = BatchManager(work)
+            first = batches.create_or_rescan_batch(first_src, name='first')
+            second = batches.create_or_rescan_batch(second_src, name='second')
+            folder = work / 'job1'
+            folder.mkdir()
+            (folder / 'job-state.json').write_text(json.dumps({
+                'job_id': 'job1', 'character': '10', 'locked': False, 'status': 'canvas_preview'}))
+            barrier = threading.Barrier(2)
+            codes = []
+
+            def claim(batch_id):
+                barrier.wait()
+                codes.append(main(['--work-dir', str(work), '--base-url', 'http://127.0.0.1:8765',
+                                   'attach', '--batch', batch_id, '--character', '10', '--job', 'job1']))
+
+            threads = [threading.Thread(target=claim, args=(batch['batch_id'],))
+                       for batch in (first, second)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(sorted(codes), [0, 1])
+            owners = []
+            for batch in (first, second):
+                item = next(row for row in BatchManager(work).get_batch(batch['batch_id'])['items']
+                            if row['character'] == '10')
+                if item.get('job_id') == 'job1':
+                    owners.append(batch['batch_id'])
+            self.assertEqual(len(owners), 1)
