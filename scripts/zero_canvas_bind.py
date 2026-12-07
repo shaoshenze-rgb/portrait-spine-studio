@@ -190,6 +190,16 @@ def main():
             stack.callback(shutil.rmtree, staging, ignore_errors=True)
             try:
                 materialize_canvas_layer_parts(manifest, staging / 'parts', evidence_root=ROOT)
+                # The composite reference inside parts.json is written while
+                # the intake still lives in staging; repoint it at the final
+                # published location before the rename so the manifest never
+                # references a path that vanishes with the staging directory.
+                composite_reference = str((intake / 'parts' / 'setup_composite.png').resolve())
+                parts_manifest_path = staging / 'parts' / 'parts.json'
+                parts_manifest = json.loads(parts_manifest_path.read_text())
+                if parts_manifest.get('source') != composite_reference:
+                    parts_manifest['source'] = composite_reference
+                    write(parts_manifest_path, parts_manifest, within=run)
                 write(staging / 'plan.json', plan, within=run)
                 write(staging / 'material.json', manifest, within=run)
                 os.replace(staging, intake)

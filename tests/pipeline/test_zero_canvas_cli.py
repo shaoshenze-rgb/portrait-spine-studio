@@ -139,6 +139,39 @@ class AtomicPublishTest(unittest.TestCase):
             self.assertFalse((run / 'joint-intake').exists())
             self.assertFalse(list(run.glob('.joint-intake-staging-*')))
 
+    def test_published_manifest_never_references_staging_paths(self):
+        """Regression: the composite reference inside parts.json pointed at
+        the staging directory, which disappears after the atomic rename —
+        every downstream evidence read then failed with ExportApprovalError."""
+        from unittest import mock
+        tmp, run = self._workspace()
+        with tmp:
+            sys.path.insert(0, str(ROOT))
+            import scripts.zero_canvas_bind as binder
+            def patched(manifest, dest, **kwargs):
+                parts_dir = Path(dest)
+                parts_dir.mkdir(parents=True, exist_ok=True)
+                composite = parts_dir / 'setup_composite.png'
+                composite.write_bytes(b'png-bytes')
+                manifest_out = {'version': '1.0', 'materialMode': 'canvas_layers',
+                                'source': str(composite.resolve()), 'parts': []}
+                (parts_dir / 'parts.json').write_text(json.dumps(manifest_out))
+                return {'source': manifest['source_image']}
+            with mock.patch.object(binder, 'materialize_canvas_layer_parts', patched):
+                argv = sys.argv
+                try:
+                    sys.argv = ['zero_canvas_bind.py', str(run), str(run / 'bind.json')]
+                    binder.main()
+                finally:
+                    sys.argv = argv
+            intake = run / 'joint-intake'
+            published = json.loads((intake / 'parts' / 'parts.json').read_text())
+            reference = Path(published['source'])
+            self.assertTrue(str(reference).startswith(str(intake.resolve())),
+                            'composite reference must point inside the published intake: ' + str(reference))
+            self.assertNotIn('.joint-intake-staging-', str(reference))
+            self.assertTrue(reference.exists(), 'referenced composite must exist after publish')
+
     def test_rename_failure_cleans_staging_and_raises(self):
         import os
         from unittest import mock
