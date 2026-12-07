@@ -263,6 +263,7 @@ class ReviewPageTests(unittest.TestCase):
             self.assertIsNone(view['gates'][key], key)
         self.assertEqual(view['unmeasured_gates'], ['no_gaps', 'no_deformation', 'one_object_per_part'])
         self.assertNotIn('no_visible_effect_cut', view['unmeasured_gates'])
+        self.assertEqual(view['label'], '两项已测；三项签收时复测；一项待人工复核')
         self.assertFalse(view['passed'])
 
     def test_p4_signoff_remeasures_six_gates_on_the_fixture(self):
@@ -583,6 +584,15 @@ class ReviewBoundaryTests(unittest.TestCase):
         listed = json.loads(captured.getvalue())
         self.assertEqual(listed['status'], 'not_computed')
         self.assertEqual(listed['pending_gates'], ['no_gaps', 'one_object_per_part', 'no_visible_effect_cut'])
+
+    def test_preview_label_counts_each_gate_kind(self):
+        from src.studio.server import StudioJobManager
+        gates = {'original_rest': True, 'independent_motion': False, 'no_gaps': None,
+                 'no_visible_effect_cut': None}
+        self.assertEqual(StudioJobManager._preview_progress_label(gates, ['no_gaps']),
+                         '两项已测；一项签收时复测；一项待人工复核')
+        self.assertEqual(StudioJobManager._preview_progress_label({'original_rest': True}, []),
+                         '一项已测')
 
     def test_duplicate_selfcheck_gate_is_rejected(self):
         from scripts.portrait_task import parse_selfcheck_gates

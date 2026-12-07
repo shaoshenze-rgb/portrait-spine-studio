@@ -2513,6 +2513,25 @@ class StudioJobManager:
         return 'awaiting_executor'
 
     @staticmethod
+    def _preview_progress_label(gates, unmeasured):
+        pending = list(unmeasured or [])
+        measured = sum(type(value) is bool for value in gates.values())
+        human = sum(value is None and key not in pending for key, value in gates.items())
+        words = '零一二三四五六七八九'
+        def count(value):
+            if value == 2:
+                return '两'
+            return words[value] if 0 <= value < len(words) else str(value)
+        parts = []
+        if measured:
+            parts.append(f'{count(measured)}项已测')
+        if pending:
+            parts.append(f'{count(len(pending))}项签收时复测')
+        if human:
+            parts.append(f'{count(human)}项待人工复核')
+        return '；'.join(parts)
+
+    @staticmethod
     def _human_preview_result(job):
         from src.gates.human_preview import (READY_LABEL, REVIEW_POLICY, has_contour_backing_limit,
                                              review_gates, review_warnings)
@@ -2527,7 +2546,8 @@ class StudioJobManager:
                      **{key: None for key in pending}, 'no_visible_effect_cut': None}
             return {'gates': gates, 'passed': False, 'review_roles': [],
                     'unmeasured_gates': list(pending),
-                    'label': '两项已测，其余签收时复测', 'warnings': review_warnings(diagnostics)}
+                    'label': StudioJobManager._preview_progress_label(gates, pending),
+                    'warnings': review_warnings(diagnostics)}
         if 'general_rig_gates' in diagnostics:
             gates = dict(diagnostics['general_rig_gates'])
             if (diagnostics.get('motion_floor') or {}).get('status') != 'pass':
