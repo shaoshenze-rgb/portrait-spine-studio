@@ -811,11 +811,18 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
                 deviation=float(np.abs(np.linalg.svd(matrix,compute_uv=False)-1).max())
                 if deviation>=rigid_error:
                     rigid_error=deviation
-                    pivot=m.get('pivot')
-                    bbox=None
-                    if isinstance(pivot,(list,tuple)) and len(pivot)>=2 and all(isinstance(value,(int,float)) for value in pivot[:2]):
-                        x,y=int(pivot[0]),int(pivot[1])
-                        bbox=[x,y,x+1,y+1]
+                    boxes=[]
+                    for mask_path in m.get('visibleMasks') or []:
+                        try:
+                            with Image.open(mask_path) as mask_image:
+                                alpha=np.asarray(mask_image.convert('L'))
+                        except (OSError, ValueError):
+                            continue
+                        ys,xs=np.nonzero(alpha>8)
+                        if xs.size:
+                            boxes.append((int(xs.min()),int(ys.min()),int(xs.max())+1,int(ys.max())+1))
+                    bbox=([min(box[0] for box in boxes),min(box[1] for box in boxes),
+                           max(box[2] for box in boxes),max(box[3] for box in boxes)] if boxes else None)
                     rigid_where={'part':m.get('id'),'time':t,'bbox':bbox}
     report['rigid_max_singular_deviation']=rigid_error
     if rigid_where:

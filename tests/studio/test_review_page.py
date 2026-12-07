@@ -216,6 +216,139 @@ class ReviewPageTests(unittest.TestCase):
             urllib.request.urlopen(self.host.url + '/jobs/' + rel)
         self.assertIn(raised.exception.code, (403, 404))
 
+    def _passing_p4_diagnostics(self, base):
+        diagnostics = json.loads(json.dumps(base))
+        diagnostics['review_policy'] = 'p4-pending-review'
+        diagnostics['motion_floor'] = {'status': 'pass', 'structure_checked': True,
+                                        'independent_motion_groups': {'status': 'pass', 'review_moving_count': 2}}
+        diagnostics['general_rig_gates'] = {
+            'original_rest': True, 'independent_motion': True, 'no_gaps': True,
+            'no_deformation': True, 'one_object_per_part': True, 'no_visible_effect_cut': None}
+        diagnostics.pop('review_gates', None)
+        return diagnostics
+
+    def test_two_different_reviewers_complete_the_human_gate(self):
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        version = internal['rig_build_count']
+        approval = {'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
+
+        def measured(canvas_output, base=None):
+            return self._passing_p4_diagnostics(base or {})
+
+        def review(role, name):
+            return {'rig_version': version, 'reviewer': name, 'passed': True,
+                    'gates': {'no_visible_effect_cut': True}, 'failed_gates': []}
+
+        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=measured):
+            internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {'executor': review('executor', 'Ana')}}
+            status, body = self.host.post(path + '/user-signoff', approval)
+            self.assertEqual(status, 409, body)
+            self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
+            internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {
+                'executor': review('executor', 'Ana'), 'lead': review('lead', 'Ana')}}
+            status, body = self.host.post(path + '/user-signoff', approval)
+            self.assertEqual(status, 409, body)
+            self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
+            internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {
+                'executor': review('executor', 'Ana'), 'lead': review('lead', 'Bo')}}
+            status, body = self.host.post(path + '/user-signoff', approval)
+        self.assertEqual(status, 200, body)
+        self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
+        self.assertFalse(internal.get('authorization_revoked'))
+
+    def test_recheck_exception_and_persist_failure_keep_authorization_revoked(self):
+        import urllib.request
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        destination = Path(internal['canvas_output'])
+        signoff = destination / 'user-signoff.json'
+        signoff.write_text('{"decision": "pass"}', encoding='utf-8')
+        internal.update(locked=True, canvas_signoff=str(signoff), exports={'spine_package': {'files': [
+            {'filename': 'package.zip', 'url': '/jobs/' + job['job_id'] + '/canvas-r1/exports/package.zip'}]}})
+        export_dir = destination / 'exports'
+        export_dir.mkdir()
+        (export_dir / 'package.zip').write_bytes(b'package')
+        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=RuntimeError('boom')):
+            status, body = self.host.post(path + '/user-signoff', {
+                'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL})
+        self.assertEqual(status, 409, body)
+        marker = Path(internal['job_dir']) / 'authorization-revoked.json'
+        self.assertTrue(marker.is_file())
+        self.assertTrue(internal.get('authorization_revoked'))
+        self.assertFalse(internal.get('locked'))
+        self.assertFalse(internal.get('exports'))
+        self.assertFalse(signoff.exists())
+        signoff.write_text('{"decision": "pass"}', encoding='utf-8')
+        internal['canvas_signoff'] = str(signoff)
+        internal.pop('authorization_revoked', None)
+        self.assertTrue(self.host.manager._authorization_revoked(internal))
+        status, body = self.host.post(path + '/export', {'kind': 'spine_package', 'expected_rig_version': job['rig_version']})
+        self.assertNotEqual(status, 200, body)
+        self.assertTrue(marker.is_file())
+
+        fresh_path, _, fresh = self.host.preview_fixture()
+        fresh_job = self.host.manager._jobs[fresh['job_id']]
+        fresh_job['canvas_diagnostics'].setdefault('cleanup', {})['contour_backing'] = {
+            'needs_review': [{'rear': 'body', 'front': 'head'}]}
+        original = self.host.manager._persist_job_meta
+
+        def fail_after_marker(target):
+            if target.get('authorization_revoked'):
+                raise OSError('disk full')
+            return original(target)
+
+        with patch.object(self.host.manager, '_persist_job_meta', side_effect=fail_after_marker):
+            status, body = self.host.post(fresh_path + '/user-signoff', {
+                'decision': 'pass', 'expected_rig_version': fresh['rig_version'], **flow.HUMAN_APPROVAL})
+        self.assertEqual(status, 409, body)
+        fresh_marker = Path(fresh_job['job_dir']) / 'authorization-revoked.json'
+        self.assertTrue(fresh_marker.is_file())
+        self.assertTrue(fresh_job.get('authorization_revoked'))
+        fresh_job.pop('authorization_revoked', None)
+        self.assertTrue(self.host.manager._authorization_revoked(fresh_job))
+        status, body = self.host.post(fresh_path + '/export', {'kind': 'spine_package'})
+        self.assertNotEqual(status, 200, body)
+        self.assertTrue(fresh_marker.is_file())
+
+    def test_unbound_canvas_output_is_refused_without_deleting_it(self):
+        from src.studio.server import StudioJobManager
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        sibling = Path(internal['job_dir']).parent / 'other-job' / 'canvas-r1'
+        sibling.mkdir(parents=True)
+        planted = sibling / 'user-signoff.json'
+        planted.write_text('{"decision": "pass"}', encoding='utf-8')
+        internal['canvas_output'] = str(sibling)
+        status, body = self.host.post(path + '/user-signoff', {
+            'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(planted.read_text(encoding='utf-8'), '{"decision": "pass"}')
+        self.assertFalse(list(sibling.glob('exports.revoked*')))
+        outside = self.host.root / 'outside-canvas'
+        outside.mkdir()
+        outside_signoff = outside / 'user-signoff.json'
+        outside_signoff.write_text('keep', encoding='utf-8')
+        internal['canvas_output'] = str(outside)
+        self.host.manager._revoke_signoff_authorization(internal, 'foreign')
+        self.assertEqual(outside_signoff.read_text(encoding='utf-8'), 'keep')
+        self.assertTrue((Path(internal['job_dir']) / 'authorization-revoked.json').is_file())
+
+        work = self.host.root / 'restored'
+        foreign = self.host.root / 'foreign-canvas'
+        foreign.mkdir()
+        kept = foreign / 'user-signoff.json'
+        kept.write_text('kept', encoding='utf-8')
+        job_dir = work / 'job1'
+        job_dir.mkdir(parents=True)
+        (job_dir / 'job-state.json').write_text(json.dumps({
+            'job_id': 'job1', 'canvas_mode': True, 'canvas_revision': 1,
+            'canvas_output': str(foreign), 'status': 'ready'}))
+        restored = StudioJobManager(work)
+        self.assertIsNone(restored._jobs['job1'].get('canvas_output'))
+        self.assertTrue(restored._jobs['job1'].get('authorization_revoked'))
+        self.assertEqual(kept.read_text(encoding='utf-8'), 'kept')
+
 
 class ReviewBoundaryTests(unittest.TestCase):
     def test_effect_cut_failure_has_a_place(self):
@@ -285,24 +418,31 @@ class ReviewBoundaryTests(unittest.TestCase):
             def matrix(self):
                 return np.array([[self.scale, 0, 0], [0, 1, 0]], dtype=float)
 
-        class Renderer:
-            def __init__(self):
-                self.build_report = {'moduleContract': {'modules': [
-                    {'id': 'blade', 'bone': 'blade', 'shape': 'rigid', 'pivot': [12, 30]},
-                    {'id': 'flame', 'bone': 'flame', 'shape': 'rigid', 'partClass': 'effect', 'pivot': [1, 1]},
-                ]}}
-                self.sk = SimpleNamespace(by_name={'blade': Bone(1), 'flame': Bone(4)})
-            def pose(self, time):
-                self.sk.by_name['blade'].scale = 1 if time == 0 else 1.4
-
-        frame = np.zeros((16, 16, 4), np.uint8)
+        frame = np.zeros((40, 40, 4), np.uint8)
         frame[..., 3] = 255
         with tempfile.TemporaryDirectory() as tmp:
+            mask = Path(tmp) / 'blade.png'
+            image = np.zeros((40, 40), np.uint8)
+            image[4:10, 6:18] = 255
+            from PIL import Image
+            Image.fromarray(image, mode='L').save(mask)
+
+            class Renderer:
+                def __init__(self):
+                    self.build_report = {'moduleContract': {'modules': [
+                        {'id': 'blade', 'bone': 'blade', 'shape': 'rigid', 'visibleMasks': [str(mask)]},
+                        {'id': 'flame', 'bone': 'flame', 'shape': 'rigid', 'partClass': 'effect'},
+                    ]}}
+                    self.sk = SimpleNamespace(by_name={'blade': Bone(1), 'flame': Bone(4)})
+                def pose(self, time):
+                    self.sk.by_name['blade'].scale = 1 if time == 0 else 1.4
+
             report = inspect_dynamic(Renderer(), {0.: frame, 0.5: frame}, frame, tmp)
         where = report['rigid_max_singular_where']
         self.assertEqual(where['part'], 'blade')
         self.assertEqual(where['time'], 0.5)
-        self.assertEqual(where['bbox'], [12, 30, 13, 31])
+        self.assertEqual(where['bbox'], [6, 4, 18, 10])
+        self.assertNotEqual(where['bbox'][2] - where['bbox'][0], 1)
         failures = hard_check_failures({
             'general_rig_gates': {'no_deformation': False},
             'dynamic_checks': report,
@@ -310,7 +450,7 @@ class ReviewBoundaryTests(unittest.TestCase):
         })
         place = failures[0]['locations'][0]
         self.assertEqual(place['part'], 'blade')
-        self.assertEqual((place['time'], place['bbox']), (0.5, [12, 30, 13, 31]))
+        self.assertEqual((place['time'], place['bbox']), (0.5, [6, 4, 18, 10]))
 
     def test_register_rejects_symlink_and_escaped_file(self):
         root = Path(unittest.TestCase.id(self))
@@ -371,18 +511,57 @@ class ReviewBoundaryTests(unittest.TestCase):
             batches = BatchManager(work)
             first = batches.create_or_rescan_batch(first_src, name='first')
             second = batches.create_or_rescan_batch(second_src, name='second')
-            for name, batch_id in (('job1', first['batch_id']), ('job2', first['batch_id'])):
-                folder = work / name
-                folder.mkdir()
-                (folder / 'job-state.json').write_text(json.dumps({
-                    'job_id': name, 'character': '10', 'locked': False,
-                    'status': 'canvas_preview', 'batch_id': batch_id}))
+            folder = work / 'job1'
+            folder.mkdir()
+            (folder / 'job-state.json').write_text(json.dumps({
+                'job_id': 'job1', 'character': '10', 'locked': False, 'status': 'canvas_preview'}))
             held = next(row for row in first['items'] if row['character'] == '10')
             batches.update_item(first['batch_id'], held['item_id'], {'job_id': 'job1', 'status': 'preview_ready'})
             self.assertEqual(main(['--work-dir', str(work), '--base-url', 'http://127.0.0.1:8765',
                                    'attach', '--batch', second['batch_id'], '--character', '10', '--job', 'job1']), 1)
-            self.assertEqual(main(['--work-dir', str(work), '--base-url', 'http://127.0.0.1:8765',
-                                   'attach', '--batch', second['batch_id'], '--character', '10', '--job', 'job2']), 1)
             saved = next(row for row in BatchManager(work).get_batch(second['batch_id'])['items']
                          if row['character'] == '10')
             self.assertIsNone(saved.get('job_id'))
+
+    def test_attach_claims_are_serialized_across_batches(self):
+        import tempfile
+        import threading
+        from scripts.batch_portrait import main
+        from src.studio.batch_manager import BatchManager
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first_src, second_src = root / 'a', root / 'b'
+            first_src.mkdir()
+            second_src.mkdir()
+            (first_src / '10.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            (second_src / '10.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            work = root / 'studio'
+            batches = BatchManager(work)
+            first = batches.create_or_rescan_batch(first_src, name='first')
+            second = batches.create_or_rescan_batch(second_src, name='second')
+            folder = work / 'job1'
+            folder.mkdir()
+            (folder / 'job-state.json').write_text(json.dumps({
+                'job_id': 'job1', 'character': '10', 'locked': False, 'status': 'canvas_preview'}))
+            barrier = threading.Barrier(2)
+            codes = []
+
+            def claim(batch_id):
+                barrier.wait()
+                codes.append(main(['--work-dir', str(work), '--base-url', 'http://127.0.0.1:8765',
+                                   'attach', '--batch', batch_id, '--character', '10', '--job', 'job1']))
+
+            threads = [threading.Thread(target=claim, args=(batch['batch_id'],))
+                       for batch in (first, second)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(sorted(codes), [0, 1])
+            owners = []
+            for batch in (first, second):
+                item = next(row for row in BatchManager(work).get_batch(batch['batch_id'])['items']
+                            if row['character'] == '10')
+                if item.get('job_id') == 'job1':
+                    owners.append(batch['batch_id'])
+            self.assertEqual(len(owners), 1)

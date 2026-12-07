@@ -338,31 +338,33 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     _require_local_base_url(args.base_url)
     work_dir = Path(args.work_dir).expanduser().resolve()
     bm = BatchManager(work_dir)
-    batch = bm.get_batch(args.batch)
-    item = next((row for row in batch["items"] if row.get("character") == args.character), None)
-    if item is None:
-        raise ValueError(f"批次里没有角色 {args.character}")
-    if item.get("locked"):
-        raise ValueError("该角色已锁定，不改它的预览。")
     manager = StudioJobManager(work_dir)
     if args.job:
-        job = manager._jobs.get(args.job)
-        if job is None:
+        if manager._jobs.get(args.job) is None:
             raise ValueError(f"工作目录里没有任务 {args.job}")
+        job_id = args.job
+    else:
+        job_id = register_review_production(manager, args.production, character=args.character)["job_id"]
+    with bm.transaction():
+        bm.reload_all()
+        batch = bm.get_batch(args.batch)
+        item = next((row for row in batch["items"] if row.get("character") == args.character), None)
+        if item is None:
+            raise ValueError(f"批次里没有角色 {args.character}")
+        if item.get("locked"):
+            raise ValueError("该角色已锁定，不改它的预览。")
+        state_path = work_dir / job_id / "job-state.json"
+        job = json.loads(state_path.read_text(encoding="utf-8"))
         if job.get("character") != args.character:
             raise ValueError("任务角色与批次角色不一致")
         if job.get("locked"):
             raise ValueError("任务已锁定，不能挂到批次。")
-        occupied = bm.find_item_by_job_id(args.job, exclude_item=(args.batch, item["item_id"]))
+        occupied = bm.find_item_by_job_id(job_id, exclude_item=(args.batch, item["item_id"]))
         if occupied:
             raise ValueError("任务已经挂在其他批次或角色上。")
         if job.get("batch_id") not in (None, "", args.batch):
             raise ValueError("任务已经属于另一个批次。")
-        job_id = args.job
-    else:
-        job = register_review_production(manager, args.production, character=args.character)
-        job_id = job["job_id"]
-    bm.update_item(args.batch, item["item_id"], {"job_id": job_id, "status": "preview_ready", "error": None})
+        bm.update_item(args.batch, item["item_id"], {"job_id": job_id, "status": "preview_ready", "error": None})
     print(json.dumps({
         "ok": True, "batch_id": args.batch, "character": args.character, "job_id": job_id,
         "page_url": args.base_url.rstrip("/") + "/?batch=" + args.batch,
