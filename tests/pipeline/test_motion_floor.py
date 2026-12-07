@@ -94,6 +94,46 @@ class MotionFloorTests(unittest.TestCase):
                 self.assert_red(report, 'category_below_floor')
                 self.assertEqual(report['categories']['limbs']['status'], 'fail')
 
+    def test_limbs_not_applicable_when_inventory_exempts_fused_arms(self):
+        # 10-31 fused-armour portraits (e.g. no.10): arms are inventory-exempt because the
+        # original art fuses rigid arm guards with the hand-cannon, legs are static support.
+        # With zero measurable limb rows the limbs category must be not_applicable instead
+        # of failing with category_below_floor, per the P4 contract (no hard limbs quota).
+        modules = [dict(row, generalRig=True, pieces=[row['id']]) for row in self.modules
+                   if row['role'] in ('torso', 'hair', 'effect_group')]
+        inventory = {'categories': {'weapon': {'status': 'not_applicable', 'reason': '手炮与护臂整段融合'}},
+                     'required_parts': {
+            'arm_L': {'status': 'not_applicable', 'reason': '整段刚性护臂融合'},
+            'arm_R': {'status': 'not_applicable', 'reason': '整段刚性护臂融合'}}}
+        report = evaluate_motion_floor(modules, self.measurements, 1000, self.policy, inventory)
+        self.assertEqual(report['categories']['limbs']['status'], 'not_applicable')
+        self.assertNotIn('category_below_floor', [item['code'] for item in report['issues']])
+
+        # Partial exemption (one arm only) must NOT exempt the category: an empty limbs
+        # class then still fails honestly instead of hiding missing structure.
+        partial = {'categories': {'weapon': {'status': 'not_applicable', 'reason': '手炮与护臂整段融合'}},
+                   'required_parts': {
+            'arm_L': {'status': 'not_applicable', 'reason': '整段刚性护臂融合'}}}
+        report = evaluate_motion_floor(modules, self.measurements, 1000, self.policy, partial)
+        self.assertEqual(report['categories']['limbs']['status'], 'fail')
+
+        # Exemption without a documented reason must not count.
+        no_reason = {'categories': {'weapon': {'status': 'not_applicable', 'reason': '手炮与护臂整段融合'}},
+                     'required_parts': {
+            'arm_L': {'status': 'not_applicable', 'reason': ''},
+            'arm_R': {'status': 'not_applicable', 'reason': '  '}}}
+        report = evaluate_motion_floor(modules, self.measurements, 1000, self.policy, no_reason)
+        self.assertEqual(report['categories']['limbs']['status'], 'fail')
+
+        # Exempt arms but measurable limb rows present (e.g. moving legs): category is
+        # evaluated normally, not blanketed as not_applicable.
+        rows = modules + [dict(id='leg', role='leg', motion='required', effective_scale=1.0,
+                               generalRig=True, pieces=['leg'])]
+        self.measurements['leg'] = dict(angle_peak_to_peak_deg=4.0, tip_peak_from_rest_px=10.0,
+                                        relative_to_torso_px=10.0, absolute_tip_peak_px=10.0)
+        report = evaluate_motion_floor(rows, self.measurements, 1000, self.policy, inventory)
+        self.assertEqual(report['categories']['limbs']['status'], 'pass')
+
     def test_general_uses_measured_soft_and_grip_motion_with_global_floor(self):
         modules = [dict(row, generalRig=True) for row in self.modules]
         scarf = next(row for row in modules if row['role'] == 'hair')

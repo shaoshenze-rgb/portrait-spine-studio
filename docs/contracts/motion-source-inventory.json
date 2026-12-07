@@ -39,6 +39,10 @@
     },
     "d697013e5557a62e37e41cddc20573ff26b616ed07ad5dbd1b19db1eb2871bb1": {
       "substitutions": [{"category": "weapon", "role": "prop", "module_id": "bottles", "part": "药瓶", "reason": "以原画药瓶验武器类道具动作。"}]
+    },
+    "7bde69a92c85d44b7f0fe07f07fff3513174b18eb7a95fd5082c00948e963a5f": {
+      "categories": {"weapon": {"status": "not_applicable", "reason": "10 荣光游侠原画双持手炮与小臂护甲整段融合（手指间穿插握把、引擎规范禁止在握持指间穿插切割），不存在可独立切割验证的武器模块；手炮随手臂刚体整体摆动，由 limbs 类覆盖验证。"}},
+      "required_parts": {"arm_L": {"status": "not_applicable", "reason": "原画手臂为整段刚性护臂（肘部无自然切断边界），手炮与小臂融合，按单刚体验证。"}, "arm_R": {"status": "not_applicable", "reason": "原画手臂为整段刚性护臂（肘部无自然切断边界），手炮与小臂融合，按单刚体验证。"}}
     }
   }
 }

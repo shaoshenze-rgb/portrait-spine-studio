@@ -373,6 +373,12 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
                'angle_floor_deg': floor['angle_peak_to_peak_deg'], 'displacement_floor_height_pct': floor['tip_peak_from_rest_height_pct']}
         if key == 'limbs' and not rows and anchored_grip:
             row.update(status='not_applicable', reason='双手与武器共用握持组，站地固定下盘按支撑验收')
+        elif key == 'limbs' and not rows and all(
+                inventory.get('required_parts', {}).get(part, {}).get('status') == 'not_applicable'
+                and inventory['required_parts'][part].get('reason', '').strip()
+                for part in ('arm_L', 'arm_R')):
+            row.update(status='not_applicable',
+                       reason='原画双臂为不可解剖拆分的融合护臂（已登记不适用），腿部为静态支撑，四肢类不存在任何可测动作部件')
         elif absent and not rows:
             row.update(status='not_applicable', reason=declaration['reason'])
         elif absent or passing < necessary:

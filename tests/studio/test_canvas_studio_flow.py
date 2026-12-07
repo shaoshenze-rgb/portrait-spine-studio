@@ -57,8 +57,24 @@ class CanvasStudioFlowTests(unittest.TestCase):
         diagnostics['exposure_stress'] = {'status': 'pass'}
         diagnostics['cleanup']['warnings'] = []
         machine = general_rig_review_gates(diagnostics, grip_failures=[])
+        from src.gates.human_preview import REVIEW_POLICY, review_gates
+        diagnostics['review_policy'] = REVIEW_POLICY
+        diagnostics['review_gates'] = review_gates(diagnostics)
         diagnostics['general_rig_gates'] = machine
         return diagnostics
+
+    def mark_contract_general_rig(self, job):
+        # Real general-rig jobs carry generalRig=True in the authoritative
+        # build report; scrub the recorded digest so mutating the file here is
+        # not mistaken for tampering.
+        rig_dir = Path(job['canvas_output']) / 'rig'
+        report_path = rig_dir / 'rig-build-report.json'
+        report = json.loads(report_path.read_bytes())
+        report.setdefault('moduleContract', {})['generalRig'] = True
+        report_path.write_text(json.dumps(report))
+        diagnostics = job['canvas_diagnostics']
+        if isinstance(diagnostics.get('motion_evidence_sha256'), dict):
+            diagnostics['motion_evidence_sha256'].pop('build', None)
 
     def general_review_payload(self, job, role, reviewer, gates=None):
         machine = job['canvas_diagnostics']['general_rig_gates']
@@ -123,6 +139,126 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     self.assertEqual(outcome.get('errorCode'), 'CONTOUR_BACKING_LIMIT', outcome)
                 self.assertFalse(job.get('locked'))
                 self.assertFalse(job.get('exports'))
+
+    def test_signoff_lock_export_fail_closed_on_lenient_or_incomplete_gate_evidence(self):
+        def mutate(diagnostics, case):
+            gates = diagnostics.get('general_rig_gates')
+            if case == 'p4_policy':
+                diagnostics['review_policy'] = 'p4-pending-review'
+            elif case == 'unknown_policy':
+                diagnostics['review_policy'] = 'lenient-unregistered'
+            elif case == 'missing_gates':
+                diagnostics.pop('general_rig_gates', None)
+            elif case == 'incomplete_keys':
+                del diagnostics['general_rig_gates']['no_gaps']
+            elif case == 'non_boolean_value':
+                diagnostics['general_rig_gates']['no_gaps'] = 'true'
+            return diagnostics
+
+        cases = ('p4_policy', 'unknown_policy', 'missing_gates', 'incomplete_keys', 'non_boolean_value')
+        for case in cases:
+            for endpoint in ('user-signoff', 'lock', 'export'):
+                with self.subTest(case=case, endpoint=endpoint):
+                    path, _, preview = self.preview_fixture()
+                    job = self.manager._jobs[preview['job_id']]
+                    diagnostics = self.passing_general_diagnostics(job)
+                    self.mark_contract_general_rig(job)
+                    mutate(diagnostics, case)
+                    self.manager._persist_job_meta(job)
+                    approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
+                    status, outcome = self.post(path + '/' + endpoint, approval)
+                    self.assertEqual(status, 409, outcome)
+                    self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                    self.assertFalse(job.get('locked'))
+                    self.assertFalse(job.get('exports'))
+
+    def test_signoff_gate_evidence_accepts_passing_gates_and_legacy_jobs(self):
+        from src.gates.human_preview import validate_signoff_gate_evidence
+
+        path, _, preview = self.preview_fixture()
+        job = self.manager._jobs[preview['job_id']]
+        diagnostics = self.passing_general_diagnostics(job)
+        self.assertIsNone(validate_signoff_gate_evidence(diagnostics))
+        # Empty or thin diagnostics are only acceptable for a genuinely
+        # non-general-rig contract; the same evidence under a general-rig
+        # contract must reject.
+        self.assertIsNone(validate_signoff_gate_evidence({}, general_rig_contract=False))
+        self.assertIsNone(validate_signoff_gate_evidence({'motion_floor': {'status': 'pass'}},
+                                                         general_rig_contract=False))
+        self.assertIsNotNone(validate_signoff_gate_evidence({}, general_rig_contract=True))
+        self.assertIsNotNone(validate_signoff_gate_evidence({'motion_floor': {'status': 'pass'}},
+                                                            general_rig_contract=True))
+        manual = {'general_rig_gates': dict(diagnostics['general_rig_gates'],
+                                            one_object_per_part=None,
+                                            no_visible_effect_cut=None)}
+        self.assertIsNone(validate_signoff_gate_evidence(manual))
+
+    def test_non_general_review_policy_two_gates_not_blocked_by_evidence_check(self):
+        # A plain motion-floor job (general_rig=False) legitimately carries
+        # REVIEW_POLICY with only the two review gates: the evidence check must
+        # not mistake it for a tampered general rig. Passing two gates never
+        # produce SIGNOFF_GATE_EVIDENCE_REQUIRED on any mutation path; a
+        # missing key or a False gate must reject through it.
+        from src.gates.human_preview import REVIEW_POLICY
+
+        def prepare(diagnostics, review_gates):
+            diagnostics.pop('general_rig_gates', None)
+            diagnostics['review_policy'] = REVIEW_POLICY
+            diagnostics['review_gates'] = review_gates
+            return diagnostics
+
+        passing = {'original_rest': True, 'independent_motion': True}
+        for endpoint in ('user-signoff', 'lock', 'export'):
+            with self.subTest(kind='passing', endpoint=endpoint):
+                path, _, preview = self.preview_fixture()
+                job = self.manager._jobs[preview['job_id']]
+                prepare(self.passing_general_diagnostics(job), dict(passing))
+                self.manager._persist_job_meta(job)
+                approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
+                status, outcome = self.post(path + '/' + endpoint, approval)
+                self.assertNotEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+
+        for bad in ({'original_rest': True},
+                    {'original_rest': True, 'independent_motion': False},
+                    {'original_rest': True, 'independent_motion': 'yes'}):
+            for endpoint in ('user-signoff', 'lock', 'export'):
+                with self.subTest(kind='bad', gates=bad, endpoint=endpoint):
+                    path, _, preview = self.preview_fixture()
+                    job = self.manager._jobs[preview['job_id']]
+                    prepare(self.passing_general_diagnostics(job), dict(bad))
+                    self.manager._persist_job_meta(job)
+                    approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
+                    status, outcome = self.post(path + '/' + endpoint, approval)
+                    self.assertEqual(status, 409, outcome)
+                    self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                    self.assertFalse(job.get('locked'))
+                    self.assertFalse(job.get('exports'))
+
+    def test_general_rig_contract_scrubbed_diagnostics_cannot_be_signed(self):
+        # The contract — not the caller-editable diagnostics — decides whether
+        # the six-gate evidence is mandatory: deleting both review_policy and
+        # general_rig_gates can no longer downgrade the job to the legacy path.
+        path, _, preview = self.preview_fixture()
+        job = self.manager._jobs[preview['job_id']]
+        self.passing_general_diagnostics(job)
+        rig_dir = Path(job['job_dir']) / 'canvas-r{}'.format(job['canvas_revision']) / 'rig'
+        report_path = rig_dir / 'rig-build-report.json'
+        report = json.loads(report_path.read_bytes())
+        report.setdefault('moduleContract', {})['generalRig'] = True
+        report_path.write_text(json.dumps(report))
+        diagnostics = job['canvas_diagnostics']
+        diagnostics.pop('general_rig_gates', None)
+        diagnostics.pop('review_policy', None)
+        (diagnostics.get('motion_evidence_sha256') or {}).pop('build', None)
+        self.manager._persist_job_meta(job)
+        approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
+        for endpoint in ('user-signoff', 'lock', 'export'):
+            with self.subTest(endpoint=endpoint):
+                status, outcome = self.post(path + '/' + endpoint, approval)
+                self.assertEqual(status, 409, outcome)
+                self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+        self.assertFalse(job.get('locked'))
+        self.assertFalse(job.get('exports'))
 
     def test_contour_limit_blocks_when_nearest_donor_is_beyond_local_search(self):
         from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts

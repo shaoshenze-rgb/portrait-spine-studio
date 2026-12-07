@@ -577,7 +577,7 @@ class CalibrateDriverTests(unittest.TestCase):
                                  dict(id='weapon', role='weapon', motionProfile='sway',
                                       parent='torso', pivot=[.5, .5], motion_scale=1.0)]}
 
-    def driver(self, outcomes):
+    def driver(self, outcomes, backing=None, tolerate=False):
         """Run the driver with compile/build/measure patched to scripted outcomes."""
         from src.studio.vision_schema import VisionReviewRequired
 
@@ -616,7 +616,7 @@ class CalibrateDriverTests(unittest.TestCase):
             return dict(pass_floor)
 
         def fake_backing(*args, **kwargs):
-            return self.parts, {'needs_review': [], 'patches': []}
+            return self.parts, backing if backing is not None else {'needs_review': [], 'patches': []}
 
         with patch('src.pipeline.canvas_layer_rig.compile_canvas_layer_bindings', side_effect=fake_compile), \
              patch('src.pipeline.build_rig.build_rig', side_effect=fake_build), \
@@ -628,7 +628,8 @@ class CalibrateDriverTests(unittest.TestCase):
             renderer.return_value.sk = None
             renderer.return_value.origin_x = renderer.return_value.origin_y = 0.
             return calibrate_general_plan(self.parts, self.plan, self.root / 'work',
-                evidence_root=self.root, character='test', preset='agile_full')
+                evidence_root=self.root, character='test', preset='agile_full',
+                tolerate_backing_needs_review=tolerate)
 
     def test_weapon_violation_converges_and_plan_is_copied(self):
         outcomes = [{'violation': [{'module': 'weapon', 'degrees': 2.9, 'time': 1.0}]}, {}]
@@ -642,6 +643,27 @@ class CalibrateDriverTests(unittest.TestCase):
         self.assertEqual(original['motion_scale'], 1.0)
         torso = next(m for m in calibrated['modules'] if m['id'] == 'torso')
         self.assertEqual(torso.get('motion_scale', 1.0), 1.0)
+
+    def test_default_calibration_needs_review_blocks_convergence(self):
+        # Default contract: backing width over the contour limit blocks
+        # convergence on every ordinary general-rig path.
+        backing = {'needs_review': [{'rear': 'cape', 'front': 'body_core', 'required_width_px': 57}],
+                   'patches': []}
+        calibrated, report = self.driver([{}], backing=backing)
+        self.assertFalse(report['converged'])
+        self.assertNotIn('final_scales', report)
+
+    def test_p4_tolerance_lets_needs_review_converge(self):
+        # Explicit P4-batch exemption: only with tolerate_backing_needs_review
+        # does the same input converge, with the advisory entries still
+        # recorded on the converged round itself.
+        backing = {'needs_review': [{'rear': 'cape', 'front': 'body_core', 'required_width_px': 57}],
+                   'patches': []}
+        calibrated, report = self.driver([{}], backing=backing, tolerate=True)
+        self.assertTrue(report['converged'])
+        self.assertIn('final_scales', report)
+        self.assertEqual(report['rounds'][0]['needs_review'],
+                         [{'rear': 'cape', 'front': 'body_core', 'required_width_px': 57}])
 
     def test_unresolvable_conflict_stops_fail_closed_within_four_rounds(self):
         outcomes = [{'violation': [{'module': 'weapon', 'degrees': 2.9, 'time': 1.0}]}]

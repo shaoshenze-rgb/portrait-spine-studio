@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "note": "P4 10-31 待审批次的可信身份绑定：成员 ID 与其零画布规范化前景图（psd-foreground.png）SHA-256 一一对应。未登记的成员必须先登记准备好的素材才能预览；登记即视为对该素材的身份承诺，错误的 SHA 或张冠李戴都会被预览管线 fail-closed 拒绝。19/26 为用户已验收试点、01-09 为锁定成片，均不属于本批次，绝不登记。",
+  "characters": {
+    "10": {"foreground_sha256": "7bde69a92c85d44b7f0fe07f07fff3513174b18eb7a95fd5082c00948e963a5f"},
+    "11": {"foreground_sha256": "83ba408dbd85d5942a50a89fd5dce179c77097bce3d0e492d2e9f9c805900d92"},
+    "12": {"foreground_sha256": "99b055fe3d5ebac3273a75275f159557fee48d8eed18802024b58189ced1857e"}
+  }
+}
