@@ -2772,6 +2772,11 @@ class StudioJobManager:
             enriched["job_status"] = pub_job["status"] if pub_job else None
             enriched["canvas_checks"] = pub_job.get("canvas_checks") if pub_job else None
             enriched['human_preview'] = pub_job.get('human_preview') if pub_job else None
+            display_diagnostics = (pub_job.get('canvas_diagnostics') or {}) if pub_job else {}
+            enriched['canvas_diagnostics'] = {
+                'review_policy': display_diagnostics.get('review_policy'),
+                'review_warnings': list(display_diagnostics.get('review_warnings') or []),
+            }
             enriched["exposure_stress"] = ((pub_job.get("canvas_diagnostics") or {}).get("exposure_stress") if pub_job else None)
             enriched['dynamic_silhouette_ghost'] = ((pub_job.get('canvas_diagnostics') or {}).get('dynamic_silhouette_ghost') if pub_job else None)
             enriched['reference_comparison_url'] = pub_job.get('reference_comparison_url') if pub_job else None

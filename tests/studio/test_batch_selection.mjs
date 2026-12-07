@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createBatchWorkbench} from '../../src/studio/web/batch-workbench.js';
-import {batchStopLabels, motionFloorLines} from '../../src/studio/web/motion-floor.js';
+import {batchStopLabels, motionFloorLines, visibleReviewNotes} from '../../src/studio/web/motion-floor.js';
 
 test('human review shows motion and structure failures only as advisories', () => {
   const report = {status: 'fail', independent_motion_groups: {count: 2, credited_count: 2, required_count: 5},
@@ -9,6 +9,14 @@ test('human review shows motion and structure failures only as advisories', () =
   assert.equal(motionFloorLines(report)[0], '动作底线未通过');
   const human = motionFloorLines(report, {passed: true, warnings: ['软层断岛']});
   assert.deepEqual(human, ['提示：软层断岛', '提示：独立运动组 2，必要模块独立覆盖 2/5', '提示：必需动作结构未齐：arm_L']);
+});
+
+test('P4 preview notes stay visible when the human warning list is empty', () => {
+  const diagnostics = {review_policy: 'p4-pending-review', review_warnings: ['软层断岛', '四肢／鱼尾动作低于官网基准']};
+  assert.deepEqual(visibleReviewNotes({warnings: []}, diagnostics), diagnostics.review_warnings);
+  assert.deepEqual(visibleReviewNotes({warnings: ['软层断岛', '露底待看']}, diagnostics),
+    ['软层断岛', '露底待看', '四肢／鱼尾动作低于官网基准']);
+  assert.deepEqual(visibleReviewNotes({warnings: []}, {review_policy: 'other', review_warnings: ['不该出现']}), []);
 });
 
 test('P4 stop display distinguishes 11 from 12 actual hard failures', () => {

@@ -32,6 +32,19 @@ export function motionFloorLines(report, humanPreview) {
   return lines;
 }
 
+export function visibleReviewNotes(humanPreview, diagnostics) {
+  const lines = [];
+  const add = (line) => {
+    const text = typeof line === 'string' ? line.trim() : '';
+    if (text && !lines.includes(text)) lines.push(text);
+  };
+  for (const line of humanPreview?.warnings || []) add(line);
+  if (diagnostics?.review_policy === 'p4-pending-review') {
+    for (const line of diagnostics.review_warnings || []) add(line);
+  }
+  return lines;
+}
+
 export function batchStopLabels(summary) {
   if (!summary) return { count: '', pause: '' };
   const { hard_gate_failure_count: count, hard_gate_failure_limit: limit } = summary;

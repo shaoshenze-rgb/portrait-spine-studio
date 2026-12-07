@@ -1,6 +1,6 @@
 /** Batch review, hard-lock approval, fix-note rejection, and 4K unified export workbench. */
 
-import { batchStopLabels, motionFloorLines } from './motion-floor.js';
+import { batchStopLabels, motionFloorLines, visibleReviewNotes } from './motion-floor.js';
 
 export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedPreview = () => null }) {
   const $ = (id) => document.getElementById(id);
@@ -203,7 +203,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
             ${sizeStr ? `<span>${esc(sizeStr)}</span>` : ''}
           </div>
         </div>`;
-      const warnings = item.human_preview?.warnings || [];
+      const warnings = visibleReviewNotes(item.human_preview, item.canvas_diagnostics);
       if (warnings.length) {
         const note = document.createElement('span');
         note.textContent = '提示：' + warnings.join('；');
@@ -251,7 +251,10 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     const ghost = item.dynamic_silhouette_ghost?.levels?.['1.5x']?.largest_region_px;
     const advisory = [pressure == null ? null : '150% 露底 '+pressure+' px（仅提示）',
       ghost == null ? null : '150% 动态重影 '+ghost+' px（仅提示）'].filter(Boolean);
-    motion.replaceChildren(...[...motionFloorLines(item.motion_floor, item.human_preview), ...advisory].map(line => {
+    const floorLines = motionFloorLines(item.motion_floor, item.human_preview);
+    const reviewNotes = visibleReviewNotes(item.human_preview, item.canvas_diagnostics)
+      .map(line => '提示：' + line).filter(line => !floorLines.includes(line));
+    motion.replaceChildren(...[...floorLines, ...reviewNotes, ...advisory].map(line => {
       const entry = document.createElement('li');
       entry.textContent = line;
       return entry;

@@ -1,5 +1,5 @@
 import { PortraitSpinePlayer, effectiveCanvasMotionRatio } from '/player/player-widget.js';
-import { motionFloorLines } from './motion-floor.js';
+import { motionFloorLines, visibleReviewNotes } from './motion-floor.js';
 
 const stageChecks = {
   files_complete: '文件完整', loop_seam: '8 秒无缝循环',
@@ -262,6 +262,7 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
       }));
     }
     const warnings = [...(job.canvas_diagnostics?.cleanup?.warnings ?? []), ...(job.canvas_diagnostics?.exposure_stress?.warnings ?? [])];
+    const reviewNotes = visibleReviewNotes(job.human_preview, job.canvas_diagnostics);
     const pressure = job.canvas_diagnostics?.exposure_stress;
     const result = get('canvasStressResult');
     if (pressure?.levels?.['1.5x']) {
@@ -272,10 +273,11 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
         '；150% '+high+' px（仅提示）'+(ghost == null ? '' : '；150% 重影 '+ghost+' px（仅提示）');
     } else { result.textContent = '当前版本未生成压力体检，请重新保存预览。'; }
     const labels = new Map(rows.map(row => [row.name, row.label]));
-    const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length && motion?.status !== 'fail';
+    const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length && !reviewNotes.length && motion?.status !== 'fail';
     banner.textContent = [motion?.status === 'fail' ? (job.human_preview ? '动作提示 · 查看「检查与导出」' : '动作底线未过 · 查看「检查与导出」') : '',
+      reviewNotes.length ? '提示：' + reviewNotes.join('；') : '',
       warnings.length ? warnings.length + ' 条分层提醒 · 建议查看接缝特写' : ''].filter(Boolean).join('；');
-    get('canvasLayerWarnings').replaceChildren(...warnings.map(warning => {
+    get('canvasLayerWarnings').replaceChildren(...reviewNotes.map(line => element('li', '', '提示：' + line)), ...warnings.map(warning => {
       const name = labels.get(warning.layer) ?? '局部';
       const text = warning.code === 'max_slider_exposure'
         ? Math.round(warning.gain*100)+'% 动作压力下发现露底，最大单处 '+warning.largest_region_px+' px'
