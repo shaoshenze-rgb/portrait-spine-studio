@@ -1,5 +1,5 @@
 import { PortraitSpinePlayer, effectiveCanvasMotionRatio } from '/player/player-widget.js';
-import { motionFloorLines, visibleReviewNotes } from './motion-floor.js';
+import { gateStatusLabel, motionFloorLines, visibleReviewNotes } from './motion-floor.js';
 
 const stageChecks = {
   files_complete: '文件完整', loop_seam: '8 秒无缝循环',
@@ -258,7 +258,8 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     for (const listId of ['canvasHardChecks', 'canvasReviewChecks']) {
       get(listId).replaceChildren(...Object.entries(reviewChecks).map(([key, text]) => {
         const pass = results?.[key];
-        const prefix = pass == null ? '尚未测量，签收时复测 · ' : pass === true ? '✓ ' : '！';
+        const label = gateStatusLabel(key, pass, job.human_preview?.unmeasured_gates);
+        const prefix = pass === true ? '✓ ' : pass === false ? '！' : label + ' · ';
         return element('li', pass === false ? 'cw-check-fail' : '', prefix + text);
       }));
     }

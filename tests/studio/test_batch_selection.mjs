@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createBatchWorkbench} from '../../src/studio/web/batch-workbench.js';
-import {batchStopLabels, motionFloorLines, visibleReviewNotes} from '../../src/studio/web/motion-floor.js';
+import {batchStopLabels, gateStatusLabel, motionFloorLines, visibleReviewNotes} from '../../src/studio/web/motion-floor.js';
 
 test('human review shows motion and structure failures only as advisories', () => {
   const report = {status: 'fail', independent_motion_groups: {count: 2, credited_count: 2, required_count: 5},
@@ -17,6 +17,48 @@ test('P4 preview notes stay visible when the human warning list is empty', () =>
   assert.deepEqual(visibleReviewNotes({warnings: ['软层断岛', '露底待看']}, diagnostics),
     ['软层断岛', '露底待看', '四肢／鱼尾动作低于官网基准']);
   assert.deepEqual(visibleReviewNotes({warnings: []}, {review_policy: 'other', review_warnings: ['不该出现']}), []);
+});
+
+test('only gates marked unmeasured use the remeasure label', () => {
+  const pending = ['no_gaps', 'no_deformation', 'one_object_per_part'];
+  assert.equal(gateStatusLabel('no_gaps', null, pending), '尚未测量，签收时复测');
+  assert.equal(gateStatusLabel('no_visible_effect_cut', null, pending), '待人工复核');
+  assert.equal(gateStatusLabel('original_rest', true, pending), '通过');
+  assert.equal(gateStatusLabel('independent_motion', false, pending), '未通过');
+});
+
+test('a saved preview replaces the cached P4 notes', async () => {
+  const elements = new Map();
+  const node = () => ({
+    options: [], value: '', checked: false, hidden: false, children: [], dataset: {},
+    classList: {add() {}, remove() {}, toggle() {}},
+    set innerHTML(_content) { this.children = []; },
+    appendChild(child) { this.children.push(child); },
+    querySelector() { return node(); },
+    replaceChildren() {},
+  });
+  const getElementById = id => {
+    if (!elements.has(id)) elements.set(id, node());
+    return elements.get(id);
+  };
+  globalThis.document = {getElementById, createElement: node, querySelectorAll: () => [], body: node()};
+  globalThis.window = {location: {href: 'http://localhost/'}, history: {replaceState() {}}};
+  const item = {
+    item_id: '001_10', job_id: 'job10', character: '10', rig_build_count: 1,
+    canvas_diagnostics: {review_policy: 'p4-pending-review', review_warnings: ['旧的软层断岛']},
+  };
+  const workbench = createBatchWorkbench({
+    request: () => Promise.resolve({batch_id: 'fixture', items: [item]}),
+    onSelectJob() {}, onClearJob() {}, loadedPreview: () => null,
+  });
+  await workbench.openBatch('fixture');
+  workbench.acceptSavedPreview({
+    job_id: 'job10', rig_build_count: 2, canvas_revision: 2,
+    canvas_diagnostics: {review_policy: 'p4-pending-review', review_warnings: ['新的动态新洞']},
+  });
+  assert.deepEqual(item.canvas_diagnostics, {
+    review_policy: 'p4-pending-review', review_warnings: ['新的动态新洞'],
+  });
 });
 
 test('P4 stop display distinguishes 11 from 12 actual hard failures', () => {

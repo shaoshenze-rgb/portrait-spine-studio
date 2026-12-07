@@ -2521,10 +2521,10 @@ class StudioJobManager:
         policy = diagnostics.get('review_policy', None)
         if policy not in (None, REVIEW_POLICY) and 'general_rig_gates' not in diagnostics:
             measured = review_gates(diagnostics)
-            pending = ('no_gaps', 'no_deformation', 'one_object_per_part', 'no_visible_effect_cut')
+            pending = ('no_gaps', 'no_deformation', 'one_object_per_part')
             gates = {'original_rest': measured.get('original_rest') is True,
                      'independent_motion': measured.get('independent_motion') is True,
-                     **{key: None for key in pending}}
+                     **{key: None for key in pending}, 'no_visible_effect_cut': None}
             return {'gates': gates, 'passed': False, 'review_roles': [],
                     'unmeasured_gates': list(pending),
                     'label': '两项已测，其余签收时复测', 'warnings': review_warnings(diagnostics)}

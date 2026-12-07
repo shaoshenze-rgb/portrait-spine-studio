@@ -261,7 +261,8 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn(view['gates']['independent_motion'], (True, False))
         for key in ('no_gaps', 'no_deformation', 'one_object_per_part', 'no_visible_effect_cut'):
             self.assertIsNone(view['gates'][key], key)
-        self.assertNotIn(True, (view['gates'][key] for key in view['unmeasured_gates']))
+        self.assertEqual(view['unmeasured_gates'], ['no_gaps', 'no_deformation', 'one_object_per_part'])
+        self.assertNotIn('no_visible_effect_cut', view['unmeasured_gates'])
         self.assertFalse(view['passed'])
 
     def test_p4_signoff_remeasures_six_gates_on_the_fixture(self):

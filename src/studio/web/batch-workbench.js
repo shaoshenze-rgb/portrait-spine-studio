@@ -287,6 +287,10 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
       exposure_stress: job.canvas_diagnostics?.exposure_stress,
       dynamic_silhouette_ghost: job.canvas_diagnostics?.dynamic_silhouette_ghost,
       motion_floor: job.canvas_diagnostics?.motion_floor,
+      canvas_diagnostics: {
+        review_policy: job.canvas_diagnostics?.review_policy ?? null,
+        review_warnings: [...(job.canvas_diagnostics?.review_warnings || [])],
+      },
       ...(job.batch_preview_status || {}),
     });
     renderHeader();

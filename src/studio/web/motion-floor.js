@@ -32,6 +32,12 @@ export function motionFloorLines(report, humanPreview) {
   return lines;
 }
 
+export function gateStatusLabel(key, value, unmeasuredGates) {
+  if (value === true) return '通过';
+  if (value === false) return '未通过';
+  return (unmeasuredGates || []).includes(key) ? '尚未测量，签收时复测' : '待人工复核';
+}
+
 export function visibleReviewNotes(humanPreview, diagnostics) {
   const lines = [];
   const add = (line) => {
