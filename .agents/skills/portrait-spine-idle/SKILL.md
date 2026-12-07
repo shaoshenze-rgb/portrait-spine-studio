@@ -78,7 +78,14 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
 
 ## 用户审核（R7）
 
-交付 Studio 实时页、深浅底各一条预览视频及与当前版本绑定的三条官网并排对比视频（Carino/Rehan/Erika），共 5 条 MP4，附 12 帧关键帧拼图。交付前完成原生分辨率逐项眼检：脸/发根/衣领、软体与宿主接缝、装饰花边锁步、武器握持、特效边缘不露切边、原画固有开衩随动无撕裂。不把机检或 Agent 自查当作用户决定；P4 只标「已跑完，待用户审核」，把每张的提示放在角色旁。完整看一圈，抽样图不替代原速播放。未绑定当前版本的对比不能锁定或导出，不擅自签收、锁定或解锁。严禁改动 01–09 已验收成片、官方模板与 CI，不擅自锁定导出。
+交审汇报必须带本机可打开的 Studio 地址，且页面播的是当前版本：单张 `http://127.0.0.1:<端口>/?job=<id>`，批量 `http://127.0.0.1:<端口>/?batch=<id>`。离线成片先登记再启动，只监听 127.0.0.1：
+
+```bash
+python3 scripts/register_review_job.py --production <当前版本目录> --character <角色名> --work-dir .studio-work
+python3 bin/start-studio.py --host 127.0.0.1 --port 8765 --no-open --work-dir .studio-work
+```
+
+已有批次用 `python3 scripts/batch_portrait.py --work-dir .studio-work init --batch <批次号> --input-dir <立绘文件夹> --skip-prepare` 重扫新图，已锁定项不动。新出的预览用 `python3 scripts/batch_portrait.py --work-dir .studio-work attach --batch <批次号> --character <角色名> --production <当前版本目录>` 登记进该批次。深浅底 MP4、关键帧和并排视频只作辅助。「已跑完，待用户审核」只使用 `review_ready_label(page_url)` 的返回值；返回空时不得写「待用户审核」。用户只在基础问题已经解决后微调幅度。签收自动重跑硬检查，通过才写签收，不通过列出失败项和位置且不写签收。不把机检或 Agent 自查当作用户决定。交付前完成原生分辨率逐项眼检：脸/发根/衣领、软体与宿主接缝、装饰花边锁步、武器握持、特效边缘不露切边、原画固有开衩随动无撕裂。完整看一圈，抽样图不替代原速播放。未绑定当前版本的对比不能锁定或导出，不擅自签收、锁定或解锁。严禁改动 01–09 已验收成片、官方模板与 CI，不擅自锁定导出。
 
 ## 通用画布拆层和点对点调整
 

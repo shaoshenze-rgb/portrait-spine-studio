@@ -1,11 +1,20 @@
 """P4 visual review: only original-art fidelity and real independent motion are quality gates."""
+import re
+
 from src.gates.contact_motion import MIN_REVIEW_MOTION_GROUPS, original_rest_pass
 from src.gates.motion_floor import LABELS
 from src.gates.preview_diagnostics import primary_pressure_status
 
-
 REVIEW_POLICY = 'original-rest-independent-motion-v1'
 READY_LABEL = '已跑完，待用户审核'
+_STUDIO_PAGE = re.compile(r'^http://127\.0\.0\.1(?::\d{1,5})?/\?(?:job|batch)=[A-Za-z0-9_-]{1,80}$')
+
+
+def review_ready_label(page_url):
+    """Return the handoff label only for an openable local Studio page."""
+    if isinstance(page_url, str) and _STUDIO_PAGE.fullmatch(page_url.strip()):
+        return READY_LABEL
+    return None
 
 
 def review_gates(diagnostics):

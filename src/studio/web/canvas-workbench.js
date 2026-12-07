@@ -65,7 +65,7 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const motionFailed = job?.human_preview ? !job.human_preview.passed
       : job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
     const comparisonMissing = job?.motion_floor_required && (!job.reference_comparison_url || dirty);
-    get('btnCanvasSignoff').disabled = locked || dirty || motionFailed || comparisonMissing || !get('canvasWatched').checked ||
+    get('btnCanvasSignoff').disabled = locked || dirty || !get('canvasWatched').checked ||
       !get('canvasReviewer').value.trim() || (job?.motion_floor_required && !get('canvasReferenceWatched').checked);
     get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || motionFailed || comparisonMissing;
     get('canvasMakeComparison').disabled = locked || dirty;

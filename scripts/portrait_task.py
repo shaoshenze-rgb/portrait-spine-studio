@@ -124,6 +124,8 @@ def main(argv=None) -> int:
         else:
             output = request('/api/jobs/' + args.job)
         output['page_url'] = args.base_url.rstrip('/') + '/?job=' + output['job_id']
+        from src.gates.human_preview import review_ready_label
+        output['review_label'] = review_ready_label(output['page_url'])
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 1 if output.get('status') == 'failed' else 0
     except urllib.error.HTTPError as exc:

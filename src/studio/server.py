@@ -1612,6 +1612,12 @@ class StudioJobManager:
                 self._verify_tweak_binding(job, tweak_binding)
                 if self._motion_floor_required(job_id) != motion_floor_required:
                     raise InvalidJobStateError('任务的动作验收范围已变化，请重新生成。', 409)
+                from src.pipeline.character_motion_defaults import store_character_motion_defaults
+                parts_json = Path(diagnostics['parts_dir']) / 'parts.json'
+                if parts_json.is_file():
+                    store_character_motion_defaults(
+                        self.work_dir, parts_json, spec.get('canvas_motion_requests') or {},
+                        (config.get('tweaks') or {}).get('global_motion_scale', 1.))
                 job.update(canvas_mode=True, canvas_config=config, canvas_output=str(destination),
                     exports={}, visual_review=None, canvas_signoff=None, canvas_revision=revision, human_preview_failure=None,
                     canvas_checks=checks, canvas_diagnostics=diagnostics,
@@ -1887,6 +1893,28 @@ class StudioJobManager:
                     raise InvalidJobStateError('签收后的官网并排视频已变，请重新观看并签收。', 409)
         return signoff
 
+    def _refresh_signoff_hard_checks(self, job):
+        from src.gates.contact_motion import original_rest_pass
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        current = job.get('canvas_diagnostics') if isinstance(job.get('canvas_diagnostics'), dict) else {}
+        try:
+            diagnostics = remeasure_canvas_diagnostics(Path(job['canvas_output']), current)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise InvalidJobStateError('硬检查未能完成，未写入签收：' + str(exc), 409,
+                                       code='HARD_CHECK_FAILED') from exc
+        if current is job.get('canvas_diagnostics'):
+            current.clear()
+            current.update(diagnostics)
+            diagnostics = current
+        dynamic = diagnostics.get('dynamic_checks') or {}
+        checks = dict(job.get('canvas_checks') or {})
+        checks['loop_seam'] = (diagnostics.get('loop_seam_max_diff') or 0) <= 2
+        checks['rigid_no_stretch'] = (dynamic.get('rigid_max_singular_deviation') or 0) < 1e-5
+        checks['original_rest_fidelity'] = original_rest_pass(diagnostics)
+        job['canvas_diagnostics'] = diagnostics
+        job['canvas_checks'] = checks
+        self._persist_job_meta(job)
+
     def canvas_signoff_job(self, job_id, payload):
         self._acquire_serial(job_id)
         try:
@@ -1900,7 +1928,15 @@ class StudioJobManager:
                     raise InvalidJobStateError('请从当前版本提交验收。', 409)
                 if expected is not None and expected != job['rig_build_count']:
                     raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
+                self._refresh_signoff_hard_checks(job)
                 self._require_contour_backing_within_limit(job)
+                from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
+                failures = hard_check_failures(job.get('canvas_diagnostics') or {})
+                if failures:
+                    self._persist_job_meta(job)
+                    refused = InvalidJobStateError(format_hard_check_failure(failures), 409, code='HARD_CHECK_FAILED')
+                    refused.failures = failures
+                    raise refused
                 if payload.get('decision') != 'pass' or not self._canvas_checks_allow_review(job):
                     raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
                 self._require_canvas_material_source(job)
@@ -3032,10 +3068,10 @@ def create_studio_server(
             except InvalidJobStateError as exc:
                 status = HTTPStatus.CONFLICT if getattr(exc, "http_status", 400) == 409 else HTTPStatus.BAD_REQUEST
                 err_code = getattr(exc, "code", None) or ("INVALID_STATE" if status == 409 else "INVALID_REQUEST")
-                self._send_json(
-                    status,
-                    {"ok": False, "errorCode": err_code, "message": str(exc)},
-                )
+                body = {"ok": False, "errorCode": err_code, "message": str(exc)}
+                if getattr(exc, "failures", None):
+                    body["failures"] = exc.failures
+                self._send_json(status, body)
             except ValueError as exc:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,

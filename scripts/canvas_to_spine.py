@@ -164,10 +164,24 @@ class FrameSequence:
     def __iter__(self): return iter(self.frames)
 
 
+def _motion_default_roots(evidence_root, explicit):
+    roots = []
+    if explicit:
+        roots.append(Path(explicit))
+    roots.append(Path(__file__).resolve().parents[1] / '.studio-work')
+    current = Path(evidence_root).resolve()
+    for _ in range(6):
+        roots.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    return roots
+
+
 def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                 character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
                 cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False,
-                auto_calibrate=False):
+                auto_calibrate=False, motion_defaults_dir=None):
     parts_dir, plan_path = Path(parts_dir).resolve(), Path(plan_path).resolve()
     out = Path(out_dir).resolve()
     if not isinstance(fps, int) or fps <= 0: raise ValueError('fps must be a positive integer')
@@ -181,7 +195,9 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     if out.exists(): raise ValueError('Use a new output directory; existing previews are preserved')
     plan = json.loads(plan_path.read_text(encoding='utf-8'))
     source_parts_dir = parts_dir
+    from src.pipeline.character_motion_defaults import merge_saved_motion_tweaks
     from src.pipeline.module_rig import canvas_motion_policy
+    tweaks = merge_saved_motion_tweaks(parts_dir, plan, tweaks, _motion_default_roots(root, motion_defaults_dir))
     requests, effective = canvas_motion_policy(plan, tweaks)
     material_tweaks = {'layers': (tweaks or {}).get('layers', {})}
     from src.pipeline.canvas_layer_cleanup import inspect_canvas_parts_warnings, prepare_canvas_parts

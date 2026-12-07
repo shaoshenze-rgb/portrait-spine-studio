@@ -323,6 +323,32 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_attach(args: argparse.Namespace) -> int:
+    """Link one finished production into an existing batch item. Does not lock or export."""
+    from src.studio.review_job import register_review_production
+    from src.studio.server import StudioJobManager
+
+    work_dir = Path(args.work_dir).expanduser().resolve()
+    bm = BatchManager(work_dir)
+    batch = bm.get_batch(args.batch)
+    item = next((row for row in batch["items"] if row.get("character") == args.character), None)
+    if item is None:
+        raise ValueError(f"批次里没有角色 {args.character}")
+    if item.get("locked"):
+        raise ValueError("该角色已锁定，不改它的预览。")
+    if args.job:
+        job_id = args.job
+    else:
+        job = register_review_production(StudioJobManager(work_dir), args.production, character=args.character)
+        job_id = job["job_id"]
+    bm.update_item(args.batch, item["item_id"], {"job_id": job_id, "status": "preview_ready", "error": None})
+    print(json.dumps({
+        "ok": True, "batch_id": args.batch, "character": args.character, "job_id": job_id,
+        "page_url": args.base_url.rstrip("/") + "/?batch=" + args.batch,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Portrait Spine Studio 文件夹批量任务总管（支持 4K / 锁定防改 / 打回返修）")
     parser.add_argument("--work-dir", default=str(REPO_ROOT / ".studio-work"), help="Studio 工作目录")
@@ -374,6 +400,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("list", help="列出本机所有批次")
 
+    p_attach = sub.add_parser("attach", help="把已出片的当前版本登记进批次，不锁定、不导出")
+    p_attach.add_argument("--batch", required=True)
+    p_attach.add_argument("--character", required=True)
+    p_attach.add_argument("--production", type=Path, help="当前版本目录；与 --job 二选一")
+    p_attach.add_argument("--job", help="已经登记过的 Studio 任务编号")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -388,6 +420,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _cmd_export(args)
         if args.command == "list":
             return _cmd_list(args)
+        if args.command == "attach":
+            if bool(args.job) == bool(args.production):
+                raise ValueError("attach 需要且只需要 --production 或 --job")
+            return _cmd_attach(args)
     except Exception as exc:
         print(json.dumps({"ok": False, "message": str(exc)}, ensure_ascii=False, indent=2))
         return 1
