@@ -168,7 +168,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
                     status, outcome = self.post(path + '/' + endpoint, approval)
                     self.assertEqual(status, 409, outcome)
-                    self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                    self.assertIn(outcome.get('errorCode'),
+                                  ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
                     self.assertFalse(job.get('locked'))
                     self.assertFalse(job.get('exports'))
 
@@ -230,7 +231,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
                     status, outcome = self.post(path + '/' + endpoint, approval)
                     self.assertEqual(status, 409, outcome)
-                    self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                    self.assertIn(outcome.get('errorCode'),
+                                  ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
                     self.assertFalse(job.get('locked'))
                     self.assertFalse(job.get('exports'))
 
@@ -256,7 +258,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 status, outcome = self.post(path + '/' + endpoint, approval)
                 self.assertEqual(status, 409, outcome)
-                self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                self.assertIn(outcome.get('errorCode'),
+                              ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
         self.assertFalse(job.get('locked'))
         self.assertFalse(job.get('exports'))
 

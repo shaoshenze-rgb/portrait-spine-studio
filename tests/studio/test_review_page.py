@@ -240,6 +240,7 @@ class ReviewPageTests(unittest.TestCase):
             return {'rig_version': version, 'reviewer': name, 'passed': True,
                     'gates': {'no_visible_effect_cut': True}, 'failed_gates': []}
 
+        self.host.mark_contract_general_rig(internal)
         with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=measured):
             internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {'executor': review('executor', 'Ana')}}
             status, body = self.host.post(path + '/user-signoff', approval)
@@ -276,6 +277,7 @@ class ReviewPageTests(unittest.TestCase):
             return {'rig_version': version, 'reviewer': name, 'passed': True,
                     'gates': {'no_visible_effect_cut': True}, 'failed_gates': []}
 
+        self.host.mark_contract_general_rig(internal)
         internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {
             'executor': review('Ana'), 'lead': review('Bo')}}
         with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=measured):
@@ -413,6 +415,35 @@ class ReviewBoundaryTests(unittest.TestCase):
         self.assertEqual(place['time'], 1.5)
         self.assertEqual(place['bbox'], [1, 2, 3, 4])
         self.assertEqual(place['screenshot'], 'seam-worst-crops.jpg')
+
+    def test_p4_identity_uses_the_manifest_and_matching_contracts(self):
+        from src.gates.human_preview import GENERAL_RIG_GATE_KEYS, validate_signoff_gate_evidence
+        from src.studio.signoff_recheck import require_p4_batch_identity
+        sha = '7bde69a92c85d44b7f0fe07f07fff3513174b18eb7a95fd5082c00948e963a5f'
+        modules = [{'id': 'body'}, {'id': 'head'}]
+        report = {'character': '10', 'moduleContract': {
+            'generalRig': True, 'originalSourceSHA256': sha, 'modules': modules}}
+        spec = {'character': '10', 'moduleContract': {
+            'generalRig': True, 'originalSourceSHA256': sha, 'modules': list(modules)}}
+        self.assertTrue(require_p4_batch_identity(report, spec, {'originalSourceSHA256': sha}))
+        self.assertFalse(require_p4_batch_identity(
+            {'character': 'hero', 'moduleContract': {'generalRig': False, 'modules': []}},
+            {'character': 'hero', 'moduleContract': {'generalRig': False, 'modules': []}}, {}))
+        with self.assertRaises(ValueError):
+            require_p4_batch_identity(report, spec, {'originalSourceSHA256': '0' * 64})
+        with self.assertRaises(ValueError):
+            require_p4_batch_identity(
+                {**report, 'moduleContract': {**report['moduleContract'], 'generalRig': False}}, spec,
+                {'originalSourceSHA256': sha})
+        gates = {key: True for key in GENERAL_RIG_GATE_KEYS}
+        self.assertIsNone(validate_signoff_gate_evidence(
+            {'review_policy': 'p4-pending-review', 'general_rig_gates': gates}, general_rig_contract=True))
+        self.assertIsNotNone(validate_signoff_gate_evidence(
+            {'review_policy': 'p4-pending-review', 'general_rig_gates': gates}, general_rig_contract=False))
+        self.assertIsNotNone(validate_signoff_gate_evidence(
+            {'review_policy': 'not-a-known-policy'}, general_rig_contract=True))
+        self.assertIsNone(validate_signoff_gate_evidence(
+            {'review_policy': 'not-a-known-policy', 'general_rig_gates': gates}, general_rig_contract=True))
 
     def test_advisory_mark_cannot_waive_backing_limit(self):
         from src.gates.human_preview import has_contour_backing_limit

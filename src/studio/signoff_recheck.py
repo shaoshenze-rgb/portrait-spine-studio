@@ -145,6 +145,33 @@ _GENERAL_GATES = (
 )
 
 
+def require_p4_batch_identity(report: dict, spec: dict, material: dict) -> bool:
+    """Return whether this rig is a manifest-backed P4 portrait.
+
+    Identity comes from the roster and the original-art digest, never from a
+    diagnostic policy field. A roster character with the wrong art, a general
+    rig that is not actually general, or a build report that disagrees with
+    the rig spec all fail closed.
+    """
+    from src.gates.p4_batch import is_p4_review_character, verify_p4_material
+    character = report.get('character') or spec.get('character')
+    if spec.get('character') and report.get('character') and spec.get('character') != report.get('character'):
+        raise ValueError('骨骼报告与规格的角色不一致。')
+    if not is_p4_review_character(character):
+        return False
+    verify_p4_material(character, (material or {}).get('originalSourceSHA256'))
+    report_contract = report.get('moduleContract') if isinstance(report.get('moduleContract'), dict) else {}
+    spec_contract = spec.get('moduleContract') if isinstance(spec.get('moduleContract'), dict) else {}
+    if report_contract.get('generalRig') is not True or spec_contract.get('generalRig') is not True:
+        raise ValueError('P4 批次必须使用 generalRig 为真的合同。')
+    report_ids = sorted(row.get('id') for row in report_contract.get('modules') or [] if isinstance(row, dict))
+    spec_ids = sorted(row.get('id') for row in spec_contract.get('modules') or [] if isinstance(row, dict))
+    if (report_ids != spec_ids
+            or report_contract.get('originalSourceSHA256') != spec_contract.get('originalSourceSHA256')):
+        raise ValueError('骨骼报告与规格不一致。')
+    return True
+
+
 def apply_gate_contract(report: dict, diagnostics: dict) -> None:
     """Choose the full gate set from the current rig contract. Missing keys fail closed."""
     contract = report.get('moduleContract') if isinstance(report, dict) else None
@@ -244,6 +271,7 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
     from src.gates.motion_floor import inspect_motion_floor
     spec = json.loads(spec_path.read_text(encoding='utf-8'))
     plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    require_p4_batch_identity(report, spec, material)
     had_floor = isinstance(diagnostics.get('motion_floor'), dict)
     refreshed['motion_floor'] = inspect_motion_floor(
         rig_dir / report['spineFile'], spec, material, plan,

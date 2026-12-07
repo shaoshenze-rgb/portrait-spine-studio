@@ -40,9 +40,11 @@ def validate_signoff_gate_evidence(diagnostics, *, general_rig_contract=False):
     """
     diagnostics = diagnostics or {}
     policy = diagnostics.get('review_policy')
-    if policy == P4_REVIEW_POLICY:
+    # A P4 or unknown policy can continue only after the trusted general-rig
+    # contract has already produced the six gates. Otherwise it still refuses.
+    if not general_rig_contract and policy == P4_REVIEW_POLICY:
         return '诊断为 P4 待审核批次产物，不能直接签收、锁定或导出'
-    if policy not in (None, REVIEW_POLICY):
+    if not general_rig_contract and policy not in (None, REVIEW_POLICY):
         return '诊断带有未知审核策略，不能签收、锁定或导出'
     if not general_rig_contract:
         if policy == REVIEW_POLICY:
