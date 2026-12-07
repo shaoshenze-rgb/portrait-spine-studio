@@ -506,6 +506,36 @@ class ReviewBoundaryTests(unittest.TestCase):
         self.assertIsNone(validate_signoff_gate_evidence(
             {'review_policy': 'not-a-known-policy', 'general_rig_gates': gates}, general_rig_contract=True))
 
+    def test_list_pending_on_initial_p4_preview_is_not_empty(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from scripts.portrait_task import main
+        from src.gates.module_quality import RULES_VERSION
+        job = {'job_id': 'p4preview', 'rig_version': 1,
+               'canvas_diagnostics': {'review_policy': 'p4-pending-review'}}
+        health = {'vision_provider': 'conversation_handoff', 'analysis_contract_version': 2,
+                  'legacy_diagnostic_mode': False, 'module_qc_rules_version': RULES_VERSION}
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class Opener:
+            def open(self, req, timeout=None):
+                payload = health if req.full_url.endswith('/api/health') else job
+                return Response(json.dumps(payload).encode())
+
+        with redirect_stdout(io.StringIO()) as captured:
+            with patch('scripts.portrait_task.urllib.request.build_opener', return_value=Opener()):
+                code = main(['--base-url', 'http://127.0.0.1:9', 'selfcheck', '--job', 'p4preview', '--list-pending'])
+        self.assertEqual(code, 0)
+        listed = json.loads(captured.getvalue())
+        self.assertEqual(listed['status'], 'not_computed')
+        self.assertEqual(listed['pending_gates'], ['no_gaps', 'one_object_per_part', 'no_visible_effect_cut'])
+
     def test_duplicate_selfcheck_gate_is_rejected(self):
         from scripts.portrait_task import parse_selfcheck_gates
         with self.assertRaises(ValueError) as raised:

@@ -78,7 +78,7 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
 
 ## 用户审核（R7）
 
-交审前，执行方和 lead 要各自记录当前版本的复核。每个人工门单独传一个 `--gate`，不要漏。可先用 `python3 scripts/portrait_task.py selfcheck --job <id> --list-pending` 看当前还缺哪些。记录示例：`python3 scripts/portrait_task.py selfcheck --job <id> --role executor|lead --reviewer <名> --frames <至少8个帧号> --gate no_gaps=pass --gate one_object_per_part=pass --gate no_visible_effect_cut=pass --full-loop-observed --seams-at-100`。页面只显示待执行方复核、待 lead 复核或已复核，不替用户录入。交审汇报必须带本机可打开的 Studio 地址，且页面播的是当前版本：单张 `http://127.0.0.1:<端口>/?job=<id>`，批量 `http://127.0.0.1:<端口>/?batch=<id>`。离线成片先登记再启动，只监听 127.0.0.1：
+交审前，执行方和 lead 要各自记录当前版本的复核。每个人工门单独传一个 `--gate`，不要漏。可先用 `python3 scripts/portrait_task.py selfcheck --job <id> --list-pending` 看当前还缺哪些。六门还没算出时，它返回 status=not_computed，并列出 no_gaps、one_object_per_part、no_visible_effect_cut，不是空列表。记录示例：`python3 scripts/portrait_task.py selfcheck --job <id> --role executor|lead --reviewer <名> --frames <至少8个帧号> --gate no_gaps=pass --gate one_object_per_part=pass --gate no_visible_effect_cut=pass --full-loop-observed --seams-at-100`。页面只显示待执行方复核、待 lead 复核或已复核，不替用户录入。交审汇报必须带本机可打开的 Studio 地址，且页面播的是当前版本：单张 `http://127.0.0.1:<端口>/?job=<id>`，批量 `http://127.0.0.1:<端口>/?batch=<id>`。离线成片先登记再启动，只监听 127.0.0.1：
 
 ```bash
 python3 scripts/register_review_job.py --production <当前版本目录> --character <角色名> --work-dir .studio-work

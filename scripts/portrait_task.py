@@ -23,6 +23,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_UNMEASURED_HUMAN_GATES = ('no_gaps', 'one_object_per_part', 'no_visible_effect_cut')
+
+
+def pending_selfcheck_view(job):
+    """List human gates. An unmeasured P4 preview must not look like an empty list."""
+    measured = (job.get('canvas_diagnostics') or {}).get('general_rig_gates')
+    if not isinstance(measured, dict) or not measured:
+        return {'job_id': job.get('job_id'), 'status': 'not_computed',
+                'pending_gates': list(_UNMEASURED_HUMAN_GATES)}
+    return {'job_id': job.get('job_id'), 'status': 'computed',
+            'pending_gates': [key for key, value in measured.items() if value is None]}
+
+
 def parse_selfcheck_gates(items):
     """Each human gate is one --gate name=pass|fail. A repeated name is an error."""
     gates = {}
@@ -132,9 +145,7 @@ def main(argv=None) -> int:
             output = request('/api/jobs/' + args.job + '/general-rig-selfcheck',
                              json.loads(args.evidence.read_text(encoding='utf-8')))
         elif args.command == 'selfcheck' and args.list_pending:
-            current = request('/api/jobs/' + args.job)
-            measured = (current.get('canvas_diagnostics') or {}).get('general_rig_gates') or {}
-            output = {'job_id': current['job_id'], 'pending_gates': [key for key, value in measured.items() if value is None]}
+            output = pending_selfcheck_view(request('/api/jobs/' + args.job))
         elif args.command == 'selfcheck':
             if not args.role or not args.reviewer or not args.frames:
                 raise ValueError('记录复核需要 --role、--reviewer 和 --frames')
