@@ -1130,12 +1130,26 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
                 chain_k2, chain_k4 = 0.24, 0.10
                 chain_delay = 0.26
             links = list(m.get("softBones") or [])
-            if locked:
+            if links and not locked:
+                # Chain-rigged soft cloth: the whole-body sway must originate
+                # from the bend chain, not from a rigid rotation of the module
+                # bone. A rigid frame rotation shears the cloth against the body
+                # at contact/overlap zones and tears transparent cracks along
+                # seams (the contact strip is friction-locked to the body in
+                # reality). The module bone stays still; its sway amplitude is
+                # folded into the root chain link instead so total liveliness
+                # is preserved.
+                pass
+            elif locked:
                 motion[bn] = {"rotate": terms((sign * amp, 3, lag))}
             else:
                 motion[bn] = {"rotate": terms((sign * k3, 3, lag), (k2_sign * k2amp, 2, lag + 0.16))}
             for i, soft_bone in enumerate(links):
                 link_amp = soft_bend_deg_for_link(i, locked_root=locked, scale=scale)
+                if i == 0 and not locked:
+                    # Fold the suppressed module-level sway into the root link so
+                    # the cloth keeps its overall swing without rigid shear.
+                    link_amp = min(link_amp + amp * 0.45, 6.0)
                 delay = chain_delay + 0.02 * (i % 2)
                 link_lag = lag + delay * (i + 1)
                 if locked and i == 0:

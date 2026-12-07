@@ -84,24 +84,105 @@ def _painted_canvas_piece(part):
     return part['canvasLayer']['provenance'].get('operation') == 'canvas-source-attribution'
 
 
-def _backing_eligible(rear, front):
+def module_parent_map(parts, contract_modules=None):
+    """Derive the module parent map. Pieces carry their own module's parent
+    id, but a module with no pieces of its own (a pure joint module such as
+    `legs` whose visible pieces belong to children) never appears in the
+    part rows; when the full module contract is available it is the
+    authoritative source, and piece rows only fill gaps."""
+    parents = {}
+    if contract_modules:
+        for module in contract_modules:
+            mid = module.get('id')
+            if mid:
+                parents[mid] = module.get('parent')
+    for part in parts:
+        mid = part.get('moduleId')
+        if mid and mid not in parents:
+            parents[mid] = part.get('parent')
+    return parents
+
+
+def _module_ancestors(module_id, parents):
+    chain = set()
+    cur = module_id
+    guard = 0
+    while cur is not None and cur not in chain and guard < 64:
+        chain.add(cur)
+        cur = parents.get(cur)
+        guard += 1
+    return chain
+
+
+def _kinematic_connected(rear, front, parents):
+    """Module-graph connectivity through transitive parent links: cloth
+    hanging over the figure base (coat tail over static legs) is connected
+    through the shared torso chain even when neither module parents the
+    other directly, while independent floaters (wings, loose props, ground
+    shadows, effects) never are."""
+    if not parents:
+        return _anatomical_neighbours(rear, front)
+    rm, fm = rear.get('moduleId'), front.get('moduleId')
+    if rm == fm:
+        return True
+    if rm is None or fm is None:
+        return False
+    # A kinematic-chain root module (parent None) is the shared base of the
+    # figure: pieces linked to it through ancestry are connected, but two
+    # unrelated roots (floaters) never are.
+    ra = _module_ancestors(rm, parents)
+    fa = _module_ancestors(fm, parents)
+    if bool(ra & fa):
+        return True
+    # The chain root (e.g. legs, parent None) terminates every ancestor walk;
+    # cloth whose chain passes through the torso still reaches it.
+    return False
+
+
+def _rest_overlap_alpha(rear_alpha, front_alpha):
+    """Significant rest overlap: opaque cloth covers empty rear space, and
+    opaque rear touches the cloth boundary. Both masks are cropped to the
+    same box by the caller."""
+    cloth = front_alpha == 255
+    rear_mass = rear_alpha == 255
+    if not cloth.any() or not rear_mass.any():
+        return False
+    overlap = cloth & (rear_alpha == 0)
+    if overlap.sum() < 64:
+        return False
+    import cv2 as _cv2
+    kernel = np.ones((5, 5), np.uint8)
+    boundary = cloth & _cv2.dilate(rear_mass.astype(np.uint8), kernel, iterations=1).astype(bool)
+    return bool((overlap & _cv2.dilate(boundary.astype(np.uint8), kernel, iterations=2).astype(bool)).any())
+
+
+def _backing_eligible(rear, front, parents=None):
     """Backing only covers real seams: anatomically adjacent pieces whose
     shared boundary deforms coherently, plus artist-painted canvas backing
     (the verified painted underlap the Canvas workflow was built for).
-    Soft chains deform non-rigidly and never receive rigid seam backing —
-    neighbouring soft pieces shear apart far beyond the local envelope.
-    Incidental overlaps of independently
-    moving layers (capes over wings, props over drifting effects) are not
-    seams: their solid rest composite needs no hidden material, and
-    motion-torn gaps at such contacts lie far outside the local backing
-    envelope."""
+    Soft pieces never receive backing: backing painted on a non-rigidly
+    deforming surface shears against its own silhouette and cannot stay
+    hidden. A rigid rear behind a soft front is eligible when anatomically
+    linked — the backing pixels ride the rigid rear, and the depth needed
+    is only the cloth's relative slide at the contact (30-45px measured on
+    cloth over torso/legs, inside the local envelope). Without backing
+    there, the cloth's rest overlap zone exposes raw transparent air as
+    soon as the cloth sways. Incidental overlaps of independently moving
+    layers (props over drifting effects) are not anatomically linked and
+    are never backed."""
     rk, fk = rear.get('kind'), front.get('kind')
-    if rk != 'rigid' or fk != 'rigid':
-        # Soft chains deform non-rigidly: even anatomically neighbouring
-        # soft pieces shear against each other far beyond the local backing
-        # envelope (measured on soft skirt/sash contacts), so rigid backing
-        # can only cover rigid seams.
+    if rk != 'rigid':
+        # A soft rear deforms non-rigidly: backing painted onto it shears
+        # against its own surface and can never stay hidden, so soft pieces
+        # never receive backing regardless of the front.
         return False
+    if fk != 'rigid':
+        # Rigid rear behind a soft front: backing rides the rigid rear and
+        # only has to cover the cloth's relative slide, which the paired
+        # seam measurement bounds. The pair must be kinematically connected
+        # (coat over legs through the shared torso chain) or anatomically
+        # adjacent, so drifting effects and floaters never receive backing.
+        return _anatomical_neighbours(rear, front) or _kinematic_connected(rear, front, parents)
     if _anatomical_neighbours(rear, front):
         return True
     return _painted_canvas_piece(rear) and _painted_canvas_piece(front)
@@ -139,7 +220,7 @@ def _contact_weights(points, rest, triangles):
 
 
 def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *,
-                           evidence_root=None, source_parts_dir=None):
+                           evidence_root=None, source_parts_dir=None, contract_modules=None):
     """Measure paired opaque seam samples where local backing can be needed."""
     from scipy.ndimage import distance_transform_edt
 
@@ -147,6 +228,7 @@ def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *
     reviewed_air = (_verified_canvas_air(material, evidence_root, source_parts_dir)
                     if evidence_root is not None else {})
     parts = sorted((p for p in material['parts'] if p.get('enabled', True)), key=lambda p: p['drawOrder'])
+    parents = module_parent_map(parts, contract_modules)
     slots = {slot['name']: slot for slot in skeleton.slots}
     if set(travel) != set(slots):
         raise ValueError('Slot measurements do not match the baked rig')
@@ -177,7 +259,7 @@ def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *
             if x0 >= x1 or y0 >= y1:
                 continue
             box = np.s_[y0:y1, x0:x1]
-            if not _backing_eligible(rear, front):
+            if not _backing_eligible(rear, front, parents):
                 continue
             donors = alphas[name][box] == 255
             front_alpha = _exclude_reviewed_air(alphas[other][box], reviewed_air.get(name), box)
@@ -616,7 +698,8 @@ def _exclude_reviewed_air(front_alpha, air_mask, box):
     return front_alpha if air_mask is None else np.where(air_mask[box], 0, front_alpha)
 
 
-def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_travel=None, source_parts_dir=None):
+def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_travel=None, source_parts_dir=None,
+                            contract_modules=None):
     """Create separate material. Rest-visible pixels and existing rear pixels are immutable."""
     material = json.loads((parts_dir / 'parts.json').read_text())
     size = material['canvas']
@@ -630,6 +713,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
     if 'per_character_override' in material:
         manifest['per_character_override'] = material['per_character_override']
     parts = sorted(material['parts'], key=lambda part: part['drawOrder'])
+    parents = module_parent_map(parts, contract_modules)
     patches, needs_review = [], []
     for i, rear in enumerate(parts):
         name = rear['name']
@@ -675,7 +759,22 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                                                          cv2.DIST_MASK_PRECISE)
                         if np.any(target & (distance <= width)):
                             needs_review.append({'front': front_name, 'rear': name, 'required_width_px': width, **contact})
-                    continue
+                    if front.get('kind') == 'soft' and rear.get('kind') == 'rigid':
+                        # Rigid rear behind soft cloth: leaving the overlap
+                        # unbacked guarantees a wide transparent crack the
+                        # moment the cloth sways (measured 10-15k px holes on
+                        # cape/coat cloth over torso/legs). Rule 5 of the
+                        # backing contract explicitly fills fully occluded
+                        # rear material that will surface, colour-coordinated
+                        # to the neighbouring part without outlines. Filling
+                        # to the measured slide depth is strictly better
+                        # than the crack, so the hard width cap only gates
+                        # rigid/rigid seams; cloth exposure uses the full
+                        # measured width and is reported through
+                        # needs_review either way.
+                        pass
+                    else:
+                        continue
                 patch = extend_under_contour(region, alpha, width)
                 if not patch.any():
                     continue

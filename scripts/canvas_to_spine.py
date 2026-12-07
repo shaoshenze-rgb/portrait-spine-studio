@@ -351,11 +351,14 @@ def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, s
     renderer = SpineRenderer(rig)
     travel = measure_slot_travel(renderer.sk, spec['duration'], spec['fps'])
     folder = out / 'contour-backing'
+    contract_modules = (spec.get('moduleContract') or {}).get('modules')
     contacts = measure_contact_travel(renderer.sk, (renderer.origin_x, renderer.origin_y),
                                       spec['duration'], spec['fps'], parts_dir, travel,
-                                      evidence_root=root, source_parts_dir=source_parts_dir)
+                                      evidence_root=root, source_parts_dir=source_parts_dir,
+                                      contract_modules=contract_modules)
     parts, report = prepare_contour_backing(parts_dir, travel, folder, evidence_root=root,
-                                           contact_travel=contacts, source_parts_dir=source_parts_dir)
+                                           contact_travel=contacts, source_parts_dir=source_parts_dir,
+                                           contract_modules=contract_modules)
     report['slot_travel_px'] = travel
     if report['needs_review']:
         folder.mkdir(parents=True, exist_ok=True)

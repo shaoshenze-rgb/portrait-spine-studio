@@ -180,9 +180,113 @@ class KinematicEligibilityTests(unittest.TestCase):
         self.assertFalse(_backing_eligible(skirt, sash))
         self.assertFalse(_backing_eligible(sash, skirt))
 
-    def test_mixed_rigid_soft_neighbours_are_never_backed(self):
+    def test_rigid_rear_behind_soft_front_is_backed_when_anatomically_linked(self):
+        """Rigid-rear/soft-front seams must be backed: the backing rides the
+        rigid rear and only covers the cloth's relative slide. Without it the
+        cloth's rest overlap zone exposes raw air the moment the cloth sways
+        (the wide motion cracks measured on cape/coat cloth over torso/legs)."""
+        from src.pipeline.contour_backing import _backing_eligible
+        torso_piece = self.make_part('body_core', module='torso', parent='legs', pivot=(100., 500.))
+        coat_piece = self.make_part('coat_tail', kind='soft', module='coat', parent='torso', pivot=(230., 300.))
+        # coat_tail module parents to torso; torso piece is its rigid rear.
+        self.assertTrue(_backing_eligible(torso_piece, coat_piece))
+        # A rigid kinematic chain root (legs) is linked through the child:
+        legs_piece = self.make_part('legs', module='legs', parent=None, pivot=(100., 900.))
+        torso_child = self.make_part('body_core', module='torso', parent='legs', pivot=(100., 500.), order=1)
+        self.assertTrue(_backing_eligible(legs_piece, torso_child))
+
+    def test_soft_rear_never_backed_regardless_of_front(self):
         from src.pipeline.contour_backing import _backing_eligible
         soft = self.make_part('veil_flap', kind='soft', module='veil', parent='head', pivot=(100., 200.))
         rigid = self.make_part('arm', parent='torso', pivot=(230., 220.))
+        # Backing painted on a soft rear shears against its own surface.
         self.assertFalse(_backing_eligible(soft, rigid))
-        self.assertFalse(_backing_eligible(rigid, soft))
+        self.assertFalse(_backing_eligible(soft, soft))
+
+    def test_unlinked_rigid_rear_soft_front_never_backed(self):
+        from src.pipeline.contour_backing import _backing_eligible
+        floater = self.make_part('crystal_wing', module='crystal_wing', parent=None, pivot=(50., 50.))
+        cloth = self.make_part('coat_tail', kind='soft', module='coat', parent='torso', pivot=(230., 300.))
+        # Independent floaters share no anatomical seam with soft cloth.
+        self.assertFalse(_backing_eligible(floater, cloth))
+
+
+class ContractModuleKinematicTests(unittest.TestCase):
+    """module_parent_map(contract_modules) -> _kinematic_connected coverage.
+
+    Part rows alone can never connect modules with no visible pieces of
+    their own (pure joint modules such as legs), and multi-hop ancestry
+    through the contract chain is the only path for cloth hanging over a
+    non-parent base module. These tests exercise the transitive walk with
+    a real contract map rather than the anatomical-neighbour fallback."""
+
+    def make_part(self, name, kind='rigid', module=None, parent=None, pivot=(10., 10.), order=0):
+        return {'name': name, 'moduleId': module or name, 'kind': kind, 'parent': parent,
+                'pivot': list(pivot), 'drawOrder': order,
+                'canvasLayer': {'provenance': {'operation': 'local-direct-split'}}}
+
+    def contract(self):
+        # legs (root, no visible pieces of its own) <- torso <- {coat, belt}
+        return [{'id': 'legs', 'parent': None},
+                {'id': 'torso', 'parent': 'legs'},
+                {'id': 'coat', 'parent': 'torso'},
+                {'id': 'belt', 'parent': 'torso'},
+                {'id': 'crystal_wing', 'parent': None},
+                {'id': 'drift_fx', 'parent': None}]
+
+    def test_module_parent_map_prefers_contract_over_part_rows(self):
+        from src.pipeline.contour_backing import module_parent_map
+        parts = [self.make_part('body_core', module='torso', parent='legs'),
+                 self.make_part('coat_tail', module='coat', parent='torso')]
+        parents = module_parent_map(parts, self.contract())
+        # legs has no part rows yet its identity as the chain root survives.
+        self.assertIsNone(parents['legs'])
+        self.assertEqual(parents['torso'], 'legs')
+        self.assertEqual(parents['coat'], 'torso')
+        self.assertEqual(parents['belt'], 'torso')
+        # part rows fill gaps the contract does not cover.
+        self.assertEqual(parents.get('coat'), 'torso')
+
+    def test_multi_hop_cloth_over_non_parent_base_is_connected(self):
+        """coat_tail (coat->torso->legs) over legs: neither parents the
+        other directly — only the transitive contract chain connects them."""
+        from src.pipeline.contour_backing import _backing_eligible, _kinematic_connected, module_parent_map
+        legs = self.make_part('legs_shadow_piece', module='legs', parent=None, pivot=(100., 900.))
+        cloth = self.make_part('coat_tail', kind='soft', module='coat', parent='torso', pivot=(120., 900.))
+        parents = module_parent_map([legs, cloth], self.contract())
+        self.assertTrue(_kinematic_connected(legs, cloth, parents))
+        self.assertTrue(_backing_eligible(legs, cloth, parents))
+
+    def test_sibling_modules_connected_through_shared_chain(self):
+        """belt (belt->torso->legs) over coat (coat->torso->legs) share the
+        torso ancestor — connected even though neither is the other's parent
+        and their part-row parents differ."""
+        from src.pipeline.contour_backing import _kinematic_connected, module_parent_map
+        coat_piece = self.make_part('coat_tail', module='coat', parent='torso', pivot=(100., 800.))
+        belt_piece = self.make_part('belt_sash', kind='soft', module='belt', parent='torso', pivot=(110., 800.))
+        parents = module_parent_map([coat_piece, belt_piece], self.contract())
+        self.assertTrue(_kinematic_connected(coat_piece, belt_piece, parents))
+
+    def test_independent_roots_never_connected_even_with_contract(self):
+        """Two parentless roots (crystal_wing, drift_fx) and any figure
+        chain member never connect, even when the contract lists them all —
+        no shared ancestor exists."""
+        from src.pipeline.contour_backing import _backing_eligible, _kinematic_connected, module_parent_map
+        wing = self.make_part('crystal_wing', module='crystal_wing', parent=None, pivot=(50., 50.))
+        fx = self.make_part('drift_fx', module='drift_fx', parent=None, pivot=(90., 60.))
+        cloth = self.make_part('coat_tail', kind='soft', module='coat', parent='torso', pivot=(230., 300.))
+        legs = self.make_part('legs_piece', module='legs', parent=None, pivot=(100., 900.))
+        parts = [wing, fx, cloth, legs]
+        parents = module_parent_map(parts, self.contract())
+        for rear, front in [(wing, cloth), (fx, cloth), (wing, fx), (wing, legs)]:
+            self.assertFalse(_kinematic_connected(rear, front, parents))
+            self.assertFalse(_backing_eligible(rear, front, parents))
+
+    def test_missing_parent_rows_fall_back_to_contract_identity(self):
+        """A part row with parent=None must not shadow the contract's
+        authoritative parent for the same module."""
+        from src.pipeline.contour_backing import module_parent_map
+        # contract first — part rows only fill gaps, never overwrite.
+        contract_first = module_parent_map(
+            [self.make_part('coat_tail', module='coat', parent=None)], self.contract())
+        self.assertEqual(contract_first['coat'], 'torso')

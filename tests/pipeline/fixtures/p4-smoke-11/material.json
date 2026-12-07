@@ -1,0 +1,236 @@
+{
+  "version": 1,
+  "material_mode": "canvas_layers",
+  "image_size": [
+    900,
+    1024
+  ],
+  "source_image": "__FIXTURE_ROOT__/psd-foreground.png",
+  "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+  "pieces": [
+    {
+      "id": "ground_shadow",
+      "module_id": "ground_shadow",
+      "kind": "rigid",
+      "parent": null,
+      "pivot": [
+        2000.0,
+        3550.0
+      ],
+      "draw_order": 0,
+      "image": "__FIXTURE_ROOT__/layers/ground_shadow.png",
+      "sha256": "ada642a8d5e685b890dcdbea59668a1a93d127f962bf1971495cd5ac82eba9ea",
+      "provenance": {
+        "operation": "local-direct-split",
+        "psd_indices": [
+          3
+        ],
+        "psd_paths": [
+          "Root / 组 1 / 图层 42"
+        ],
+        "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+        "result_asset_sha256": "ada642a8d5e685b890dcdbea59668a1a93d127f962bf1971495cd5ac82eba9ea",
+        "local_derivation": {
+          "method": "psd_artist_layer_split",
+          "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+        }
+      }
+    },
+    {
+      "id": "legs",
+      "module_id": "legs",
+      "kind": "rigid",
+      "parent": null,
+      "pivot": [
+        1750.0,
+        2700.0
+      ],
+      "draw_order": 3,
+      "image": "__FIXTURE_ROOT__/layers/legs.png",
+      "sha256": "95691c1bed7d19b1d9b4a7641f58151b52dff0b339e742f1a485b1c407ae7d65",
+      "provenance": {
+        "operation": "local-direct-split",
+        "psd_indices": [
+          5
+        ],
+        "psd_paths": [
+          "Root / 组 1 / 图层 43"
+        ],
+        "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+        "result_asset_sha256": "95691c1bed7d19b1d9b4a7641f58151b52dff0b339e742f1a485b1c407ae7d65",
+        "local_derivation": {
+          "method": "psd_artist_layer_split",
+          "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+        }
+      }
+    },
+    {
+      "id": "body_core",
+      "module_id": "torso",
+      "kind": "rigid",
+      "parent": "legs",
+      "pivot": [
+        1847.0,
+        1917.0
+      ],
+      "draw_order": 6,
+      "image": "__FIXTURE_ROOT__/layers/body_core.png",
+      "sha256": "c77a26c451fbf6a865c347744fb6710a4f8aac462402bfd1cd9dee3beec94a27",
+      "provenance": {
+        "operation": "local-direct-split",
+        "psd_indices": [
+          5
+        ],
+        "psd_paths": [
+          "Root / 组 1 / 图层 43"
+        ],
+        "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+        "result_asset_sha256": "c77a26c451fbf6a865c347744fb6710a4f8aac462402bfd1cd9dee3beec94a27",
+        "local_derivation": {
+          "method": "psd_artist_layer_split",
+          "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+        }
+      }
+    },
+    {
+      "id": "coat_tail",
+      "module_id": "coat_tail",
+      "kind": "soft",
+      "parent": "torso",
+      "pivot": [
+        2123.0,
+        1936.0
+      ],
+      "draw_order": 4,
+      "image": "__FIXTURE_ROOT__/layers/coat_tail.png",
+      "sha256": "326b1a67154e6273726f06c9f221873ace4aac0c4ea346ac5c60b7e04027325b",
+      "provenance": {
+        "operation": "local-direct-split",
+        "psd_indices": [
+          5
+        ],
+        "psd_paths": [
+          "Root / 组 1 / 图层 43"
+        ],
+        "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+        "result_asset_sha256": "326b1a67154e6273726f06c9f221873ace4aac0c4ea346ac5c60b7e04027325b",
+        "local_derivation": {
+          "method": "psd_artist_layer_split",
+          "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+        }
+      }
+    },
+    {
+      "id": "head_neck",
+      "module_id": "head",
+      "kind": "rigid",
+      "parent": "torso",
+      "pivot": [
+        1763.0,
+        1110.0
+      ],
+      "draw_order": 5,
+      "image": "__FIXTURE_ROOT__/layers/head_neck.png",
+      "sha256": "dc35d25c2ac98bc60ce3e23ecd0cb497dc389e310711d5b60fc17f208ce32aaf",
+      "provenance": {
+        "operation": "local-direct-split",
+        "psd_indices": [
+          5
+        ],
+        "psd_paths": [
+          "Root / 组 1 / 图层 43"
+        ],
+        "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+        "result_asset_sha256": "dc35d25c2ac98bc60ce3e23ecd0cb497dc389e310711d5b60fc17f208ce32aaf",
+        "local_derivation": {
+          "method": "psd_artist_layer_split",
+          "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+        }
+      }
+    },
+    {
+      "id": "gun_l",
+      "module_id": "gun",
+      "kind": "rigid",
+      "parent": "torso",
+      "pivot": [
+        1450.0,
+        880.0
+      ],
+      "draw_order": 1,
+      "image": "__FIXTURE_ROOT__/layers/gun_l.png",
+      "sha256": "55baa47f5aa94756f17ffbabf7ac93bf63695e348d8c38f5db57521c4013b978",
+      "provenance": {
+        "operation": "local-direct-split",
+        "psd_indices": [
+          4
+        ],
+        "psd_paths": [
+          "Root / 组 1 / 图层 49"
+        ],
+        "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+        "result_asset_sha256": "55baa47f5aa94756f17ffbabf7ac93bf63695e348d8c38f5db57521c4013b978",
+        "local_derivation": {
+          "method": "psd_artist_layer_split",
+          "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+        }
+      }
+    },
+    {
+      "id": "gun_r",
+      "module_id": "gun",
+      "kind": "rigid",
+      "parent": "torso",
+      "pivot": [
+        1450.0,
+        880.0
+      ],
+      "draw_order": 2,
+      "image": "__FIXTURE_ROOT__/layers/gun_r.png",
+      "sha256": "987f86192f450f3becfaed608d3257c9270d61fe02ca87bff93eca3b6d23e733",
+      "provenance": {
+        "operation": "local-direct-split",
+        "psd_indices": [
+          4
+        ],
+        "psd_paths": [
+          "Root / 组 1 / 图层 49"
+        ],
+        "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+        "result_asset_sha256": "987f86192f450f3becfaed608d3257c9270d61fe02ca87bff93eca3b6d23e733",
+        "local_derivation": {
+          "method": "psd_artist_layer_split",
+          "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+        }
+      }
+    },
+    {
+      "id": "flame_fx",
+      "module_id": "flame_fx",
+      "kind": "rigid",
+      "parent": "torso",
+      "pivot": [
+        2600.0,
+        1413.0
+      ],
+      "draw_order": 7,
+      "image": "__FIXTURE_ROOT__/layers/flame_fx.png",
+      "sha256": "b56dd2a92e8f49e8d0b14b59b321b092a1eac309ac06479d95eb230cac7a6d54",
+      "provenance": {
+        "operation": "local-direct-split",
+        "psd_indices": [
+          6
+        ],
+        "psd_paths": [
+          "Root / 组 1 / 图层 41"
+        ],
+        "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+        "result_asset_sha256": "b56dd2a92e8f49e8d0b14b59b321b092a1eac309ac06479d95eb230cac7a6d54",
+        "local_derivation": {
+          "method": "psd_artist_layer_split",
+          "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+        }
+      }
+    }
+  ]
+}

@@ -274,6 +274,73 @@ def build_contact_distance_field(parts_dir: Path, part_meta: Dict[str, Any], can
     return query
 
 
+def build_overlap_pin_field(
+    parts_dir: Path,
+    cloth_meta: Dict[str, Any],
+    rear_metas: List[Dict[str, Any]],
+    canvas_w: int,
+    canvas_h: int,
+    *,
+    cover_px: int = 48,
+    falloff_px: int = 160,
+) -> Optional[Callable[[np.ndarray], np.ndarray]]:
+    """Lateral pin factor for cloth overlapping rigid rear pieces.
+
+    Cloth that covers rear material (or unpainted rear-empty space in the
+    immediate vicinity of rear material) is physically sandwiched against the
+    rear: when the bone chain rotates it by the same amount as the free end,
+    the overlap edge slides tangentially and opens wide transparent cracks,
+    because nothing underneath was ever painted (depth to the nearest visible
+    donor measured 130-350px on cape/coat overlaps — far beyond any backing
+    envelope). Vertices near the overlap boundary must therefore ride the
+    parent driver bone so the pinned side moves with the body, while the
+    free side keeps full chain weighting. The returned callable maps vertex
+    positions to a pin factor in [0, 1]: 1 inside the overlap cover zone,
+    decaying smoothly to 0 across `falloff_px` beyond it. Returns None when
+    there is no significant overlap."""
+    import cv2 as _cv2
+
+    rear_union = np.zeros((canvas_h, canvas_w), dtype=bool)
+    for meta in rear_metas:
+        x, y, w, h = meta["bbox"]
+        im_a = np.asarray(Image.open(parts_dir / meta["image"]).convert("RGBA"), dtype=np.uint8)[..., 3]
+        region = np.zeros((canvas_h, canvas_w), dtype=bool)
+        x1, y1 = min(canvas_w, x + w), min(canvas_h, y + h)
+        if x1 <= x or y1 <= y:
+            continue
+        region[y:y1, x:x1] = im_a[: y1 - y, : x1 - x] >= 128
+        rear_union |= region
+    if not rear_union.any():
+        return None
+    x, y, w, h = cloth_meta["bbox"]
+    cloth_a = np.asarray(Image.open(parts_dir / cloth_meta["image"]).convert("RGBA"), dtype=np.uint8)[..., 3]
+    cloth = np.zeros((canvas_h, canvas_w), dtype=bool)
+    x1, y1 = min(canvas_w, x + w), min(canvas_h, y + h)
+    cloth[y:y1, x:x1] = cloth_a[: y1 - y, : x1 - x] >= 128
+    if not cloth.any():
+        return None
+    kernel = np.ones((3, 3), np.uint8)
+    # Cover zone: cloth pixels within cover_px of opaque rear material,
+    # dilated by the mesh cell scale so boundary vertices fall inside.
+    near_rear = _cv2.dilate(rear_union.astype(np.uint8), kernel,
+                            iterations=max(1, int(math.ceil(cover_px)))).astype(bool)
+    zone = cloth & near_rear
+    if zone.sum() < 256:
+        return None
+    # Distance from the zone boundary outside the zone drives the falloff.
+    inv = (~zone).astype(np.uint8)
+    dist = _cv2.distanceTransform(inv, _cv2.DIST_L2, _cv2.DIST_MASK_PRECISE).astype(np.float64)
+
+    def query(P: np.ndarray) -> np.ndarray:
+        yy = np.clip(np.rint(P[:, 1]).astype(np.int64), 0, canvas_h - 1)
+        xx = np.clip(np.rint(P[:, 0]).astype(np.int64), 0, canvas_w - 1)
+        d = dist[yy, xx]
+        # Inside the zone d == 0 → pin 1; outside, smoothstep decay over falloff.
+        return 1.0 - smoothstep(0.0, float(falloff_px), d)
+
+    return query
+
+
 def chain_weights(P: np.ndarray, joints: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Per-vertex weights along a bone chain (column 0 = parent anchor, columns 1..N = chain links)."""
     J = np.asarray(joints, dtype=np.float64)
@@ -341,6 +408,7 @@ def _compute_mesh_weights(
     bone_pos_canvas: Dict[str, np.ndarray],
     chains_info: Dict[str, Dict[str, Any]],
     contact_fields: Dict[str, Callable[[np.ndarray], np.ndarray]],
+    pin_query: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> Tuple[List[List[Tuple[str, float]]], str]:
     """Compute per-vertex bone weights for a mesh recipe + optional `contact_overrides`."""
     rtype = recipe["recipe"]
@@ -358,6 +426,15 @@ def _compute_mesh_weights(
         cinfo = chains_info[cname]
         w, _ = chain_weights(P, cinfo["joints"])
         names = [cinfo["parent"]] + list(cinfo["bones"])
+        if pin_query is not None:
+            # Overlap pinning: cloth vertices near the rest overlap boundary
+            # consolidate weight onto the parent driver bone so the pinned
+            # side rides the body instead of sliding tangentially across
+            # unpainted rear space. The free side keeps full chain weighting.
+            pin = np.clip(pin_query(P), 0.0, 1.0)
+            w = w.copy()
+            w[:, 1:] = w[:, 1:] * (1.0 - pin)[:, None]
+            w[:, 0] = 1.0 - w[:, 1:].sum(axis=1)
         cols = [w[:, i] for i in range(w.shape[1])]
         slot_bone = recipe.get("slot_bone", cinfo["parent"])
     elif rtype in ("linear_y", "linear_x"):
@@ -793,6 +870,80 @@ def build_rig(
         if pn in by_part
     }
 
+    # 3b. Overlap pin fields for soft chain pieces: cloth overlapping rigid
+    # kinematically-connected rear pieces pins its overlap boundary onto the
+    # parent driver bone, so the covered edge moves with the body instead of
+    # shearing open transparent cracks. Modules without parents (floaters,
+    # ground shadows) are excluded: they are never a pinned rear.
+    pin_fields: Dict[str, Callable[[np.ndarray], np.ndarray]] = {}
+    if module_contract:
+        from .module_rig import BODY_ROLES
+        contract_mods = {m["id"]: m for m in module_contract.get("modules", [])}
+
+        def _ancestors(mid: str) -> set:
+            chain = set()
+            cur = mid
+            guard = 0
+            while cur is not None and cur not in chain and guard < 64:
+                chain.add(cur)
+                row = contract_mods.get(cur)
+                cur = row.get("parent") if row else None
+                guard += 1
+            return chain
+
+        for pname, sspec in skin_specs.items():
+            if sspec.get("recipe") != "chain" or pname not in by_part:
+                continue
+            cloth_mod = contract_mods.get(sspec.get("module_id") or "")
+            if cloth_mod is None:
+                continue
+            cloth_anc = _ancestors(cloth_mod["id"])
+            rear_metas = []
+            for rear in parts:
+                if rear["name"] == pname:
+                    continue
+                if not rear.get("enabled", True):
+                    # Disabled pieces render no slot and contribute no pixels;
+                    # their stale masks must never pin live cloth weights.
+                    continue
+                # Rigid anatomy anchors the cloth edge regardless of draw
+                # order: armour painted above the cloth at rest is still the
+                # surface the fabric rests against, and the cloth edge must
+                # stay glued to it instead of shearing open a vacuum crack.
+                # (Soft pieces are filtered below; effects, weapons and
+                # ground are filtered by the body-role whitelist.)
+                rmod = contract_mods.get(rear.get("module_id") or rear.get("moduleId") or "")
+                if rmod is None:
+                    continue
+                if rmod.get("shape") == "soft" or rmod.get("motionType") == "soft":
+                    continue
+                # Only body anatomy is a physically-pinned rear: a rigid
+                # weapon, effect, or prop under the cloth is not a backing
+                # surface, and treating it as one would pin the cloth edge
+                # onto empty air around thin props.
+                if (rmod.get("role") or "") not in BODY_ROLES:
+                    continue
+                rid = rmod["id"]
+                if rmod.get("parent") is None and rid not in cloth_anc:
+                    # Independent floater (ground shadow, prop, pet): never a
+                    # pinned rear. A kinematic chain root (legs) is reachable
+                    # through the cloth's own ancestry.
+                    continue
+                if rid in cloth_anc or cloth_anc & _ancestors(rid):
+                    rear_metas.append(rear)
+            if not rear_metas:
+                continue
+            # Resolution-scale the pinned band: measured at 4096px-tall
+            # canvases, the cover zone needs ~48px of sandwich margin and a
+            # ~160px weight transition across the cloth width.
+            hscale = max(1.0, H / 4096.0)
+            query = build_overlap_pin_field(
+                pdir, by_part[pname], rear_metas, W, H,
+                cover_px=int(round(48 * hscale)),
+                falloff_px=int(round(160 * hscale)))
+            if query is not None:
+                pin_fields[pname] = query
+
     # 4. Build padded images, slots, and region/mesh attachments
     att_report: List[Dict[str, Any]] = []
     general = bool(module_contract and module_contract.get("generalRig"))
@@ -828,7 +979,10 @@ def build_rig(
         elif att_type == "mesh":
             cell = int(sspec.get("cell", 18))
             P_canvas, uv, tris, hull = grid_mesh(im, (bx, by_), cell=cell)
-            ws, slot_bone = _compute_mesh_weights(sspec, P_canvas, bone_pos_canvas, chains_info, contact_fields)
+            # grid_mesh emits canvas coordinates already (padded-bbox origin),
+            # so the pin field can be queried directly.
+            ws, slot_bone = _compute_mesh_weights(sspec, P_canvas, bone_pos_canvas, chains_info, contact_fields,
+                                                  pin_query=pin_fields.get(name))
             verts: List[Union[int, float]] = []
             for xy, ww in zip(P_canvas, ws):
                 verts.append(len(ww))

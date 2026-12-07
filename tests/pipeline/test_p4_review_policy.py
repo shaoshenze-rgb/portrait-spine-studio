@@ -10,6 +10,7 @@ general_rig_gates.
 import unittest
 from unittest import mock
 import json
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -18,6 +19,8 @@ from src.gates.human_preview import (contour_backing_advisory_lines, contour_bac
                                      has_contour_backing_limit, is_p4_pending_review,
                                      planted_tip_lines, review_warnings)
 from src.gates.p4_batch import P4_REVIEW_POLICY, is_p4_review_character
+
+ROOT2 = Path(__file__).resolve().parents[2]
 
 
 def diagnostics_with_contour(contour, policy=None):
@@ -108,7 +111,7 @@ class PreviewPolicyValidationTest(unittest.TestCase):
         from scripts.canvas_to_spine import run_preview
         parts = self._parts_with_sha('0' * 64)
         with self.assertRaises(ValueError) as caught:
-            run_preview(parts, 'plan', 'out', character='13', review_policy=P4_REVIEW_POLICY)
+            run_preview(parts, 'plan', 'out', character='15', review_policy=P4_REVIEW_POLICY)
         self.assertIn('no registered foreground SHA-256', str(caught.exception))
 
     def test_p4_policy_rejects_ineligible_character(self):
@@ -326,6 +329,103 @@ class PerPortraitNoteTest(unittest.TestCase):
             'maxTipDriftPx': 0.0, 'time': 0.0, 'limitPx': 0.5, 'passed': False}}}
         lines = planted_tip_lines(self._diagnostics(planted))
         self.assertIn('heel_mesh', lines[0])
+
+
+class P4StagingEndToEndSmokeTest(unittest.TestCase):
+    """End-to-end staging smoke: run the REAL preview implementation (no
+    _run_preview_impl mock) on the small fixture derived from portrait 11 and
+    prove the gate/quarantine machinery works end to end. The downscaled
+    fixture cannot satisfy the strict rest-pixel gate (fixture precision
+    limit, followup #7), so the positive publish path is covered by the
+    mocked wrapper tests and real full-scale portrait productions; here the
+    real implementation must refuse publication and quarantine evidence."""
+
+    FIXTURE = ROOT2 / 'tests' / 'pipeline' / 'fixtures' / 'p4-smoke-11'
+
+    def _paths(self, tmp):
+        # The fixture material is copied into the temporary work directory
+        # and its tokenized evidence paths rewritten to the copy, so the
+        # fixture itself stays machine-independent and the repo tree is
+        # never touched. Only the output goes into the work directory.
+        return Path(tmp) / 'work'
+
+    TOKEN = '__FIXTURE_ROOT__'
+
+    def _materialize(self, work):
+        """Copy the fixture inputs into `work` and rewrite token paths.
+
+        material.json and parts/parts.json ship with __FIXTURE_ROOT__
+        placeholders instead of the authoring machine's absolute paths;
+        each test run rewrites them to the local copy."""
+        fix_in = work / 'fixture'
+        shutil.copytree(self.FIXTURE / 'parts', fix_in / 'parts')
+        shutil.copy2(self.FIXTURE / 'plan.json', fix_in / 'plan.json')
+        shutil.copy2(self.FIXTURE / 'material.json', fix_in / 'material.json')
+        shutil.copy2(self.FIXTURE / 'psd-foreground.png', fix_in / 'psd-foreground.png')
+        shutil.copytree(self.FIXTURE / 'layers', fix_in / 'layers')
+        for jf in [fix_in / 'material.json', fix_in / 'parts' / 'parts.json']:
+            txt = jf.read_text()
+            jf.write_text(txt.replace(self.TOKEN, str(fix_in)))
+        return fix_in
+
+    def _run_e2e(self, work, character='11', auto_calibrate=True):
+        import scripts.canvas_to_spine as c2s
+        import src.gates.p4_batch as p4
+        fix_in = self._materialize(work)
+        with mock.patch.object(p4, 'MANIFEST_PATH', self.FIXTURE / 'test-manifest.json'):
+            return c2s.run_preview(fix_in / 'parts', fix_in / 'plan.json',
+                                   work / 'production', character=character,
+                                   evidence_root=ROOT2,
+                                   review_policy=P4_REVIEW_POLICY,
+                                   auto_calibrate=auto_calibrate)
+
+    def test_real_preview_hard_gate_failure_quarantines_end_to_end(self):
+        # Full real implementation: prepare -> compile -> rig -> backing ->
+        # render -> diagnose, no mocks. The downscaled fixture's original-rest
+        # diff exceeds the strict pixel gate at semi-transparent edges
+        # (NEAREST resize vs cubic texture sampling; tracked in
+        # .studio-work/issue-8-followups.md #7), so the run must be refused
+        # by the real hard gate and quarantined atomically: no publish, no
+        # staging debris, non-zero evidence of failure. The passing publish
+        # path is proven by the mocked wrapper tests above and by the real
+        # full-scale portrait productions.
+        (ROOT2 / '.studio-work').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT2 / '.studio-work') as tmp:
+            work = self._paths(tmp)
+            import scripts.canvas_to_spine as c2s
+            with self.assertRaises(c2s.P4HardGateFailure) as caught:
+                self._run_e2e(work)
+            self.assertIn('original_rest', str(caught.exception))
+            # The preview was never published into the output directory.
+            self.assertFalse((work / 'production').exists())
+            # Exactly one quarantined attempt holds the evidence instead.
+            quarantined = list(work.glob('.preview-failed-*'))
+            self.assertEqual(len(quarantined), 1)
+            self.assertTrue((quarantined[0] / 'preview-diagnostics.json').is_file() or
+                            (quarantined[0] / 'production' / 'preview-diagnostics.json').is_file())
+            # No staging debris anywhere.
+            self.assertFalse(list(work.glob('.preview-staging-*')))
+            self.assertFalse(list((self.FIXTURE).glob('.preview-staging-*')))
+
+    def test_identity_mismatch_fails_before_any_work_end_to_end(self):
+        # A member id presenting foreign artwork never even allocates staging:
+        # this is the real implementation path, not a mocked one.
+        import scripts.canvas_to_spine as c2s
+        import src.gates.p4_batch as p4
+        (ROOT2 / '.studio-work').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT2 / '.studio-work') as tmp:
+            work = self._paths(tmp)
+            fix_in = self._materialize(work)
+            with mock.patch.object(p4, 'MANIFEST_PATH', self.FIXTURE / 'test-manifest.json'):
+                with self.assertRaises(ValueError) as caught:
+                    c2s.run_preview(fix_in / 'parts', fix_in / 'plan.json',
+                                    work / 'production', character='12',
+                                    evidence_root=ROOT2,
+                                    review_policy=P4_REVIEW_POLICY)
+            self.assertIn('does not match', str(caught.exception))
+            self.assertFalse((work / 'production').exists())
+            self.assertFalse(list(work.glob('.preview-staging-*')))
+            self.assertFalse(list(work.glob('.preview-failed-*')))
 
 
 if __name__ == '__main__':

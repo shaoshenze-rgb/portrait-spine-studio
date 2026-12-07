@@ -1,0 +1,476 @@
+{
+  "version": "1.0",
+  "materialMode": "canvas_layers",
+  "canvas": [
+    900,
+    1024
+  ],
+  "source": "__FIXTURE_ROOT__/parts/setup_composite.png",
+  "sourceSHA256": "3583489a105d207a88f135b6ad528ebb7f25b87644b3fc5b2c31b8e86e421303",
+  "referenceKind": "ordered_canvas_setup_not_original_artwork_approval",
+  "originalSource": "__FIXTURE_ROOT__/psd-foreground.png",
+  "originalSourceSHA256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+  "parts": [
+    {
+      "name": "ground_shadow",
+      "moduleId": "ground_shadow",
+      "pieceId": "ground_shadow",
+      "drawOrder": 0,
+      "kind": "rigid",
+      "parent": null,
+      "pivot": [
+        499.7223764575236,
+        887.5
+      ],
+      "enabled": true,
+      "effect_mode": "keep",
+      "bbox": [
+        283,
+        821,
+        504,
+        116
+      ],
+      "image": "parts/ground_shadow.png",
+      "label": null,
+      "joints": {},
+      "notes": "Independent Canvas RGBA material; not source ownership",
+      "canvasLayer": {
+        "image": "__FIXTURE_ROOT__/layers/ground_shadow.png",
+        "sha256": "ada642a8d5e685b890dcdbea59668a1a93d127f962bf1971495cd5ac82eba9ea",
+        "provenance": {
+          "operation": "local-direct-split",
+          "psd_indices": [
+            3
+          ],
+          "psd_paths": [
+            "Root / 组 1 / 图层 42"
+          ],
+          "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+          "result_asset_sha256": "ada642a8d5e685b890dcdbea59668a1a93d127f962bf1971495cd5ac82eba9ea",
+          "local_derivation": {
+            "method": "psd_artist_layer_split",
+            "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+          },
+          "transform": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ]
+          ]
+        }
+      },
+      "completionVisualReview": "pending",
+      "imageSHA256": "e682cf5314bf2fd102d5546e2c2c2e5280a7adeac6e215050ede881365e5e10b"
+    },
+    {
+      "name": "gun_l",
+      "moduleId": "gun",
+      "pieceId": "gun_l",
+      "drawOrder": 1,
+      "kind": "rigid",
+      "parent": "torso",
+      "pivot": [
+        362.29872293170456,
+        220.0
+      ],
+      "enabled": true,
+      "effect_mode": "keep",
+      "bbox": [
+        207,
+        97,
+        538,
+        151
+      ],
+      "image": "parts/gun_l.png",
+      "label": null,
+      "joints": {},
+      "notes": "Independent Canvas RGBA material; not source ownership",
+      "canvasLayer": {
+        "image": "__FIXTURE_ROOT__/layers/gun_l.png",
+        "sha256": "55baa47f5aa94756f17ffbabf7ac93bf63695e348d8c38f5db57521c4013b978",
+        "provenance": {
+          "operation": "local-direct-split",
+          "psd_indices": [
+            4
+          ],
+          "psd_paths": [
+            "Root / 组 1 / 图层 49"
+          ],
+          "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+          "result_asset_sha256": "55baa47f5aa94756f17ffbabf7ac93bf63695e348d8c38f5db57521c4013b978",
+          "local_derivation": {
+            "method": "psd_artist_layer_split",
+            "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+          },
+          "transform": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ]
+          ]
+        }
+      },
+      "completionVisualReview": "pending",
+      "imageSHA256": "13afbb03bd9057babcfe56bff0cb2cb04ce3bc7641dcadb11fece5ed3e7f25ca"
+    },
+    {
+      "name": "gun_r",
+      "moduleId": "gun",
+      "pieceId": "gun_r",
+      "drawOrder": 2,
+      "kind": "rigid",
+      "parent": "torso",
+      "pivot": [
+        362.29872293170456,
+        220.0
+      ],
+      "enabled": true,
+      "effect_mode": "keep",
+      "bbox": [
+        186,
+        160,
+        232,
+        129
+      ],
+      "image": "parts/gun_r.png",
+      "label": null,
+      "joints": {},
+      "notes": "Independent Canvas RGBA material; not source ownership",
+      "canvasLayer": {
+        "image": "__FIXTURE_ROOT__/layers/gun_r.png",
+        "sha256": "987f86192f450f3becfaed608d3257c9270d61fe02ca87bff93eca3b6d23e733",
+        "provenance": {
+          "operation": "local-direct-split",
+          "psd_indices": [
+            4
+          ],
+          "psd_paths": [
+            "Root / 组 1 / 图层 49"
+          ],
+          "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+          "result_asset_sha256": "987f86192f450f3becfaed608d3257c9270d61fe02ca87bff93eca3b6d23e733",
+          "local_derivation": {
+            "method": "psd_artist_layer_split",
+            "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+          },
+          "transform": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ]
+          ]
+        }
+      },
+      "completionVisualReview": "pending",
+      "imageSHA256": "05917472b01a4099c032f439fb7e064182ba79921a9097768f27024e66653345"
+    },
+    {
+      "name": "legs",
+      "moduleId": "legs",
+      "pieceId": "legs",
+      "drawOrder": 3,
+      "kind": "rigid",
+      "parent": null,
+      "pivot": [
+        437.25707940033317,
+        675.0
+      ],
+      "enabled": true,
+      "effect_mode": "keep",
+      "bbox": [
+        312,
+        480,
+        303,
+        458
+      ],
+      "image": "parts/legs.png",
+      "label": null,
+      "joints": {},
+      "notes": "Independent Canvas RGBA material; not source ownership",
+      "canvasLayer": {
+        "image": "__FIXTURE_ROOT__/layers/legs.png",
+        "sha256": "95691c1bed7d19b1d9b4a7641f58151b52dff0b339e742f1a485b1c407ae7d65",
+        "provenance": {
+          "operation": "local-direct-split",
+          "psd_indices": [
+            5
+          ],
+          "psd_paths": [
+            "Root / 组 1 / 图层 43"
+          ],
+          "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+          "result_asset_sha256": "95691c1bed7d19b1d9b4a7641f58151b52dff0b339e742f1a485b1c407ae7d65",
+          "local_derivation": {
+            "method": "psd_artist_layer_split",
+            "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+          },
+          "transform": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ]
+          ]
+        }
+      },
+      "completionVisualReview": "pending",
+      "imageSHA256": "ad5b6a35f4335aa71ad35bc76a377ceedd9bc83c64994ac4db5cb8e94f5bbeee"
+    },
+    {
+      "name": "coat_tail",
+      "moduleId": "coat_tail",
+      "pieceId": "coat_tail",
+      "drawOrder": 4,
+      "kind": "soft",
+      "parent": "torso",
+      "pivot": [
+        530.4553026096613,
+        484.0
+      ],
+      "enabled": true,
+      "effect_mode": "keep",
+      "bbox": [
+        348,
+        451,
+        342,
+        389
+      ],
+      "image": "parts/coat_tail.png",
+      "label": null,
+      "joints": {},
+      "notes": "Independent Canvas RGBA material; not source ownership",
+      "canvasLayer": {
+        "image": "__FIXTURE_ROOT__/layers/coat_tail.png",
+        "sha256": "326b1a67154e6273726f06c9f221873ace4aac0c4ea346ac5c60b7e04027325b",
+        "provenance": {
+          "operation": "local-direct-split",
+          "psd_indices": [
+            5
+          ],
+          "psd_paths": [
+            "Root / 组 1 / 图层 43"
+          ],
+          "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+          "result_asset_sha256": "326b1a67154e6273726f06c9f221873ace4aac0c4ea346ac5c60b7e04027325b",
+          "local_derivation": {
+            "method": "psd_artist_layer_split",
+            "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+          },
+          "transform": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ]
+          ]
+        }
+      },
+      "completionVisualReview": "pending",
+      "imageSHA256": "9da9f2223cad43eed2dcb04e76fa09d6be4a34c473e4c0bbe93d61d238f5bf3f"
+    },
+    {
+      "name": "head_neck",
+      "moduleId": "head",
+      "pieceId": "head_neck",
+      "drawOrder": 5,
+      "kind": "rigid",
+      "parent": "torso",
+      "pivot": [
+        440.5052748473071,
+        277.5
+      ],
+      "enabled": true,
+      "effect_mode": "keep",
+      "bbox": [
+        369,
+        118,
+        168,
+        165
+      ],
+      "image": "parts/head_neck.png",
+      "label": null,
+      "joints": {},
+      "notes": "Independent Canvas RGBA material; not source ownership",
+      "canvasLayer": {
+        "image": "__FIXTURE_ROOT__/layers/head_neck.png",
+        "sha256": "dc35d25c2ac98bc60ce3e23ecd0cb497dc389e310711d5b60fc17f208ce32aaf",
+        "provenance": {
+          "operation": "local-direct-split",
+          "psd_indices": [
+            5
+          ],
+          "psd_paths": [
+            "Root / 组 1 / 图层 43"
+          ],
+          "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+          "result_asset_sha256": "dc35d25c2ac98bc60ce3e23ecd0cb497dc389e310711d5b60fc17f208ce32aaf",
+          "local_derivation": {
+            "method": "psd_artist_layer_split",
+            "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+          },
+          "transform": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ]
+          ]
+        }
+      },
+      "completionVisualReview": "pending",
+      "imageSHA256": "7c91c09bbd4c85e887c31244bd8e29ad52efa539ef6a5a7e21b55438c646e1ab"
+    },
+    {
+      "name": "body_core",
+      "moduleId": "torso",
+      "pieceId": "body_core",
+      "drawOrder": 6,
+      "kind": "rigid",
+      "parent": "legs",
+      "pivot": [
+        461.49361465852303,
+        479.25
+      ],
+      "enabled": true,
+      "effect_mode": "keep",
+      "bbox": [
+        223,
+        153,
+        429,
+        782
+      ],
+      "image": "parts/body_core.png",
+      "label": null,
+      "joints": {},
+      "notes": "Independent Canvas RGBA material; not source ownership",
+      "canvasLayer": {
+        "image": "__FIXTURE_ROOT__/layers/body_core.png",
+        "sha256": "c77a26c451fbf6a865c347744fb6710a4f8aac462402bfd1cd9dee3beec94a27",
+        "provenance": {
+          "operation": "local-direct-split",
+          "psd_indices": [
+            5
+          ],
+          "psd_paths": [
+            "Root / 组 1 / 图层 43"
+          ],
+          "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+          "result_asset_sha256": "c77a26c451fbf6a865c347744fb6710a4f8aac462402bfd1cd9dee3beec94a27",
+          "local_derivation": {
+            "method": "psd_artist_layer_split",
+            "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+          },
+          "transform": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ]
+          ]
+        }
+      },
+      "completionVisualReview": "pending",
+      "imageSHA256": "ee567bfc15c6ea7895db904e93ee8179eb9293a473a8e1a959f477d4286de2dd"
+    },
+    {
+      "name": "flame_fx",
+      "moduleId": "flame_fx",
+      "pieceId": "flame_fx",
+      "drawOrder": 7,
+      "kind": "rigid",
+      "parent": "torso",
+      "pivot": [
+        649.6390893947807,
+        353.25
+      ],
+      "enabled": true,
+      "effect_mode": "keep",
+      "bbox": [
+        519,
+        145,
+        278,
+        402
+      ],
+      "image": "parts/flame_fx.png",
+      "label": null,
+      "joints": {},
+      "notes": "Independent Canvas RGBA material; not source ownership",
+      "canvasLayer": {
+        "image": "__FIXTURE_ROOT__/layers/flame_fx.png",
+        "sha256": "b56dd2a92e8f49e8d0b14b59b321b092a1eac309ac06479d95eb230cac7a6d54",
+        "provenance": {
+          "operation": "local-direct-split",
+          "psd_indices": [
+            6
+          ],
+          "psd_paths": [
+            "Root / 组 1 / 图层 41"
+          ],
+          "source_asset_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46",
+          "result_asset_sha256": "b56dd2a92e8f49e8d0b14b59b321b092a1eac309ac06479d95eb230cac7a6d54",
+          "local_derivation": {
+            "method": "psd_artist_layer_split",
+            "source_sha256": "2bfebf13460ac5e084fcb10e262b83b5409ce41714839c9a214867a7e8c9bc46"
+          },
+          "transform": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ]
+          ]
+        }
+      },
+      "completionVisualReview": "pending",
+      "imageSHA256": "0ab2636e2db84976f1f29157f3be2bdeb842d563c35f95ce411b1182b1c03f47"
+    }
+  ],
+  "opaqueThreshold": 256,
+  "preserveSourceRGBA": false,
+  "layerReview": "pending",
+  "productionIntakeReady": false,
+  "exportAllowed": false
+}
