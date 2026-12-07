@@ -146,6 +146,27 @@ class ReviewPageTests(unittest.TestCase):
         self.assertFalse((destination / 'user-signoff.json').exists())
         self.assertFalse(self.host.manager._jobs[job['job_id']].get('canvas_signoff'))
 
+    def test_advisory_backing_limit_refuses_signoff_lock_and_export(self):
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        diagnostics = internal['canvas_diagnostics']
+        diagnostics['advisory'] = True
+        diagnostics.setdefault('cleanup', {})['contour_backing'] = {
+            'needs_review': [{'rear': 'body', 'front': 'head', 'required_width_px': 80}],
+            'advisory': True,
+        }
+        destination = Path(internal['canvas_output'])
+        approval = {'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
+        status, body = self.host.post(path + '/user-signoff', approval)
+        self.assertEqual((status, body.get('errorCode')), (409, 'CONTOUR_BACKING_LIMIT'), body)
+        self.assertFalse((destination / 'user-signoff.json').exists())
+        lock_status, lock_body = self.host.post(path + '/lock', approval)
+        self.assertEqual(lock_status, 409, lock_body)
+        self.assertFalse(internal.get('locked'))
+        export_status, export_body = self.host.post(path + '/export', {'kind': 'spine_package', 'expected_rig_version': job['rig_version']})
+        self.assertNotEqual(export_status, 200, export_body)
+        self.assertFalse(internal.get('exports'))
+
 
 class ReviewBoundaryTests(unittest.TestCase):
     def test_effect_cut_failure_has_a_place(self):
@@ -161,6 +182,22 @@ class ReviewBoundaryTests(unittest.TestCase):
         self.assertEqual(place['time'], 1.5)
         self.assertEqual(place['bbox'], [1, 2, 3, 4])
         self.assertEqual(place['screenshot'], 'seam-worst-crops.jpg')
+
+    def test_advisory_mark_cannot_waive_backing_limit(self):
+        from src.gates.human_preview import has_contour_backing_limit
+        from src.studio.signoff_recheck import apply_gate_contract
+        diagnostics = {
+            'advisory': True,
+            'dynamic_checks': {'new_gap': {'area_px': 0}, 'rigid_max_singular_deviation': 0},
+            'motion_floor': {'status': 'pass', 'independent_motion_groups': {'review_moving_count': 2}},
+            'cleanup': {'warnings': [], 'contour_backing': {
+                'needs_review': [{'rear': 'body', 'front': 'head'}],
+                'advisory': True,
+            }},
+        }
+        self.assertTrue(has_contour_backing_limit(diagnostics))
+        apply_gate_contract({'moduleContract': {'generalRig': True}, 'gripFailures': []}, diagnostics)
+        self.assertIs(diagnostics['general_rig_gates']['no_gaps'], False)
 
     def test_missing_gate_contract_fails_closed(self):
         from src.studio.signoff_recheck import apply_gate_contract

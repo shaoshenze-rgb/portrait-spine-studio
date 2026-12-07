@@ -26,7 +26,11 @@ def review_gates(diagnostics):
 
 
 def has_contour_backing_limit(diagnostics):
-    return bool(((diagnostics.get('cleanup') or {}).get('contour_backing') or {}).get('needs_review'))
+    """Backing past the local limit blocks sign-off. A P4 advisory mark does not waive it."""
+    backing = ((diagnostics.get('cleanup') or {}).get('contour_backing') or {})
+    if not isinstance(backing, dict):
+        return False
+    return bool(backing.get('needs_review'))
 
 
 def general_rig_review_gates(diagnostics, *, grip_failures):

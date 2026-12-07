@@ -177,6 +177,7 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
         diagnostics = json.loads((out / 'preview-diagnostics.json').read_text(encoding='utf-8'))
     if not isinstance(diagnostics, dict):
         raise ValueError('当前预览诊断无法读取。')
+    diagnostics.pop('advisory', None)
     rig_dir = out / 'rig'
     from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba
     from src.gates.preview_diagnostics import inspect_dynamic
