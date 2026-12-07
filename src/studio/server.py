@@ -357,6 +357,7 @@ class StudioJobManager:
             "general_rig_attempts": copy.deepcopy(job.get("general_rig_attempts", [])),
             "canvas_checks": copy.deepcopy(job.get("canvas_checks", {})),
             "human_preview": self._human_preview_result(job),
+            "agent_review_status": self._agent_review_status(job),
             "motion_floor_required": self._motion_floor_required(job.get("job_id")),
             "reference_comparison_url": self._reference_comparison_url(job),
             "batch_preview_status": self._batch_preview_status(job),
@@ -1720,9 +1721,15 @@ class StudioJobManager:
             version = job['rig_build_count']
             if type(payload.get('expected_rig_version')) is not int or payload['expected_rig_version'] != version:
                 raise InvalidJobStateError('预览版本已变化，请复核当前版本。', 409)
-            diagnostics = job.get('canvas_diagnostics', {})
+            if self._active_job_id == job_id:
+                raise InvalidJobStateError('当前没有可复核的通用拆绑预览。', 409)
+            diagnostics = job.get('canvas_diagnostics') or {}
             machine = diagnostics.get('general_rig_gates')
-            if not machine or self._active_job_id == job_id:
+            if not isinstance(machine, dict) or not machine:
+                self._refresh_signoff_hard_checks(job)
+                diagnostics = job.get('canvas_diagnostics') or {}
+                machine = diagnostics.get('general_rig_gates')
+            if not isinstance(machine, dict) or not machine:
                 raise InvalidJobStateError('当前没有可复核的通用拆绑预览。', 409)
             role, reviewer, frames, gates = (payload.get(key) for key in ('role', 'reviewer', 'frames', 'gates'))
             if (role not in ('executor', 'lead')
@@ -2485,6 +2492,20 @@ class StudioJobManager:
                 return self._lock_job_version(job_id, expected, payload)
         finally:
             self._release_serial()
+
+    @staticmethod
+    def _agent_review_status(job):
+        manual = (job or {}).get('general_rig_selfcheck') or {}
+        reviews = (manual.get('reviews') or {}) if manual.get('rig_version') == (job or {}).get('rig_build_count') else {}
+        executor = (reviews.get('executor') or {}).get('passed') is True
+        lead = (reviews.get('lead') or {}).get('passed') is True
+        names = {str((reviews.get(role) or {}).get('reviewer') or '').strip().casefold()
+                 for role in ('executor', 'lead') if (reviews.get(role) or {}).get('passed') is True}
+        if executor and lead and len(names) == 2:
+            return 'reviewed'
+        if executor:
+            return 'awaiting_lead'
+        return 'awaiting_executor'
 
     @staticmethod
     def _human_preview_result(job):

@@ -227,6 +227,44 @@ class ReviewPageTests(unittest.TestCase):
         diagnostics.pop('review_gates', None)
         return diagnostics
 
+    def test_p4_preview_records_both_reviews_before_signoff(self):
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        diagnostics = internal['canvas_diagnostics']
+        diagnostics['review_policy'] = 'p4-pending-review'
+        diagnostics.pop('general_rig_gates', None)
+        self.host.mark_contract_general_rig(internal)
+        self.host.manager._persist_job_meta(internal)
+        version = internal['rig_build_count']
+
+        def passing(canvas_output, base=None):
+            measured = self._passing_p4_diagnostics(base or {})
+            measured['frame_count'] = (base or {}).get('frame_count') or 240
+            return measured
+
+        def record(role, name):
+            return self.host.post(path + '/general-rig-selfcheck', {
+                'expected_rig_version': version, 'role': role, 'reviewer': name,
+                'frames': [0, 30, 60, 90, 120, 150, 180, 210],
+                'full_loop_observed': True, 'seams_at_100_percent': True,
+                'gates': {'no_visible_effect_cut': True}})
+
+        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=passing):
+            status, one = record('executor', 'Ana')
+            self.assertEqual(status, 200, one)
+            self.assertEqual(one.get('agent_review_status'), 'awaiting_lead')
+            self.assertEqual(internal['general_rig_selfcheck']['reviews']['executor']['reviewer'], 'Ana')
+            approval = {'decision': 'pass', 'expected_rig_version': version, **flow.HUMAN_APPROVAL}
+            status, blocked = self.host.post(path + '/user-signoff', approval)
+            self.assertEqual(status, 409, blocked)
+            self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
+            status, both = record('lead', 'Bo')
+            self.assertEqual(status, 200, both)
+            self.assertEqual(both.get('agent_review_status'), 'reviewed')
+            status, signed = self.host.post(path + '/user-signoff', approval)
+        self.assertEqual(status, 200, signed)
+        self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
+
     def test_two_different_reviewers_complete_the_human_gate(self):
         path, _, job = self.host.preview_fixture()
         internal = self.host.manager._jobs[job['job_id']]

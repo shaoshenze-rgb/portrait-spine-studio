@@ -56,6 +56,23 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     player.setLiveMotionScales(new Map([...scales].map(([id,value]) => [id,effectiveCanvasMotionRatio(value, overall)])), baked);
   }
 
+  function needsAgentReview(current) {
+    const diagnostics = current?.canvas_diagnostics || {};
+    return diagnostics.review_policy === 'p4-pending-review' || Boolean(diagnostics.general_rig_gates);
+  }
+
+  function agentReviewLabel(current) {
+    if (!needsAgentReview(current)) return '';
+    if (current.agent_review_status === 'reviewed') return '已复核';
+    if (current.agent_review_status === 'awaiting_lead') return '待 lead 复核';
+    return '待执行方复核';
+  }
+
+  function agentReviewGap(current) {
+    const label = agentReviewLabel(current);
+    return label === '已复核' ? '' : label;
+  }
+
   function drawActionState() {
     const dirty = isDirty();
     const locked = isLocked();
@@ -65,8 +82,10 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const motionFailed = job?.human_preview ? !job.human_preview.passed
       : job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
     const comparisonMissing = job?.motion_floor_required && (!job.reference_comparison_url || dirty);
-    get('btnCanvasSignoff').disabled = locked || dirty || !get('canvasWatched').checked ||
+    const reviewGap = agentReviewGap(job);
+    get('btnCanvasSignoff').disabled = locked || dirty || Boolean(reviewGap) || !get('canvasWatched').checked ||
       !get('canvasReviewer').value.trim() || (job?.motion_floor_required && !get('canvasReferenceWatched').checked);
+    get('btnCanvasSignoff').title = reviewGap ? reviewGap + '后才能签收' : '';
     get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || motionFailed || comparisonMissing;
     get('canvasMakeComparison').disabled = locked || dirty;
     get('canvasGlobal').disabled = locked;
@@ -76,7 +95,13 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     }
     get('canvasLiveBadge').textContent = job?.locked ? '已锁定 🔒' : busy || job?.status === 'running' ? '保存烘焙中'
       : ready ? (job?.human_preview?.label || '实时预览') : '载入中';
-    if (job?.locked && !editingMessage) get('canvasWorkbenchMessage').textContent = '该角色已确认锁定防误改；如需继续调参请先点上方「解锁」。';
+    if (!editingMessage) {
+      const reviewLabel = agentReviewLabel(job);
+      get('canvasWorkbenchMessage').textContent = job?.locked
+        ? '该角色已确认锁定防误改；如需继续调参请先点上方「解锁」。'
+        : reviewGap ? reviewGap + '后才能签收。页面不录入复核，由执行方和 lead 先记录。'
+        : reviewLabel === '已复核' ? '执行方和 lead 已复核，可以签收。' : get('canvasWorkbenchMessage').textContent;
+    }
     onStatus({ busy: busy || job?.status === 'running', ready });
   }
 

@@ -49,6 +49,15 @@ def main(argv=None) -> int:
     selfcheck = sub.add_parser('general-rig-selfcheck', help='保存当前通用拆绑预览的实际复核记录')
     selfcheck.add_argument('--job', required=True)
     selfcheck.add_argument('--evidence', required=True, type=Path)
+    record = sub.add_parser('selfcheck', help='执行方或 lead 记录当前版本的人工复核')
+    record.add_argument('--job', required=True)
+    record.add_argument('--role', required=True, choices=('executor', 'lead'))
+    record.add_argument('--reviewer', required=True)
+    record.add_argument('--frames', required=True, help='逗号分隔的帧号，至少 8 个')
+    record.add_argument('--gate', action='append', default=[], help='人工门结论，例如 no_visible_effect_cut=pass')
+    record.add_argument('--full-loop-observed', action='store_true')
+    record.add_argument('--seams-at-100', action='store_true')
+    record.add_argument('--fix-note', default='')
     generate = sub.add_parser('generate', help='确认已有绑定后生成动画；仅在本次任务已授权验收时使用')
     generate.add_argument('--job', required=True)
     generate.add_argument('--module-review', required=True, type=Path, help='实际查看当前原图及每个完整模块后的观察JSON，绑定确认与语义复核一次提交')
@@ -108,6 +117,20 @@ def main(argv=None) -> int:
         elif args.command == 'general-rig-selfcheck':
             output = request('/api/jobs/' + args.job + '/general-rig-selfcheck',
                              json.loads(args.evidence.read_text(encoding='utf-8')))
+        elif args.command == 'selfcheck':
+            current = request('/api/jobs/' + args.job)
+            frames = [int(item) for item in args.frames.split(',') if item.strip()]
+            gates = {}
+            for item in args.gate:
+                name, _, value = item.partition('=')
+                if value not in ('pass', 'fail'):
+                    raise ValueError('人工门结论只能是 pass 或 fail')
+                gates[name] = value == 'pass'
+            output = request('/api/jobs/' + args.job + '/general-rig-selfcheck', {
+                'expected_rig_version': current['rig_version'], 'role': args.role,
+                'reviewer': args.reviewer, 'frames': frames, 'gates': gates,
+                'full_loop_observed': args.full_loop_observed, 'seams_at_100_percent': args.seams_at_100,
+                'fix_note': args.fix_note})
         elif args.command == 'generate':
             output = request('/api/jobs/' + args.job + '/confirm-rig',
                              {'module_review': json.loads(args.module_review.read_text(encoding='utf-8'))})
