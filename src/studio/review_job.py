@@ -24,7 +24,22 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _reject_escaped_links(source: Path) -> None:
+    root = source.resolve()
+    if source.is_symlink():
+        raise ValueError('当前版本目录不能是符号链接。')
+    for path in [source, *source.rglob('*')]:
+        if path.is_symlink():
+            raise ValueError('当前版本包含符号链接：' + path.relative_to(source).as_posix())
+        if path.is_file():
+            try:
+                path.resolve().relative_to(root)
+            except ValueError as exc:
+                raise ValueError('文件越出当前版本目录：' + path.relative_to(source).as_posix()) from exc
+
+
 def _copy_production(source: Path, destination: Path, character: str) -> None:
+    _reject_escaped_links(source)
     destination.mkdir(parents=True)
     for name in _COPY_DIRS:
         folder = source / name
@@ -44,9 +59,11 @@ def register_review_production(manager, production_dir, *, character: Optional[s
     """Copy the current review output into a new canvas job. The source directory is not modified."""
     from src.studio.server import _canvas_workbench_files, _initial_stages, _now_iso
 
-    source = Path(production_dir).resolve()
-    if not source.is_dir():
+    source = Path(production_dir)
+    if source.is_symlink() or not source.is_dir():
         raise ValueError('找不到要登记的当前版本目录。')
+    _reject_escaped_links(source)
+    source = source.resolve()
     spec_path = source / 'rig-spec' / 'rig-spec.json'
     parts_path = source / 'prepared' / 'parts' / 'parts.json'
     if not parts_path.is_file():

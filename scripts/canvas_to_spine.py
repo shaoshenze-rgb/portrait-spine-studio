@@ -164,18 +164,8 @@ class FrameSequence:
     def __iter__(self): return iter(self.frames)
 
 
-def _motion_default_roots(evidence_root, explicit):
-    roots = []
-    if explicit:
-        roots.append(Path(explicit))
-    roots.append(Path(__file__).resolve().parents[1] / '.studio-work')
-    current = Path(evidence_root).resolve()
-    for _ in range(6):
-        roots.append(current)
-        if current.parent == current:
-            break
-        current = current.parent
-    return roots
+def _motion_default_root(explicit):
+    return Path(explicit) if explicit else None
 
 
 def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
@@ -197,7 +187,8 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     source_parts_dir = parts_dir
     from src.pipeline.character_motion_defaults import merge_saved_motion_tweaks
     from src.pipeline.module_rig import canvas_motion_policy
-    tweaks = merge_saved_motion_tweaks(parts_dir, plan, tweaks, _motion_default_roots(root, motion_defaults_dir))
+    tweaks = merge_saved_motion_tweaks(parts_dir, plan, tweaks, _motion_default_root(motion_defaults_dir),
+                                       character=character)
     requests, effective = canvas_motion_policy(plan, tweaks)
     material_tweaks = {'layers': (tweaks or {}).get('layers', {})}
     from src.pipeline.canvas_layer_cleanup import inspect_canvas_parts_warnings, prepare_canvas_parts

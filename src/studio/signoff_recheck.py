@@ -1,6 +1,7 @@
 """Re-measure the current rig at sign-off. A failure never writes the sign-off file."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -22,6 +23,15 @@ def _location(detail, **extra):
     row = {'detail': detail}
     row.update({key: value for key, value in extra.items() if value is not None})
     return row
+
+
+def hard_check_digest(diagnostics: dict) -> str:
+    payload = {
+        'general_rig_gates': diagnostics.get('general_rig_gates'),
+        'review_gates': diagnostics.get('review_gates'),
+        'motion_floor_status': (diagnostics.get('motion_floor') or {}).get('status'),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
 def hard_check_failures(diagnostics: dict) -> list:
@@ -97,8 +107,65 @@ def _locations(diagnostics: dict, gate: str) -> list:
         if not rows:
             rows.append(_location('独立动作不足或握持关系未通过', detail_status=floor.get('status')))
     elif gate == 'no_visible_effect_cut':
-        rows.append(_location('画面内特效切口'))
+        seams = dynamic.get('material_seams') or []
+        seam = next((item for item in seams if isinstance(item, dict) and any(
+            'effect' in str(name).lower() or 'flame' in str(name).lower() or 'fx' in str(name).lower()
+            for name in item.get('pair') or [])), None)
+        if seam is None and seams and isinstance(seams[0], dict):
+            seam = seams[0]
+        rows.append(_location('画面内特效切口',
+                              part='、'.join(seam.get('pair') or []) if seam else None,
+                              time=seam.get('time') if seam else None,
+                              bbox=seam.get('bbox') if seam else None,
+                              screenshot='seam-worst-crops.jpg'))
     return rows
+
+
+_GENERAL_GATES = (
+    'original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
+    'one_object_per_part', 'no_visible_effect_cut',
+)
+
+
+def apply_gate_contract(report: dict, diagnostics: dict) -> None:
+    """Choose the full gate set from the current rig contract. Missing keys fail closed."""
+    contract = report.get('moduleContract') if isinstance(report, dict) else None
+    if not isinstance(contract, dict):
+        raise ValueError('骨骼构建报告缺少门禁合同。')
+    general = contract.get('generalRig', False)
+    if type(general) is not bool:
+        raise ValueError('门禁合同的 generalRig 无效。')
+    dynamic = diagnostics.get('dynamic_checks') if isinstance(diagnostics.get('dynamic_checks'), dict) else None
+    if dynamic is None or 'new_gap' not in dynamic or 'rigid_max_singular_deviation' not in dynamic:
+        raise ValueError('硬检查缺少裂缝或保形测量。')
+    if not isinstance(diagnostics.get('motion_floor'), dict) or 'status' not in diagnostics['motion_floor']:
+        raise ValueError('硬检查缺少当前动作底线。')
+    if general:
+        from src.gates.human_preview import general_rig_review_gates
+        gates = general_rig_review_gates(diagnostics, grip_failures=report.get('gripFailures'))
+        groups = (diagnostics.get('motion_floor') or {}).get('independent_motion_groups') or {}
+        count = groups.get('review_moving_count')
+        if type(count) is int and count < 1:
+            gates['independent_motion'] = False
+        if any(key not in gates for key in _GENERAL_GATES):
+            raise ValueError('六项硬门槛不完整。')
+        diagnostics['general_rig_gates'] = gates
+    else:
+        diagnostics.pop('general_rig_gates', None)
+        from src.gates.human_preview import review_gates, review_warnings
+        gates = review_gates(diagnostics)
+        if 'original_rest' not in gates or 'independent_motion' not in gates:
+            raise ValueError('审核硬门槛不完整。')
+        groups = (diagnostics.get('motion_floor') or {}).get('independent_motion_groups') or {}
+        count = groups.get('review_moving_count')
+        # Portrait category coverage is a P4 floor. Other previews still cannot
+        # be signed off when the current rig has no moving group.
+        if (not diagnostics.get('review_policy') and type(count) is int and count >= 1
+                and gates.get('independent_motion') is False):
+            gates['independent_motion'] = True
+        diagnostics['review_gates'] = gates
+        if diagnostics.get('review_policy'):
+            diagnostics['review_warnings'] = review_warnings(diagnostics)
 
 
 def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) -> dict:
@@ -140,13 +207,29 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
     refreshed['loop_seam_max_diff'] = compare_premultiplied_rgba(frames[0.0], renderer.frame(duration))['maxRGBA']
     refreshed['original_rest_composite_diff'] = compare_premultiplied_rgba(frames[0.0], premultiply_rgba(original))
     report = json.loads((rig_dir / 'rig-build-report.json').read_text(encoding='utf-8'))
-    if 'general_rig_gates' in diagnostics:
-        from src.gates.human_preview import general_rig_review_gates
-        refreshed['general_rig_gates'] = general_rig_review_gates(refreshed, grip_failures=report.get('gripFailures'))
-    if refreshed.get('review_policy'):
-        from src.gates.human_preview import review_gates, review_warnings
-        refreshed['review_gates'] = review_gates(refreshed)
-        refreshed['review_warnings'] = review_warnings(refreshed)
+    spec_path = out / 'rig-spec' / 'rig-spec.json'
+    recorded_plan = Path(str(diagnostics.get('plan') or ''))
+    baked_plan = out / 'motion-plan.json'
+    plan_path = baked_plan if baked_plan.is_file() else recorded_plan
+    if not spec_path.is_file() or not plan_path.is_file() or 'spineFile' not in report:
+        raise ValueError('重跑硬检查缺少当前骨骼规格、动作计划或骨架文件。')
+    evidence_root = out
+    if recorded_plan.is_file():
+        try:
+            recorded_plan.resolve().relative_to(out.resolve())
+        except ValueError:
+            evidence_root = recorded_plan.parent
+    from src.gates.motion_floor import inspect_motion_floor
+    spec = json.loads(spec_path.read_text(encoding='utf-8'))
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    had_floor = isinstance(diagnostics.get('motion_floor'), dict)
+    refreshed['motion_floor'] = inspect_motion_floor(
+        rig_dir / report['spineFile'], spec, material, plan,
+        evidence_root=evidence_root, parts_root=parts_dir)
+    apply_gate_contract(report, refreshed)
+    contract = report.get('moduleContract') if isinstance(report.get('moduleContract'), dict) else {}
+    if not had_floor and contract.get('generalRig') is not True and not refreshed.get('review_policy'):
+        refreshed.pop('motion_floor', None)
     temporary = out / 'preview-diagnostics.json.tmp'
     temporary.write_text(json.dumps(refreshed, ensure_ascii=False, indent=2), encoding='utf-8')
     temporary.replace(out / 'preview-diagnostics.json')

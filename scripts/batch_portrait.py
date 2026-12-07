@@ -323,11 +323,19 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _require_local_base_url(base_url: str) -> None:
+    url = urllib.parse.urlsplit(base_url)
+    if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost")
+            or url.username or url.password or url.path not in ("", "/") or url.query or url.fragment):
+        raise ValueError("--base-url 只能是本机 Studio 的 HTTP 地址")
+
+
 def _cmd_attach(args: argparse.Namespace) -> int:
     """Link one finished production into an existing batch item. Does not lock or export."""
     from src.studio.review_job import register_review_production
     from src.studio.server import StudioJobManager
 
+    _require_local_base_url(args.base_url)
     work_dir = Path(args.work_dir).expanduser().resolve()
     bm = BatchManager(work_dir)
     batch = bm.get_batch(args.batch)
@@ -336,10 +344,20 @@ def _cmd_attach(args: argparse.Namespace) -> int:
         raise ValueError(f"批次里没有角色 {args.character}")
     if item.get("locked"):
         raise ValueError("该角色已锁定，不改它的预览。")
+    manager = StudioJobManager(work_dir)
     if args.job:
+        job = manager._jobs.get(args.job)
+        if job is None:
+            raise ValueError(f"工作目录里没有任务 {args.job}")
+        if job.get("character") != args.character:
+            raise ValueError("任务角色与批次角色不一致")
+        if job.get("locked"):
+            raise ValueError("任务已锁定，不能挂到批次。")
+        if any(row.get("job_id") == args.job and row.get("character") != args.character for row in batch["items"]):
+            raise ValueError("任务已经挂在批次的其他角色上。")
         job_id = args.job
     else:
-        job = register_review_production(StudioJobManager(work_dir), args.production, character=args.character)
+        job = register_review_production(manager, args.production, character=args.character)
         job_id = job["job_id"]
     bm.update_item(args.batch, item["item_id"], {"job_id": job_id, "status": "preview_ready", "error": None})
     print(json.dumps({
@@ -408,6 +426,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        _require_local_base_url(args.base_url)
         if args.command == "init":
             return _cmd_init(args)
         if args.command == "status":
