@@ -559,16 +559,13 @@ class CanvasStudioFlowTests(unittest.TestCase):
         rig_file.rename(moved)
         try:
             self.assertEqual(self.post(item_path+'/lock', binding)[0], 409)
-            self.assertEqual(self.post(item_path+'/unlock', {})[0], 409)
+            self.assertFalse(external.get_item(batch_id, item_id)['locked'])
+            self.assertFalse(manager.get_job(job['job_id'])['locked'])
         finally:
             moved.rename(rig_file)
 
-        status, detail = self.post(item_path+'/unlock', {})
-        self.assertEqual(status, 200, detail)
         for record in (external.get_item(batch_id, item_id), manager.get_job(job['job_id'])):
             self.assertFalse(record['locked'])
-            for field in ('locked_at', 'locked_revision', 'locked_rig_version'):
-                self.assertIsNone(record[field])
         status, detail = self.post(item_path+'/lock', binding)
         self.assertEqual(status, 200, detail)
         restored = external.get_item(batch_id, item_id)

@@ -257,6 +257,55 @@ class ReviewPageTests(unittest.TestCase):
         self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
         self.assertFalse(internal.get('authorization_revoked'))
 
+    def test_failed_rereview_revokes_signoff_lock_and_download(self):
+        import urllib.error
+        import urllib.request
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        version = internal['rig_build_count']
+        external, batch_id, item = self.host.make_external_batch(job)
+        approval = {'decision': 'pass', 'expected_job_id': job['job_id'],
+                    'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
+
+        def measured(canvas_output, base=None):
+            diagnostics = self._passing_p4_diagnostics(base or {})
+            diagnostics['frame_count'] = (base or {}).get('frame_count') or 240
+            return diagnostics
+
+        def review(name):
+            return {'rig_version': version, 'reviewer': name, 'passed': True,
+                    'gates': {'no_visible_effect_cut': True}, 'failed_gates': []}
+
+        internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {
+            'executor': review('Ana'), 'lead': review('Bo')}}
+        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=measured):
+            status, locked = self.host.post(f'/api/batches/{batch_id}/items/{item}/lock', approval)
+            self.assertEqual(status, 200, locked)
+            export_dir = Path(internal['canvas_output']) / 'exports'
+            export_dir.mkdir()
+            artifact = export_dir / 'package.zip'
+            artifact.write_bytes(b'package')
+            rel = f"{job['job_id']}/{Path(internal['canvas_output']).name}/exports/package.zip"
+            internal['exports'] = {'spine_package': {'files': [
+                {'filename': 'package.zip', 'url': '/jobs/' + rel}]}}
+            self.host.manager._persist_job_meta(internal)
+            with urllib.request.urlopen(self.host.url + '/jobs/' + rel) as response:
+                self.assertEqual(response.status, 200)
+            status, changed = self.host.post(path + '/general-rig-selfcheck', {
+                'expected_rig_version': version, 'role': 'lead', 'reviewer': 'Bo',
+                'frames': list(range(8)), 'full_loop_observed': True, 'seams_at_100_percent': True,
+                'gates': {'no_visible_effect_cut': False},
+                'fix_note': '部件 flame，帧 8，截图 crop.png，切口仍在'})
+            self.assertEqual(status, 200, changed)
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(self.host.url + '/jobs/' + rel)
+            self.assertIn(raised.exception.code, (403, 404))
+            self.assertFalse(internal.get('locked'))
+            self.assertFalse(external.get_item(batch_id, item).get('locked'))
+            status, again = self.host.post(f'/api/batches/{batch_id}/items/{item}/lock', approval)
+        self.assertNotEqual(status, 200, again)
+        self.assertFalse(internal.get('locked'))
+
     def test_recheck_exception_and_persist_failure_keep_authorization_revoked(self):
         import urllib.request
         path, _, job = self.host.preview_fixture()
@@ -522,6 +571,38 @@ class ReviewBoundaryTests(unittest.TestCase):
             saved = next(row for row in BatchManager(work).get_batch(second['batch_id'])['items']
                          if row['character'] == '10')
             self.assertIsNone(saved.get('job_id'))
+
+    def test_attach_production_validates_the_item_before_registering(self):
+        import tempfile
+        from unittest.mock import patch
+        from scripts.batch_portrait import main
+        from src.studio.batch_manager import BatchManager
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'sources'
+            source.mkdir()
+            (source / '10.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            work = root / 'studio'
+            batches = BatchManager(work)
+            batch = batches.create_or_rescan_batch(source, name='batch')
+            item = next(row for row in batch['items'] if row['character'] == '10')
+            batches.lock_item(batch['batch_id'], item['item_id'])
+            production = root / 'missing-production'
+            calls = []
+
+            def refuse(*args, **kwargs):
+                calls.append(args)
+                raise AssertionError('should not register')
+
+            with patch('src.studio.review_job.register_review_production', side_effect=refuse):
+                locked = main(['--work-dir', str(work), '--base-url', 'http://127.0.0.1:8765',
+                               'attach', '--batch', batch['batch_id'], '--character', '10',
+                               '--production', str(production)])
+                missing = main(['--work-dir', str(work), '--base-url', 'http://127.0.0.1:8765',
+                                'attach', '--batch', batch['batch_id'], '--character', 'missing',
+                                '--production', str(production)])
+            self.assertEqual((locked, missing, calls), (1, 1, []))
+            self.assertEqual([path.name for path in work.iterdir() if path.is_dir()], ['batches'])
 
     def test_attach_claims_are_serialized_across_batches(self):
         import tempfile

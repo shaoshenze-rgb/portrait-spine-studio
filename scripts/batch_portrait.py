@@ -339,12 +339,6 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     work_dir = Path(args.work_dir).expanduser().resolve()
     bm = BatchManager(work_dir)
     manager = StudioJobManager(work_dir)
-    if args.job:
-        if manager._jobs.get(args.job) is None:
-            raise ValueError(f"工作目录里没有任务 {args.job}")
-        job_id = args.job
-    else:
-        job_id = register_review_production(manager, args.production, character=args.character)["job_id"]
     with bm.transaction():
         bm.reload_all()
         batch = bm.get_batch(args.batch)
@@ -353,6 +347,12 @@ def _cmd_attach(args: argparse.Namespace) -> int:
             raise ValueError(f"批次里没有角色 {args.character}")
         if item.get("locked"):
             raise ValueError("该角色已锁定，不改它的预览。")
+        if args.job:
+            if manager._jobs.get(args.job) is None:
+                raise ValueError(f"工作目录里没有任务 {args.job}")
+            job_id = args.job
+        else:
+            job_id = register_review_production(manager, args.production, character=args.character)["job_id"]
         state_path = work_dir / job_id / "job-state.json"
         job = json.loads(state_path.read_text(encoding="utf-8"))
         if job.get("character") != args.character:

@@ -1716,7 +1716,7 @@ class StudioJobManager:
         job = self._jobs.get(job_id)
         if job is None:
             raise JobNotFoundError(job_id)
-        with self._job_publish_guard(job):
+        with self._state_lock, self.batch_manager.transaction():
             version = job['rig_build_count']
             if type(payload.get('expected_rig_version')) is not int or payload['expected_rig_version'] != version:
                 raise InvalidJobStateError('预览版本已变化，请复核当前版本。', 409)
@@ -1749,10 +1749,19 @@ class StudioJobManager:
             if any(record['reviewer'].casefold() == reviewer.casefold()
                    for other, record in reviews.items() if role != other):
                 raise ValueError('执行方与 lead 须分别由两位复核人记录。')
-            reviews[role] = {'rig_version': version, 'reviewer': reviewer, 'frames': sorted(set(frames)),
+            incoming = {'rig_version': version, 'reviewer': reviewer, 'frames': sorted(set(frames)),
                 'full_loop_observed': True, 'seams_at_100_percent': True,
                 'gates': gates, 'failed_gates': failures, 'passed': not failures,
                 'fix_note': note, 'recorded_at': _now_iso()}
+            previous_role = reviews.get(role)
+            changed = not isinstance(previous_role, dict) or any(
+                previous_role.get(key) != incoming.get(key)
+                for key in ('reviewer', 'passed', 'failed_gates', 'gates'))
+            if not incoming['passed'] or (isinstance(previous_role, dict) and changed):
+                self._revoke_signoff_authorization(job, 'selfcheck changed')
+            else:
+                self._assert_unlocked(job)
+            reviews[role] = incoming
             job['general_rig_selfcheck'] = {'rig_version': version, 'reviews': reviews}
             linked = self.batch_manager.find_item_by_job_id(job_id)
             attempts = job.get('general_rig_attempts', [])
@@ -2765,6 +2774,11 @@ class StudioJobManager:
                     raise JobNotFoundError(jid)
                 if expected_version != job.get('rig_build_count'):
                     raise InvalidJobStateError('预览版本已经变化，请刷新后再锁定。', 409)
+                if job.get('canvas_mode'):
+                    self._recheck_canvas_authorization(job)
+                    current = self.batch_manager.get_item(batch_id, item['item_id'])
+                    if current.get('job_id') != jid:
+                        raise InvalidJobStateError('该角色已换用其他预览任务，请重新观看后再锁定。', 409)
                 if current.get('locked'):
                     self._require_batch_lock_owner(batch_id, current, job)
                 else:
