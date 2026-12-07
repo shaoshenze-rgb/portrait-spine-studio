@@ -2173,6 +2173,7 @@ class StudioJobManager:
                 if expected is not None and expected != job['rig_build_count']:
                     raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
                 self._recheck_canvas_authorization(job)
+                self._require_signoff_gate_evidence(job)
                 try:
                     if not self._canvas_checks_allow_review(job):
                         raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
@@ -2205,9 +2206,49 @@ class StudioJobManager:
             raise InvalidJobStateError('轮廓补底超过本地上限，须完成调整。', 409,
                                        code='CONTOUR_BACKING_LIMIT')
 
+    @staticmethod
+    def _require_signoff_gate_evidence(job):
+        """Fail closed on lenient or incomplete gate evidence before any signoff,
+        lock or export mutation. A P4 pending-review preview is meant to be
+        looked at and iterated, never signed off as-is; unknown policies,
+        missing key sets or non-boolean values reject just the same."""
+        from src.gates.human_preview import validate_signoff_gate_evidence
+
+        general_contract = StudioJobManager._general_rig_contract(job)
+        reason = validate_signoff_gate_evidence(job.get('canvas_diagnostics') or {},
+                                                general_rig_contract=general_contract)
+        if reason is not None:
+            raise InvalidJobStateError(reason, 409, code='SIGNOFF_GATE_EVIDENCE_REQUIRED')
+
+    @staticmethod
+    def _general_rig_contract(job):
+        """Read the general-rig fact from the authoritative artifact: the
+        current rig-build-report.json moduleContract, resolved inside the job's
+        revision directory and — whenever the diagnostics already recorded its
+        digest — verified byte for byte. A tampered or missing contract can
+        never downgrade a general rig to the legacy path: any failure here
+        fails closed as a general rig. Recomputation is a separate change;
+        this only answers the contract question."""
+        try:
+            from src.gates.review_binding import resolve_evidence_path
+            rig_dir = Path(job['job_dir']).resolve(strict=True) / 'rig'
+            if job.get('canvas_mode'):
+                rig_dir = Path(job['canvas_output']).resolve(strict=True) / 'rig'
+            report_path = resolve_evidence_path('rig-build-report.json', root=rig_dir)
+            raw = report_path.read_bytes()
+            recorded = ((job.get('canvas_diagnostics') or {}).get('motion_evidence_sha256') or {}).get('build')
+            if recorded and hashlib.sha256(raw).hexdigest() != recorded:
+                return True
+            report = json.loads(raw)
+            contract = report.get('moduleContract') or {}
+            return bool(contract.get('generalRig'))
+        except (OSError, KeyError, ValueError, TypeError):
+            return True
+
     def _require_current_export_job(self, job, *, contour=True):
         if contour:
             self._require_contour_backing_within_limit(job)
+            self._require_signoff_gate_evidence(job)
         from src.gates.review_binding import resolve_evidence_path
         try:
             job_dir = Path(job['job_dir']).resolve(strict=True)
@@ -2516,6 +2557,7 @@ class StudioJobManager:
             raise InvalidJobStateError('该任务已有批次锁定，请在批量验收台操作。', 409, code='JOB_LOCKED')
         if not job.get('canvas_mode'):
             self._require_contour_backing_within_limit(job)
+            self._require_signoff_gate_evidence(job)
         if not job.get('canvas_mode') and self._motion_floor_required(job_id) and not self._canvas_motion_pass(job):
             raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
         if job.get("canvas_mode"):
@@ -2529,6 +2571,7 @@ class StudioJobManager:
             if type(payload.get('expected_rig_version')) is not int:
                 raise InvalidJobStateError('请从当前版本提交锁定确认。', 409)
             try:
+                self._require_signoff_gate_evidence(job)
                 if not self._canvas_checks_allow_review(job):
                     raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
                 self._require_canvas_material_source(job)

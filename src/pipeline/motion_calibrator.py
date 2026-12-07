@@ -319,12 +319,18 @@ def decide_adjustments(round_state, policy, limit_px, body_height, sway_weapon_i
 
 
 def calibrate_general_plan(parts_dir, plan, work_dir, *, evidence_root, character,
-                           preset, source_parts_dir=None, max_rounds=MAX_CALIBRATION_ROUNDS):
+                           preset, source_parts_dir=None, max_rounds=MAX_CALIBRATION_ROUNDS,
+                           tolerate_backing_needs_review=False):
     """Iterate compile+measure rounds and return (calibrated_plan, report).
 
     The input plan is never mutated; the returned plan copy carries converged
     motion_scale values. Failure to converge stays honest: the caller proceeds
     with the last plan and the original hard gates report the residue.
+
+    tolerate_backing_needs_review is the explicit P4-batch exemption: only when
+    the eligibility-checked p4-pending-review policy is active may over-limit
+    backing measurements stop blocking convergence. Every other caller keeps
+    the original behaviour where they do block it.
     """
     if not plan.get('general_rig'):
         raise ValueError('auto calibration requires a general_rig plan')
@@ -386,11 +392,16 @@ def calibrate_general_plan(parts_dir, plan, work_dir, *, evidence_root, characte
                 _measured_body_height(floor) or spec.get('body_height_px') or 1000,
                 sway_weapon_ids=state['sway_weapon_ids'])
             record['ceiling_exceeded'] = ceiling_probe
-            if floor.get('status') == 'pass' and not state['needs_review'] and not ceiling_probe:
-                record['converged'] = True
-                rounds.append(record)
-                converged = True
-                break
+            record['needs_review'] = [{'rear': row.get('rear'), 'front': row.get('front'),
+                                       'required_width_px': row.get('required_width_px')}
+                                      for row in state['needs_review']]
+            if floor.get('status') == 'pass' and not ceiling_probe:
+                backing_clear = not state['needs_review'] or tolerate_backing_needs_review
+                if backing_clear:
+                    record['converged'] = True
+                    rounds.append(record)
+                    converged = True
+                    break
         body_height = _measured_body_height(state['floor']) or spec.get('body_height_px') or 1000
         prior = None
         if rounds:
@@ -404,9 +415,6 @@ def calibrate_general_plan(parts_dir, plan, work_dir, *, evidence_root, characte
         scales, actions, unresolved, ceiling_exceeded = decide_adjustments(
             state, policy, limit_px, body_height, sway_weapon_ids=state['sway_weapon_ids'],
             prior=prior)
-        record['needs_review'] = [{'rear': row.get('rear'), 'front': row.get('front'),
-                                   'required_width_px': row.get('required_width_px')}
-                                  for row in state['needs_review']]
         record['actions'] = actions
         record['unresolved'] = unresolved
         if ceiling_exceeded:

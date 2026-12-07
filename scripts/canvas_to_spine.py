@@ -28,6 +28,18 @@ from src.render.renderer import SpineRenderer, find_ffmpeg, write_preview_mp4, o
 from src.export.exporter import export_standalone_html
 from src.gates.contact_motion import (compare_premultiplied_rgba as _diff, original_rest_pass,
                                      premultiply_rgba as _pm, rest_difference_pass)
+from src.gates.p4_batch import P4_REVIEW_POLICY
+
+
+class P4HardGateFailure(RuntimeError):
+    """The P4 pending-review preview rendered but its two hard gates could not
+    be verified: the staging output was quarantined and nothing was published.
+    Carries the gate evidence for the caller's failure report."""
+
+    def __init__(self, diagnostics):
+        self.diagnostics = diagnostics or {}
+        super().__init__('P4 hard gates failed: {}'.format(
+            json.dumps(self.diagnostics.get('review_gates'), ensure_ascii=False)))
 
 
 
@@ -171,18 +183,99 @@ def _motion_default_root(explicit):
 def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                 character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
                 cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False,
-                auto_calibrate=False, motion_defaults_dir=None):
+                auto_calibrate=False, motion_defaults_dir=None, review_policy=None, _staged=False):
+    """Under the P4 pending-review policy the preview is always rendered into
+    a fresh randomly-named staging directory next to the output, verified
+    against the two hard gates, and only then published with a single atomic
+    rename. A failed attempt is quarantined and never reaches the output path;
+    direct API callers and both CLIs share exactly this guarantee."""
+    if review_policy == P4_REVIEW_POLICY and not _staged:
+        from src.pipeline.safe_fs import atomic_write_json, make_staging_dir
+        from src.gates.p4_batch import is_p4_review_character, p4_hard_gates_pass, verify_p4_material
+
+        parts_dir_check = Path(parts_dir).resolve()
+        if not is_p4_review_character(character):
+            raise ValueError('review policy {} is restricted to the approved P4 batch characters; '
+                             '{} is not eligible'.format(P4_REVIEW_POLICY, character))
+        intake_material = json.loads((parts_dir_check / 'parts.json').read_text(encoding='utf-8'))
+        verify_p4_material(character, intake_material.get('originalSourceSHA256'))
+        out = Path(out_dir).resolve()
+        if out.exists() or out.is_symlink():
+            raise ValueError('Use a new output directory; existing previews are preserved')
+        staging = make_staging_dir(out.parent, prefix='.preview-staging-', within=out.parent)
+
+        def quarantine():
+            import shutil
+            import time
+            failed = out.parent / '.preview-failed-{}-{}'.format(os.getpid(), int(time.time() * 1000))
+            if staging.exists():
+                shutil.move(str(staging), str(failed))
+
+        try:
+            diagnostics = run_preview(
+                parts_dir, plan_path, staging, evidence_root=evidence_root, character=character,
+                preset=preset, fps=fps, gain=gain, cleanup=cleanup, tweaks=tweaks,
+                recover_missing=recover_missing, motion_floor_required=motion_floor_required,
+                auto_calibrate=auto_calibrate, motion_defaults_dir=motion_defaults_dir,
+                review_policy=review_policy, _staged=True)
+        except BaseException as exc:
+            atomic_write_json(staging / 'preview-failed.json',
+                              {'status': 'failed', 'reason': type(exc).__name__, 'message': str(exc)[:2000]},
+                              within=staging)
+            quarantine()
+            raise
+        if not p4_hard_gates_pass(diagnostics):
+            failure = P4HardGateFailure(diagnostics)
+            atomic_write_json(staging / 'preview-failed.json',
+                              {'status': 'failed', 'reason': 'P4HardGateFailure',
+                               'review_gates': diagnostics.get('review_gates')},
+                              within=staging)
+            quarantine()
+            raise failure
+        os.replace(staging, out)
+        return diagnostics
+    return _run_preview_impl(parts_dir, plan_path, out_dir, evidence_root=evidence_root,
+                             character=character, preset=preset, fps=fps, gain=gain, cleanup=cleanup,
+                             tweaks=tweaks, recover_missing=recover_missing,
+                             motion_floor_required=motion_floor_required,
+                             auto_calibrate=auto_calibrate, motion_defaults_dir=motion_defaults_dir,
+                             review_policy=review_policy, _staged=_staged)
+
+
+def _run_preview_impl(parts_dir, plan_path, out_dir, *, evidence_root=None,
+                      character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
+                      cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False,
+                      auto_calibrate=False, motion_defaults_dir=None, review_policy=None, _staged=False):
     parts_dir, plan_path = Path(parts_dir).resolve(), Path(plan_path).resolve()
     out = Path(out_dir).resolve()
     if not isinstance(fps, int) or fps <= 0: raise ValueError('fps must be a positive integer')
     if not character or Path(character).name != character or character in ('.', '..'):
         raise ValueError('character must be a single file name')
+    from src.gates.p4_batch import is_p4_review_character
+    if review_policy == P4_REVIEW_POLICY:
+        # The lenient P4 pending-review policy is bound to the trusted batch
+        # list, never to a caller-controlled flag alone.
+        if not is_p4_review_character(character):
+            raise ValueError('review policy {} is restricted to the approved P4 batch characters; '
+                             '{} is not eligible'.format(P4_REVIEW_POLICY, character))
+        # Bind the batch identity to the actual material, not the caller's word:
+        # the normalized foreground SHA-256 inside the intake parts manifest
+        # must match the roster registration for this exact character.
+        from src.gates.p4_batch import verify_p4_material
+        intake_material = json.loads((parts_dir / 'parts.json').read_text(encoding='utf-8'))
+        verify_p4_material(character, intake_material.get('originalSourceSHA256'))
+    elif review_policy is not None:
+        raise ValueError('unknown review policy: {!r}'.format(review_policy))
     ffmpeg = find_ffmpeg()
     if not ffmpeg: raise RuntimeError('ffmpeg is required for the eight-second preview')
     root = Path(evidence_root).resolve() if evidence_root else Path(os.path.commonpath([parts_dir, plan_path.parent]))
     # Existing compiler keeps all binding evidence under its declared root.
     out.relative_to(root)
-    if out.exists(): raise ValueError('Use a new output directory; existing previews are preserved')
+    # A staged P4 recursion renders into the fresh staging directory the
+    # wrapper just created; the emptiness proof is the wrapper's publish
+    # contract, so only direct callers hit the preservation guard.
+    if out.exists() and not _staged:
+        raise ValueError('Use a new output directory; existing previews are preserved')
     plan = json.loads(plan_path.read_text(encoding='utf-8'))
     source_parts_dir = parts_dir
     from src.pipeline.character_motion_defaults import merge_saved_motion_tweaks
@@ -195,6 +288,12 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     if plan.get('general_rig') is True:
         cleanup = True
         motion_floor_required = True
+    if review_policy == P4_REVIEW_POLICY:
+        # The P4 pending-review contract is meaningless without the general rig
+        # and its measured motion floor: never let a degenerate plan slide
+        # through with vacuously passing gates.
+        if plan.get('general_rig') is not True:
+            raise ValueError('{} requires general_rig plans; refusing vacuous preview'.format(P4_REVIEW_POLICY))
     if cleanup or tweaks:
         parts_dir, plan, cleanup_report = prepare_canvas_parts(parts_dir, plan, out/'prepared',
             evidence_root=root, cleanup=cleanup, tweaks=material_tweaks, recover_missing=recover_missing)
@@ -204,10 +303,12 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
         from src.pipeline.motion_calibrator import calibrate_general_plan
         plan, calibration_report = calibrate_general_plan(
             parts_dir, plan, out / 'calibration', evidence_root=root, character=character,
-            preset=preset, source_parts_dir=source_parts_dir)
+            preset=preset, source_parts_dir=source_parts_dir,
+            tolerate_backing_needs_review=review_policy == P4_REVIEW_POLICY)
         (out / 'calibration').mkdir(parents=True, exist_ok=True)
         (out / 'calibration/calibration-report.json').write_text(
             json.dumps(calibration_report, ensure_ascii=False, indent=2))
+        (out / 'plan-calibrated.json').write_text(json.dumps(plan, ensure_ascii=False, indent=2))
         cleanup_report['auto_calibration'] = {
             'converged': calibration_report['converged'],
             'rounds': len(calibration_report['rounds']),
@@ -225,7 +326,8 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     backed = False
     if rig_spec['moduleContract'].get('generalRig'):
         backed_parts, backed_spec, backing_report = build_contour_candidate(
-            parts_dir, plan, rig_spec, out, root, preset, gain, source_parts_dir=source_parts_dir)
+            parts_dir, plan, rig_spec, out, root, preset, gain, source_parts_dir=source_parts_dir,
+            advisory=review_policy == P4_REVIEW_POLICY)
         if backed_parts != parts_dir:
             backed = True
             parts_dir, rig_spec = backed_parts, backed_spec
@@ -235,13 +337,21 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
         _synchronize_exposed_contacts(out, parts_dir, material, rig_spec, baseline_rig)
     return render_preview(parts_dir, out/'rig', out, fps=fps, rig_spec=rig_spec,
                           plan_path=plan_path, cleanup_report=cleanup_report, stress_rig_dir=baseline_rig,
-                          evidence_root=root, motion_floor_required=motion_floor_required, plan=plan)
+                          evidence_root=root, motion_floor_required=motion_floor_required, plan=plan,
+                          review_policy=review_policy)
 
 
-def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, source_parts_dir=None):
+def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, source_parts_dir=None,
+                            advisory=False):
     from src.pipeline.contour_backing import measure_contact_travel, measure_slot_travel, prepare_contour_backing
     from src.studio.vision_schema import VisionReviewRequired
 
+    # Advisory mode only ever activates through the eligibility-checked P4
+    # pending-review policy in run_preview: an over-limit seam is left unbacked
+    # and reported per portrait in review_warnings instead of blocking the
+    # preview. Every other caller keeps the hard gate.
+    if advisory not in (True, False):
+        raise ValueError('advisory must be a boolean')
     rig = out / 'rig'
     renderer = SpineRenderer(rig)
     travel = measure_slot_travel(renderer.sk, spec['duration'], spec['fps'])
@@ -255,11 +365,14 @@ def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, s
     if report['needs_review']:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / 'limit-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
-        pairs = '、'.join(f"{row['rear']} / {row['front']} ({row['required_width_px']} px)"
-                        for row in report['needs_review'])
-        error = VisionReviewRequired('轮廓补底超过本地上限，待调整：' + pairs)
-        error.code = 'CONTOUR_BACKING_LIMIT'
-        raise error
+        if advisory:
+            report['advisory'] = True
+        else:
+            pairs = '、'.join(f"{row['rear']} / {row['front']} ({row['required_width_px']} px)"
+                            for row in report['needs_review'])
+            error = VisionReviewRequired('轮廓补底超过本地上限，待调整：' + pairs)
+            error.code = 'CONTOUR_BACKING_LIMIT'
+            raise error
     if parts == parts_dir:
         return parts_dir, spec, report
     rest = renderer.frame(0)
@@ -274,16 +387,28 @@ def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, s
         build_rig(parts, revised, candidate, preset=preset, gain=gain)
     except VisionReviewRequired as exc:
         report['rejected'] = str(exc)
-        return parts_dir, spec, report
+        raise _contour_rejection(report)
     comparison = _diff(SpineRenderer(candidate).frame(0), rest)
     report['rendered_rest_delta'] = comparison
     if not rest_difference_pass(comparison):
         report['rejected'] = 'rendered_rest_changed'
-        return parts_dir, spec, report
+        raise _contour_rejection(report)
     rig.rename(folder / 'original-rig')
     candidate.rename(rig)
     (out / 'rig-spec/rig-spec.json').write_text(json.dumps(revised, ensure_ascii=False, indent=2))
     return parts, revised, report
+
+
+def _contour_rejection(report):
+    """A rejected contour candidate is a hard failure everywhere: it must block
+    the preview, signoff, lock and export instead of silently rendering the
+    unbacked rig."""
+    from src.studio.vision_schema import VisionReviewRequired
+    error = VisionReviewRequired('轮廓补底被拒收，阻断预览：{}'.format(report['rejected']))
+    error.code = 'CONTOUR_BACKING_REJECTED'
+    error.details = {'contour_backing': {key: report[key]
+                                         for key in ('rejected', 'needs_review', 'patches') if key in report}}
+    return error
 
 
 def _synchronize_exposed_contacts(out, parts_dir, material, spec, baseline):
@@ -330,7 +455,8 @@ def _synchronize_exposed_contacts(out, parts_dir, material, spec, baseline):
 
 
 def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_path=None, cleanup_report=None,
-                   stress_rig_dir=None, evidence_root=None, motion_floor_required=False, plan=None):
+                   stress_rig_dir=None, evidence_root=None, motion_floor_required=False, plan=None,
+                   review_policy=None):
     """Same preview and diagnostics for Canvas and existing source-sliced rigs."""
     out=Path(out_dir).resolve();parts_dir=Path(parts_dir).resolve();rig_dir=Path(rig_dir).resolve()
     material=json.loads((parts_dir/'parts.json').read_text())
@@ -454,7 +580,7 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
                     motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **diagnostics[key]})
         diagnostics['source_sha256'] = material['originalSourceSHA256']
         diagnostics['motion_floor'] = motion_floor
-        diagnostics['review_policy'] = REVIEW_POLICY
+        diagnostics['review_policy'] = review_policy or REVIEW_POLICY
         diagnostics['review_gates'] = review_gates(diagnostics)
         diagnostics['review_warnings'] = review_warnings(diagnostics)
         evidence_files = {'plan': out/'motion-plan.json', 'parts': parts_dir/'parts.json',
@@ -467,7 +593,11 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         }
         if unadjusted_stress is not None:
             diagnostics['unadjusted_exposure_stress'] = unadjusted_stress
-    if rig_spec.get('moduleContract', {}).get('generalRig'):
+    # The full six-gate general-rig verdict is the signoff vocabulary. A P4
+    # pending-review preview deliberately stores no general_rig_gates, so the
+    # server-side signoff/lock/export paths can never consume lenient
+    # preview-time values: they must run their full hard-gate evaluation.
+    if rig_spec.get('moduleContract', {}).get('generalRig') and review_policy != P4_REVIEW_POLICY:
         from src.gates.human_preview import general_rig_review_gates
         diagnostics['general_rig_gates'] = general_rig_review_gates(
             diagnostics, grip_failures=report.get('gripFailures'))
@@ -490,12 +620,25 @@ def main():
     parser.add_argument('--tweaks', type=Path, help='JSON layers/module settings')
     parser.add_argument('--auto-calibrate', action='store_true',
                         help='通用幅度自动校准（仅 general_rig，不写回原 plan）')
+    parser.add_argument('--review-policy', default=None, choices=[P4_REVIEW_POLICY],
+                        help='受限审核策略：p4-pending-review 仅对可信批次内角色开放，超限补底转逐张提示')
     args = parser.parse_args()
-    result = run_preview(args.parts_dir, args.plan, args.out_dir, evidence_root=args.evidence_root,
-                         character=args.character, preset=args.preset, fps=args.fps, gain=args.gain, cleanup=args.cleanup,
-                         tweaks=json.loads(args.tweaks.read_text()) if args.tweaks else None,
-                         motion_floor_required=args.motion_floor, auto_calibrate=args.auto_calibrate)
+    try:
+        result = run_preview(args.parts_dir, args.plan, args.out_dir, evidence_root=args.evidence_root,
+                             character=args.character, preset=args.preset, fps=args.fps, gain=args.gain, cleanup=args.cleanup,
+                             tweaks=json.loads(args.tweaks.read_text()) if args.tweaks else None,
+                             motion_floor_required=args.motion_floor, auto_calibrate=args.auto_calibrate,
+                             review_policy=args.review_policy)
+    except P4HardGateFailure as failure:
+        print(json.dumps({'status': 'failed', 'reason': 'P4HardGateFailure',
+                          'review_gates': failure.diagnostics.get('review_gates')}, ensure_ascii=False))
+        sys.exit(1)
     print(json.dumps({key: result[key] for key in ('character', 'files_complete', 'frame_count', 'loop_seam_max_diff')}, ensure_ascii=False))
+    if args.review_policy == P4_REVIEW_POLICY:
+        # Shared hard-gate exit logic with the batch producer: a P4 preview
+        # whose two hard gates cannot be verified is a failure, not a report.
+        from src.gates.p4_batch import p4_cli_exit_code
+        sys.exit(p4_cli_exit_code(result))
 
 
 if __name__ == '__main__': main()
