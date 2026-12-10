@@ -1,0 +1,14 @@
+{
+  "source": "Issue #8 pilot 12 original-pixel ink_fx layer from the source PSD and exclusive source ownership",
+  "source_image_sha256": "7bddc268c75b1ff10205ba9e4cd62163a9b22cb5b563593e56b05e01fe37b189",
+  "layer_sha256": "18e3cdd47eb3ffed731c7e52584ba6ab2d7d5a60b741f5fc729be1df4dc1495f",
+  "crop_bbox_exclusive": [
+    1032,
+    1615,
+    1120,
+    1720
+  ],
+  "fixture_sha256": "ed7fe91d6fa2ccc0368bb4c22218365d42816cd66b37aaae6f5b5510bde3d495",
+  "mask": "Embedded PNG alpha, unchanged at native resolution",
+  "purpose": "Regression of the ink coverage across all 240 frames beside the grip"
+}

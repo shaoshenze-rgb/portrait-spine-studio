@@ -5,6 +5,12 @@ const stageChecks = {
   files_complete: '文件完整', loop_seam: '8 秒无缝循环',
   original_coverage: '原图完整覆盖', rigid_no_stretch: '刚体无变形',
 };
+const partClasses = {hardware:'硬件', regular:'常规部件', soft:'软组织', effect:'特效'};
+const generalChecks = {
+  original_rest:'静帧保留原画', independent_motion:'存在独立动作',
+  no_gaps:'全程无透明洞或裂缝', no_deformation:'硬件和常规部件保形',
+  one_object_per_part:'部件独立且无碎片', no_visible_effect_cut:'画面内无特效切口',
+};
 const core = new Set(['torso', 'body', 'pelvis', 'head', 'face']);
 const lower = new Set(['leg', 'upper_leg', 'lower_leg', 'foot']);
 const props = new Set(['weapon', 'prop']);
@@ -133,6 +139,18 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     if (mode === 'motion') {
       copy.append(element('small', '', description(row)));
       if (row.driver_module !== row.module) copy.append(element('small', '', '与持握部位联动'));
+      if (row.part_class) {
+        const select = element('select');
+        select.dataset.localControl = '';
+        select.setAttribute('aria-label', row.label + '分类');
+        for (const [value, text] of Object.entries(partClasses)) {
+          const option = element('option', '', text); option.value = value; select.append(option);
+        }
+        select.dataset.partClass = row.module;
+        select.value = currentClass(row);
+        select.onchange = () => savePartClass(row, select.value);
+        copy.append(select);
+      }
     }
     const actions = element('div', 'cw-move-buttons');
     const eye = element('button', 'cw-icon'); eye.type = 'button'; eye.dataset.eye = row.name; eye.dataset.localControl = '';
@@ -207,12 +225,15 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     get('canvasMotionFloor').hidden = !job.motion_floor_required && !motion;
     get('canvasMotionFloor').replaceChildren(...motionFloorLines(motion, job.human_preview)
       .map(line => element('li', '', line)));
-    const reviewChecks = job.human_preview ? { original_rest: '静帧保留原画', independent_motion: '至少两个独立运动组' } : stageChecks;
-    const results = job.human_preview?.gates || job.canvas_checks;
+    const general = job.canvas_diagnostics?.general_rig_gates;
+    const reviewChecks = general ? generalChecks
+      : job.human_preview ? { original_rest: '静帧保留原画', independent_motion: '至少两个独立运动组' } : stageChecks;
+    const results = job.human_preview?.gates || general || job.canvas_checks;
     for (const listId of ['canvasHardChecks', 'canvasReviewChecks']) {
       get(listId).replaceChildren(...Object.entries(reviewChecks).map(([key, text]) => {
         const pass = results?.[key];
-        return element('li', pass ? '' : 'cw-check-fail', (pass ? '✓ ' : '！') + text);
+        const prefix = pass === null ? '待复核 · ' : pass ? '✓ ' : '！';
+        return element('li', pass === false ? 'cw-check-fail' : '', prefix + text);
       }));
     }
     const warnings = [...(job.canvas_diagnostics?.cleanup?.warnings ?? []), ...(job.canvas_diagnostics?.exposure_stress?.warnings ?? [])];
@@ -331,6 +352,30 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     if (!selection.isCurrent() || next.job_id !== target.job_id || job !== target) return null;
     await onJob(next);
     return next;
+  }
+
+  function currentClass(row) {
+    const feedback = job.part_class_feedback?.[row.module];
+    return feedback?.rig_version === job.rig_version ? feedback.corrected : row.part_class;
+  }
+
+  async function savePartClass(row, value) {
+    if (isLocked()) return;
+    const target = job, selection = captureSelection(target.job_id);
+    busy = true; drawActionState();
+    try {
+      const next = await post('part-classification', {module:row.module, part_class:value}, target, selection);
+      if (next) message('分类已记录。打回时会附上这次修正。');
+    } catch (error) {
+      if (selection.isCurrent()) message(error.message);
+    } finally {
+      if (selection.isCurrent()) {
+        for (const select of get('canvasLayerRows').querySelectorAll('[data-part-class]')) {
+          if (select.dataset.partClass === row.module) select.value = currentClass(row);
+        }
+      }
+      busy = false; drawActionState();
+    }
   }
 
   async function save(signAfter = false) {

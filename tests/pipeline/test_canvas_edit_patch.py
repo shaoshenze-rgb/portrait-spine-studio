@@ -11,6 +11,7 @@ from PIL import Image
 from src.pipeline.canvas_edit_patch import (
     clean_open_air_halo,
     compose_canvas_edit_patch,
+    estimate_edit_foreground_alpha,
     plan_occluded_edit_crop,
 )
 from src.pipeline.canvas_layer_cleanup import check_material_source_policy
@@ -42,6 +43,39 @@ def _paint_textured_body(h: int, w: int) -> np.ndarray:
 
 
 class CanvasEditPatchTests(unittest.TestCase):
+    def test_enclosed_checkerboard_requires_matching_exterior_and_orthogonal_steps(self):
+        size = 192
+        original = np.zeros((size, size, 4), np.uint8)
+        original[32:160, 32:160] = [60, 90, 130, 255]
+        occluded = np.zeros((size, size), bool)
+        occluded[44:148, 44:148] = True
+        enclosed = np.s_[64:88, 64:88]
+        checker = _make_checkerboard(24, 24, tile=4)
+        for variant, exterior, patch, expected in (
+            ("checker", _make_checkerboard(size, size), checker, 0),
+            ("white", _make_checkerboard(size, size), 255, 255),
+            ("gray", _make_checkerboard(size, size), 202, 255),
+            ("gradient", _make_checkerboard(size, size), np.linspace(202, 246, 24)[None, :, None], 255),
+            ("stripes", _make_checkerboard(size, size), checker[:1], 255),
+            ("solid exterior", np.full((size, size, 3), 224, np.uint8), checker, 255),
+        ):
+            with self.subTest(variant=variant):
+                edit = np.full_like(original, 255)
+                edit[..., :3] = exterior
+                edit[32:160, 32:160] = original[32:160, 32:160]
+                edit[enclosed][..., :3] = patch
+                # A second checkerboard stays opaque outside the allowed edit area.
+                edit[116:140, 116:140, :3] = checker
+                mask = occluded.copy()
+                mask[116:140, 116:140] = False
+                alpha, meta = estimate_edit_foreground_alpha(edit, original, original, mask)
+                np.testing.assert_array_equal(alpha[enclosed], expected)
+                np.testing.assert_array_equal(alpha[116:140, 116:140], 255)
+                expected_source = ("exterior_solid_strip" if variant == "solid exterior"
+                                   else "exterior_checkerboard_strip")
+                self.assertEqual(meta["alpha_source"], expected_source)
+                self.assertEqual(meta.get("stripped_interior_checkerboard_px", 0), 576 if expected == 0 else 0)
+
     def test_opaque_checkerboard_edit_strips_bg_and_fills_occluded_backing_losslessly(self):
         h, w = 320, 320
         full_body = _paint_textured_body(h, w)

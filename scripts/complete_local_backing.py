@@ -42,7 +42,7 @@ def inspect_backing_candidate(renderer, parts_dir, spec, plan, root, expected, p
               'exposure_stress': pressure,
               'motion_floor': inspect_motion_floor(renderer.spine_path, spec, material, plan,
                                                   evidence_root=root, parts_root=parts_dir),
-              'cleanup': inspect_canvas_parts_warnings(parts_dir, evidence_root=root)}
+              'cleanup': inspect_canvas_parts_warnings(parts_dir, evidence_root=root, plan=plan)}
     report['dynamic_silhouette_ghost'], _ = inspect_dynamic_silhouette_ghost(renderer, parts_dir, material, modules, times)
     warnings = {warning['code'] for warning in report['cleanup']['warnings']}
     floor = report['motion_floor']

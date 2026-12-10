@@ -168,11 +168,15 @@ class Skeleton:
             if b.parent is not None:
                 self.children[b.parent.name].append(b)
         self.deform: Dict[Tuple[str, str], np.ndarray] = {}
+        self.slot_alpha: Dict[str, float] = {}
+        self.slot_rgb: Dict[str, np.ndarray] = {}
 
     def setup_pose(self) -> None:
         for b in self.bones:
             b.setup()
         self.deform = {}
+        self.slot_alpha = {}
+        self.slot_rgb = {}
 
     def apply(self, anim_name: str, t: float, gain: float = 1.0) -> None:
         """Apply setup pose + animation at time t (optionally scaling offsets by gain for stress tests)."""
@@ -202,6 +206,18 @@ class Skeleton:
                     b.shearY = float(sd.get("shearY", 0.0)) + gain * y
                 else:
                     raise ValueError(f"Unsupported bone timeline {kind!r}")
+        for slot, timelines in anim.get("slots", {}).items():
+            if timelines.get("alpha"):
+                value = _sample(timelines["alpha"], t, ["value"], [1.0])[0]
+                self.slot_alpha[slot] = min(1.0, max(0.0, 1.0 + gain * (value - 1.0)))
+            if timelines.get("rgb"):
+                keys = [
+                    {**key, **{channel: int(key["color"][i:i + 2], 16) / 255
+                               for channel, i in zip("rgb", (0, 2, 4))}}
+                    for key in timelines["rgb"]
+                ]
+                rgb = np.asarray(_sample(keys, t, ("r", "g", "b"), (1.0, 1.0, 1.0)))
+                self.slot_rgb[slot] = np.clip(1.0 + gain * (rgb - 1.0), 0.0, 1.0)
         for _skin_name, slots in anim.get("attachments", {}).items():
             for slot, atts in slots.items():
                 for att, tls in atts.items():

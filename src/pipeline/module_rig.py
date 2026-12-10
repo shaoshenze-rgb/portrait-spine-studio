@@ -110,6 +110,33 @@ def _bone(mid: str) -> str:
     return "module_" + mid
 
 
+def soft_parent_chain_bone(modules: dict, mid, pivot_px, *, chain_pts_px):
+    """Resolve the deterministic driver parent for a soft module on a soft chain.
+
+    `modules` maps module id -> contract module. `chain_pts_px` maps module id
+    -> resampled chain joint rows in canvas pixel coordinates (count+1 rows);
+    the caller supplies them after smoothing because the skeleton builder
+    resamples the exact same joints. Returns the plain driver bone name for
+    rigid/static parents and the nearest parent chain link bone otherwise.
+    """
+    parent = modules[mid].get("parent")
+    if parent is None:
+        return "root"
+    if modules[parent].get("motion_type") != "soft" or modules[mid].get("motion_type") != "soft":
+        return _bone(parent)
+    joints = chain_pts_px.get(parent)
+    if joints is None or len(joints) < 2:
+        raise VisionReviewRequired("软链父级缺少可解析的链关节。")
+    import numpy as _np
+    target = _np.asarray(pivot_px, dtype=float)
+    distance = ((joints - target) ** 2).sum(axis=1)
+    index = int(distance.argmin())
+    count = len(joints) - 1
+    if index == 0:
+        return _bone(parent)
+    return "bend_" + parent + str(min(index, count))
+
+
 def _topological(modules: list) -> list:
     by_id = {m["id"]: m for m in modules}
     result, visited = [], set()
@@ -186,6 +213,7 @@ def _validate_rig_mask_placement(
     body_h: float,
     hidden_joint_support: Optional[dict] = None,
     hidden_attachment_support: Optional[dict] = None,
+    pose_type: Optional[str] = None,
 ) -> None:
     tol = _placement_tol(body_h)
     soft_tol = 2
@@ -206,6 +234,27 @@ def _validate_rig_mask_placement(
                 "模块 %s 的 pivot 落在可见掩码外 %.4fpx（像素坐标 [%.2f, %.2f]），容差 %dpx。"
                 % (mid, true_d, x, y, tol)
             )
+        # Airborne lower-body pivot guardrail (22nd portrait regression
+        # 2026-12-10): legs that hang free rotate around the hip junction —
+        # never around the feet. A pivot snapped into the bottom half of the
+        # leg mask pins the ankles in mid-air and flings the hips with growing
+        # amplitude. Grounded legs are anchored at the feet on purpose and are
+        # not affected by this check.
+        if (pose_type == 'airborne'
+                and module.get("role") in ("lower_body", "leg", "upper_leg")
+                and module.get("motion_type") != "static"
+                and module.get("parent") in ("torso", "body", "pelvis")):
+            ys_mask = np.nonzero(mask.any(axis=1))[0]
+            if ys_mask.size:
+                y_span_min, y_span_max = float(ys_mask.min()), float(ys_mask.max())
+                y_midline = y_span_min + (y_span_max - y_span_min) * 0.5
+                if y > y_midline:
+                    raise VisionReviewRequired(
+                        "凌空姿态的下肢模块 %s 的 pivot（像素 y=%.1f）落在腿部可见掩码下半段"
+                        "（掩码纵向 [%.0f..%.0f]，中线 %.1f）——旋转轴必须在胯部交界侧，"
+                        "不能落在脚踝区，否则放大摆幅会变成脚钉在空中、胯部甩动。"
+                        % (mid, y, y_span_min, y_span_max, y_midline)
+                    )
         if module.get("motion_type") == "soft":
             for idx, pt in enumerate(module.get("centerline") or []):
                 cx, cy = px_point(pt, "模块 %s 的 centerline[%s]" % (mid, idx))
@@ -458,13 +507,26 @@ def build_module_specs(image_path: Union[str, Path], *, character: str,
         hidden_joint_support[conn['id']]=validate_hidden_joint_region(
             mod_masks[conn['a']],targets,point(conn['point']),source_alpha)
     _validate_rig_mask_placement(modules, contract.get("connections") or [], mod_masks, w, h, body_h,
-                                 hidden_joint_support=hidden_joint_support)
+                                 hidden_joint_support=hidden_joint_support,
+                                 pose_type=contract.get("pose_type"))
     bones = [{"name":"root", "parent":None, "pos":[w/2.0,float(h)], "role":"root"}]
     chains, skin, parts, projection_modules, ik, centerline_warnings = {}, {}, [], [], [], []
+    chain_pts_px = {}
+    module_index = {row["id"]: row for row in modules}
+    for row in modules:
+        if row["motion_type"] == "soft":
+            row_pts = [point(q) for q in row["centerline"]]
+            row_pts, _kink = smooth_sharp_centerline(row_pts)
+            from .build_rig import resample_polyline
+            chain_pts_px[row["id"]] = resample_polyline(row_pts, len(row_pts) - 1)
     for m in modules:
         mid, driver = m["id"], _bone(m["id"])
         pos = point(m["pivot"])
-        bones.append({"name":driver, "parent":_bone(m["parent"]) if m["parent"] else "root",
+        if m["parent"]:
+            parent_bone = soft_parent_chain_bone(module_index, mid, pos, chain_pts_px=chain_pts_px)
+        else:
+            parent_bone = "root"
+        bones.append({"name":driver, "parent":parent_bone,
                       "pos":pos, "role":m["role"], "label":mid})
         soft_bones = []
         if m["motion_type"] == "soft":
@@ -678,7 +740,27 @@ def validate_expanded_soft_chains(contract: dict, parent_of: dict) -> None:
         _validate_soft_bone_graph(module, parent_of, require_present=True)
 
 
-def _validate_typed_motion(module: dict, by_id: dict) -> None:
+def integrated_sway_weapons(contract):
+    """Find the general-rig rigid grip groups eligible for local sway."""
+    from src.studio.module_contract import is_integrated_grip_host
+
+    if not contract.get('generalRig'):
+        return set()
+    modules = {row['id']: row for row in contract['modules']}
+    eligible = set()
+    for row in contract.get('contacts', []):
+        if row.get('type') != 'grip':
+            continue
+        parent = modules.get(row['a']['module'], {})
+        weapon = modules.get(row['b']['module'], {})
+        if (is_integrated_grip_host(parent.get('role'), parent.get('motionProfile'))
+                and weapon.get('parent') == parent['id'] and weapon.get('role') == 'weapon'
+                and weapon.get('shape') == 'rigid' and weapon.get('motionProfile') == 'sway'):
+            eligible.add(weapon['id'])
+    return eligible
+
+
+def _validate_typed_motion(module: dict, by_id: dict, *, integrated_sway=False, general_rig=False) -> None:
     role, shape, profile = module.get("role"), module.get("shape"), module.get("motionProfile")
     motion_field = module.get("motion")
     if motion_field not in ("required", "static"):
@@ -687,7 +769,10 @@ def _validate_typed_motion(module: dict, by_id: dict) -> None:
     if locked and motion_field != "required":
         raise VisionReviewRequired("lockedRoot模块的motion必须是required。")
     if locked:
-        if role != "effect_group" or shape != "soft" or profile != "soft_bend" or not module.get("parent"):
+        shape_preserved_effect = (general_rig and shape == "rigid" and module.get("partClass") == "effect"
+                                  and not module.get("softBones"))
+        if (role != "effect_group" or (shape != "soft" and not shape_preserved_effect)
+                or profile != "soft_bend" or not module.get("parent")):
             raise VisionReviewRequired("lockedRoot仅用于挂在活动宿主下的effect_group软链。")
         cur = module.get("parent")
         active = False
@@ -705,8 +790,13 @@ def _validate_typed_motion(module: dict, by_id: dict) -> None:
         raise VisionReviewRequired("effect_group软链必须lockedRoot。")
     if role == "armor" and (shape != "rigid" or profile not in ("sway", "follow")):
         raise VisionReviewRequired("护甲必须是rigid且motion为sway或follow。")
-    if role == "weapon" and (shape != "rigid" or profile != "follow"):
+    if role == "weapon" and (shape != "rigid" or (profile != "follow" and not integrated_sway)):
         raise VisionReviewRequired("武器必须是rigid且motion为follow。")
+
+
+def _planted_point_ok(value) -> bool:
+    return (isinstance(value, (list, tuple)) and len(value) == 2
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in value))
 
 
 def validate_module_rig_spec(rig: dict) -> None:
@@ -716,19 +806,34 @@ def validate_module_rig_spec(rig: dict) -> None:
     if rig.get("motion"):
         raise VisionReviewRequired("V2只使用通用类型动作，旧逐骨曲线需要重新规划。")
     bones = {b["name"]:b for b in rig.get("bones",[])}
+    ik_bone_names = {b for c in rig.get("ik", []) for b in list(c.get("bones", [])) + [c.get("target")]}
     for b in bones.values():
         if any(k in b for k in ("scale","scaleX","scaleY","shearX","shearY")):
             raise VisionReviewRequired("V2模块骨骼禁止缩放和剪切。")
     for c in rig.get("ik",[]):
         if c.get("stretch") or c.get("compress") or c.get("softness") or c.get("mix",1)!=1:
             raise VisionReviewRequired("硬模块IK不得伸缩或软混合。")
+    by_id = {m["id"]: m for m in contract["modules"]}
+    permitted_sway = integrated_sway_weapons(contract)
+    general_rig = bool(contract.get("generalRig"))
     for module in contract["modules"]:
         driver = module["bone"]
         if driver not in bones:
             raise VisionReviewRequired("模块驱动骨缺失。")
-        expected_parent = _bone(module["parent"]) if module.get("parent") else "root"
-        if bones[driver].get("parent") != expected_parent:
-            raise VisionReviewRequired("模块父级被旧骨编辑改写，需要重规划。")
+        actual_parent = bones[driver].get("parent")
+        parent_module = by_id.get(module.get("parent")) if module.get("parent") else None
+        locked_effect = (module.get("role") == "effect_group" or module.get("partClass") == "effect") \
+            and module.get("lockedRoot") is True and module.get("motionProfile") == "soft_bend" and general_rig
+        chain_rider = module.get("shape") == "soft" or locked_effect
+        if parent_module is not None and parent_module.get("shape") == "soft" and chain_rider:
+            parent_links = list(parent_module.get("softBones") or [])
+            if actual_parent != _bone(module["parent"]) and actual_parent not in parent_links:
+                raise VisionReviewRequired("软链子模块父骨被改写，需要重规划。")
+        else:
+            expected_parent = _bone(module["parent"]) if module.get("parent") else "root"
+            if actual_parent != expected_parent:
+                raise VisionReviewRequired("模块父级被旧骨编辑改写，需要重规划。")
+        skin_planted = []
         for piece in module["pieces"]:
             spec = rig.get("skin",{}).get(piece)
             if not spec or spec.get("module_id")!=module["id"]:
@@ -736,16 +841,47 @@ def validate_module_rig_spec(rig: dict) -> None:
             if spec.get("contact_overrides") or spec.get("contacts"):
                 raise VisionReviewRequired("V2禁止按接近距离跨模块混权。")
             if module["shape"]=="rigid":
+                planted = spec.get("type") == "mesh" and spec.get("recipe") == "planted"
+                if planted:
+                    if module["id"] not in permitted_sway:
+                        raise VisionReviewRequired("钉尖接地仅用于获准摆动的握持武器。")
+                    plant_bone = spec.get("plant_bone")
+                    plant_row = bones.get(plant_bone)
+                    if not isinstance(plant_bone, str) or plant_bone == "root" or plant_row is None or plant_row.get("parent") != "root":
+                        raise VisionReviewRequired("钉尖接地的尖端骨必须是挂在root下的静态骨。")
+                    if plant_bone in {m2["bone"] for m2 in by_id.values()} or plant_bone in ik_bone_names:
+                        raise VisionReviewRequired("钉尖接地的尖端骨不能是模块驱动骨或IK骨。")
+                    pivot = spec.get("pivot"); tip = spec.get("tip")
+                    if not (_planted_point_ok(pivot) and _planted_point_ok(tip)):
+                        raise VisionReviewRequired("钉尖接地需要明确的握点与尖端坐标。")
                 if not (spec.get("bone")==driver and (spec.get("type")=="region"
-                        or spec.get("type")=="mesh" and spec.get("recipe")=="rigid")):
+                        or spec.get("type")=="mesh" and spec.get("recipe") in ("rigid", "planted"))):
                     raise VisionReviewRequired("硬模块必须统一单驱动保形。")
+                if planted:
+                    skin_planted.append((piece, spec))
             else:
                 chain = rig.get("chains",{}).get(spec.get("chain"),{})
                 if spec.get("type")!="mesh" or spec.get("recipe")!="chain" or chain.get("parent")!=driver:
                     raise VisionReviewRequired("软模块只能使用本模块的受限链。")
+        if skin_planted:
+            declared_bone = module.get("plantBone")
+            declared_tip = module.get("plantTip")
+            declared_parts = module.get("plantedParts")
+            bones_used = {spec["plant_bone"] for _, spec in skin_planted}
+            if declared_bone not in bones_used or len(bones_used) != 1:
+                raise VisionReviewRequired("钉尖接地声明的plantBone必须与子件蒙皮一致且唯一。")
+            if not (_planted_point_ok(declared_tip) and all(
+                    len(spec["tip"]) == 2 and all(abs(float(spec["tip"][i]) - float(declared_tip[i])) <= 0.5 for i in range(2))
+                    for _, spec in skin_planted)):
+                raise VisionReviewRequired("钉尖接地声明的plantTip必须与子件蒙皮一致。")
+            if sorted(declared_parts or []) != sorted(piece for piece, _ in skin_planted):
+                raise VisionReviewRequired("钉尖接地的plantedParts必须与实际planted子件一致。")
+        elif module.get("plantBone") or module.get("plantTip") or module.get("plantedParts"):
+            raise VisionReviewRequired("没有planted子件的模块不得声明plantBone/plantTip/plantedParts。")
         if module["shape"]=="soft":
             _validate_soft_bones(module, rig, bones)
-        _validate_typed_motion(module, {m["id"]: m for m in contract["modules"]})
+        _validate_typed_motion(module, by_id, integrated_sway=module["id"] in permitted_sway,
+                               general_rig=general_rig)
 
 
 def _motion_family(role: str) -> str:
@@ -818,13 +954,38 @@ def canvas_motion_policy(plan, tweaks=None):
                 raise ValueError('部件摆幅必须在 0%–150% 之间。')
         elif 'motion_scale' in change:
             value = change['motion_scale']
-            if type(value) not in (float, int) or not 0 <= value <= 1.5:
-                raise ValueError('motion_scale必须在0..1.5。')
-            value = min(1.5, value / defaults[module_id]) if defaults[module_id] else 0.
+            if type(value) not in (float, int) or not 0 <= value <= 2.0:
+                raise ValueError('motion_scale必须在0..2.0。')
+            value = min(2.0, value / defaults[module_id]) if defaults[module_id] else 0.
         else:
             continue
         requested[module_id] = value
-    return requested, {mid: min(1.5, ratio * overall) for mid, ratio in requested.items()}
+    return requested, {mid: min(2.0, ratio * overall) for mid, ratio in requested.items()}
+
+
+def articulated_grounded_hosts(contract, *, pose_type):
+    """Return active torso modules that explicitly drive two independent planted legs."""
+    if pose_type != 'grounded' or not contract.get('generalRig'):
+        return set()
+    modules = {module['id']: module for module in contract['modules']}
+    chains = {}
+    for contact in contract.get('contacts', []):
+        chain = contact.get('chain', [])
+        if contact.get('type') != 'foot' or len(chain) != 2:
+            continue
+        lower = modules.get(contact['a']['module'], {})
+        upper = modules.get(lower.get('parent'), {})
+        foot = modules.get(contact['b']['module'], {})
+        if (upper.get('role') != 'upper_leg' or lower.get('role') != 'lower_leg'
+                or chain != [upper.get('bone'), lower.get('bone')]
+                or foot.get('role') != 'foot' or foot.get('motionProfile') != 'static'
+                or foot.get('parent') is not None):
+            continue
+        host = modules.get(upper.get('parent'), {})
+        if host.get('role') == 'torso' and host.get('motionProfile') == 'breath':
+            chains.setdefault(host['id'], set()).add((upper['id'], foot['id']))
+    return {name for name, pairs in chains.items()
+            if len({pair[0] for pair in pairs}) == len({pair[1] for pair in pairs}) == 2}
 
 
 def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dict:
@@ -854,6 +1015,8 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
             out.append((amp * factor, harmonic, phase(lag, harmonic)))
         return out
     modules = list(rig["moduleContract"]["modules"])
+    sway_weapons = integrated_sway_weapons(rig["moduleContract"])
+    articulated_hosts = articulated_grounded_hosts(rig["moduleContract"], pose_type=rig.get("pose_type"))
     signs, slots = _assign_lateral_signs(modules)
     torso_mod = next((m for m in modules if m.get("parent") is None and _motion_family(m.get("role") or "") == "torso"), None)
     if torso_mod is None:
@@ -861,6 +1024,18 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
     motion = {}
     for m in modules:
         bn, role, profile = m["bone"], m["role"], m["motionProfile"]
+        if rig["moduleContract"].get("generalRig") and profile != "static":
+            if m.get("partClass") == "effect":
+                axes = m.get("effectScaleAxes", [])
+                if axes:
+                    # Cosine pulse from 1 to 1.016, pivoted at the source frame edge.
+                    motion[bn] = {axis: [(0.008, 2, math.pi / 2)] for axis in axes}
+                elif m.get("effectDriftMarginPx", 0) > 2:
+                    motion[bn] = {"tx": terms((1.6, 1, .35)), "ty": terms((2.4, 1, .20))}
+                continue
+            if role == "pet" and m.get("parent") is None:
+                motion[bn] = {"ty": terms((1.6, 3, .65))}
+                continue
         if profile in ("static", "follow") or bn in ik_bones:
             continue
         family = _motion_family(role)
@@ -878,10 +1053,20 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
         else:
             target = ROLE_SWAY_DEG.get(role, .30)
             amp = max(target * min(1.0, scale), ROLE_SWAY_FLOOR_DEG.get(role, .30))
+        if m['id'] in articulated_hosts:
+            # Peak-to-peak reference-normalized range for standing weight shift.
+            motion[bn] = {
+                "tx": [(body_h * .0065, 1, phase(.16))],
+                "ty": [(body_h * .0032, 2, phase(.28, 2))],
+            }
+            continue
         if bn in anchored_ancestors:
             if m.get("parent") is None:
-                ty_amp = min(1.85 * factor, 0.012 * body_h)
-                motion[bn] = {"ty": [(-ty_amp, 3, math.pi / 2)]}
+                if rig["moduleContract"].get("generalRig") and rig.get("pose_type") == "grounded":
+                    motion[bn] = {"rotate": terms((.15, 3, 0.0))}
+                else:
+                    ty_amp = min(1.85 * factor, 0.012 * body_h)
+                    motion[bn] = {"ty": [(-ty_amp, 3, math.pi / 2)]}
             continue
         is_grounded = rig.get("pose_type") == "grounded"
         if family == "torso" and profile == "breath" and m.get("parent") is not None:
@@ -917,6 +1102,12 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
                 "tx": terms((sign * 6.5, 1, lag + 0.12), (-sign * 3.0, 3, lag + 0.25)),
                 "ty": terms((9.5, 2, lag + 0.10), (4.0, 3, lag + 0.28)),
             }
+            continue
+        if m["id"] in sway_weapons:
+            motion[bn] = {"rotate": [(1.45, 2, 0.)]}
+            continue
+        if family == "head" and rig["moduleContract"].get("generalRig"):
+            motion[bn] = {"rotate": [(1.55, 2, 0.)]}
             continue
         if family == "head":
             motion[bn] = {
@@ -962,12 +1153,26 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
                 chain_k2, chain_k4 = 0.24, 0.10
                 chain_delay = 0.26
             links = list(m.get("softBones") or [])
-            if locked:
+            if links and not locked:
+                # Chain-rigged soft cloth: the whole-body sway must originate
+                # from the bend chain, not from a rigid rotation of the module
+                # bone. A rigid frame rotation shears the cloth against the body
+                # at contact/overlap zones and tears transparent cracks along
+                # seams (the contact strip is friction-locked to the body in
+                # reality). The module bone stays still; its sway amplitude is
+                # folded into the root chain link instead so total liveliness
+                # is preserved.
+                pass
+            elif locked:
                 motion[bn] = {"rotate": terms((sign * amp, 3, lag))}
             else:
                 motion[bn] = {"rotate": terms((sign * k3, 3, lag), (k2_sign * k2amp, 2, lag + 0.16))}
             for i, soft_bone in enumerate(links):
                 link_amp = soft_bend_deg_for_link(i, locked_root=locked, scale=scale)
+                if i == 0 and not locked:
+                    # Fold the suppressed module-level sway into the root link so
+                    # the cloth keeps its overall swing without rigid shear.
+                    link_amp = min(link_amp + amp * 0.45, 6.0)
                 delay = chain_delay + 0.02 * (i % 2)
                 link_lag = lag + delay * (i + 1)
                 if locked and i == 0:
@@ -986,11 +1191,11 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
     canvas_ratios = rig.get('canvas_motion_ratios', {})
     for m in modules:
         factor = float(m.get('motion_scale', 1.0))
-        if not math.isfinite(factor) or not 0 <= factor <= 1.5:
-            raise VisionReviewRequired('motion_scale必须在0..1.5。')
+        if not math.isfinite(factor) or not 0 <= factor <= 2.0:
+            raise VisionReviewRequired('motion_scale必须在0..2.0。')
         final = canvas_ratios.get(m['id'], 1.)
-        if not math.isfinite(final) or not 0 <= final <= 1.5:
-            raise VisionReviewRequired('Canvas生效摆幅必须在0..1.5倍默认动作。')
+        if not math.isfinite(final) or not 0 <= final <= 2.0:
+            raise VisionReviewRequired('Canvas生效摆幅必须在0..2.0倍默认动作。')
         for bone in [m['bone']] + list(m.get('softBones') or []):
             for key, values in motion.get(bone, {}).items():
                 motion[bone][key] = [(a*factor*final, harmonic, phase) for a,harmonic,phase in values]
@@ -1001,11 +1206,50 @@ def preflight_module_motion(skeleton: dict, rig: dict, *, duration: float) -> di
     from src.render.spine_runtime import Skeleton
     sk = Skeleton(skeleton)
     max_error = 0.0
-    if not sk.ik:
+    contract = rig.get("moduleContract", {})
+    planted, legs = set(), set()
+    if contract.get("generalRig") and rig.get("pose_type") == "grounded":
+        anchored = {bone for constraint in sk.ik for bone in constraint["bones"]}
+        targets = {constraint["target"] for constraint in sk.ik}
+        for module in contract["modules"]:
+            role, bone = module["role"], module["bone"]
+            if role not in ("upper_leg", "lower_leg", "leg", "foot", "lower_body"):
+                continue
+            if (role == "lower_body" and module["motionProfile"] == "static") or (role == "foot" and bone in targets):
+                planted.add(bone)
+            elif bone in anchored and role in ("upper_leg", "lower_leg", "leg"):
+                legs.add(bone)
+            else:
+                error = VisionReviewRequired("站地腿部缺少固定足锚：" + module["id"])
+                error.code = "GROUNDED_LEG_UNANCHORED"
+                raise error
+    if not (sk.ik or planted):
         return {"sampleCount":0, "rigidAnchorMaxDriftPx":0.0, "stretchAllowed":False}
+    sk.apply("idle", 0.)
+    fixed_world = {name: sk.by_name[name].matrix().copy() for name in planted}
+    articulated = articulated_grounded_hosts(contract, pose_type=rig.get("pose_type"))
+    articulated_bones = {m["bone"] for m in contract.get("modules", []) if m["id"] in articulated}
+    articulated_chains = {bone for constraint in sk.ik
+                          if sk.by_name[constraint["bones"][0]].parent is not None
+                          and sk.by_name[constraint["bones"][0]].parent.name in articulated_bones
+                          for bone in constraint["bones"]}
+    rest_angle = {name: math.atan2(sk.by_name[name].c, sk.by_name[name].a) for name in legs}
     times = np.linspace(0.0, duration, 129)
     for time in times:
         sk.apply("idle", float(time))
+        for name, setup in fixed_world.items():
+            if np.max(np.abs(sk.by_name[name].matrix() - setup)) > .01:
+                error = VisionReviewRequired("站地足部或固定下身产生位移：" + name)
+                error.code = "GROUNDED_SUPPORT_DRIFT"
+                raise error
+        for name, setup in rest_angle.items():
+            bone = sk.by_name[name]
+            degrees = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - setup), 360.))
+            limit = 5.8 if name in articulated_chains else 2.
+            if degrees > limit:
+                error = VisionReviewRequired(f"站地腿部转角超过 {limit:g}°：" + name)
+                error.code = "GROUNDED_LEG_ROTATION"
+                raise error
         for constraint in sk.ik:
             target = sk.by_name[constraint["target"]]
             end = sk.by_name[constraint["bones"][-1]].tip_world()

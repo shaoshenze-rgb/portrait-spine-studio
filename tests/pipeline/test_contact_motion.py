@@ -163,6 +163,40 @@ class ContactMotionTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(inspect_contact_motion(result, modules, 1., contacts=contacts)['grip_failures'], [])
 
+    def test_grip_contract_bounds_ancestor_motion_and_keeps_both_hands_linked(self):
+        from src.pipeline.build_rig import _bake_grips_with_hardware_limits, hardware_world_violations
+        from src.studio.vision_schema import VisionReviewRequired
+
+        modules = [module('torso', 'torso', parent=None), module('arm_left', 'upper_arm', 'L'),
+                   module('arm_right', 'upper_arm', 'R'), module('primary', 'forearm', 'L', 'arm_left'),
+                   module('secondary', 'forearm', 'R', 'arm_right'), module('sword', 'weapon', parent='primary')]
+        positions = [(0, 0), (-35, 0), (36, 0), (13, -30), (-9, -23), (20, 3)]
+        contacts = [{'type': role, 'a': {'module': hand}, 'b': {'module': 'sword'}}
+                    for role, hand in (('grip', 'primary'), ('secondary_grip', 'secondary'))]
+        contract = {'generalRig': True, 'modules': modules, 'contacts': contacts}
+        sword = {'sword': {'module': 'sword', 'bone': 'sword', 'world': [[255, -28], [260, -26]]}}
+        skeleton = {'slots': [], 'skins': [{'name': 'default', 'attachments': {}}],
+                    'bones': [dict(name=row['bone'], x=x, y=y, **({'parent': row['parent']} if row['parent'] else {}))
+                              for row, (x, y) in zip(modules, positions)]}
+        for degrees in (2.2, .8):
+            skeleton['animations'] = {'idle': {'bones': {'torso': {
+                'rotate': [{'value': 0.}, {'time': .5, 'value': degrees}, {'time': 1., 'value': 0.}],
+                'translate': [{'x': 0., 'y': 0.}, {'time': .5, 'x': 12., 'y': 0.},
+                              {'time': 1., 'x': 0., 'y': 0.}],
+            }}}}
+            if degrees > 2:
+                with self.assertRaises(VisionReviewRequired) as rejected:
+                    _bake_grips_with_hardware_limits(skeleton, contract, 1., 30, sword)
+                self.assertEqual(rejected.exception.code, 'HARDWARE_WORLD_ROTATION')
+                continue
+            self.assertTrue(any(issue.get('pixels', 0) > 6 for issue in
+                hardware_world_violations(skeleton, contract, 1., 30, sword)))
+            bounded, failures = _bake_grips_with_hardware_limits(skeleton, contract, 1., 30, sword)
+            self.assertFalse(failures)
+            self.assertFalse(hardware_world_violations(bounded, contract, 1., 30, sword))
+            self.assertLess(bounded['animations']['idle']['bones']['torso']['translate'][1]['x'], 12.)
+            self.assertEqual(inspect_contact_motion(bounded, modules, 1., contacts=contacts)['grip_failures'], [])
+
     def test_incomplete_grip_contract_is_rejected_and_audit_fails_closed(self):
         secondary = {'type': 'secondary_grip', 'a': {'module': 'offhand'}, 'b': {'module': 'blade'}}
         with self.assertRaisesRegex(InvalidGripContract, '主握点'):

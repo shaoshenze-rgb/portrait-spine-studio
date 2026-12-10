@@ -198,6 +198,31 @@ def register_edit_to_source(
     return out, metrics
 
 
+def _strip_interior_checkerboard(connected_bg, candidates, luma, luma_p10, luma_p90):
+    import cv2
+
+    tolerance = min(18.0, (luma_p90 - luma_p10) * 0.35)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(candidates.astype(np.uint8), connectivity=8)
+    stripped = 0
+    for label, (x, y, width, height, count) in enumerate(stats[1:], 1):
+        if count < 32:
+            continue
+        box = np.s_[y:y + height, x:x + width]
+        component = labels[box] == label
+        patch = luma[box]
+        low = component & (np.abs(patch - luma_p10) <= tolerance)
+        high = component & (np.abs(patch - luma_p90) <= tolerance)
+        low_count, high_count = int(low.sum()), int(high.sum())
+        if min(low_count, high_count) < .20 * count or low_count + high_count < .75 * count:
+            continue
+        horizontal = (low[:, :-1] & high[:, 1:]) | (high[:, :-1] & low[:, 1:])
+        vertical = (low[:-1, :] & high[1:, :]) | (high[:-1, :] & low[1:, :])
+        if horizontal.sum() >= 4 and vertical.sum() >= 4:
+            connected_bg[box] |= component
+            stripped += int(count)
+    return stripped
+
+
 def estimate_edit_foreground_alpha(
     aligned_edit_rgba: np.ndarray,
     base_layer_rgba: np.ndarray,
@@ -281,6 +306,11 @@ def estimate_edit_foreground_alpha(
     seed_labels = np.unique(labels[seed])
     seed_labels = seed_labels[seed_labels > 0]
     connected_bg = np.isin(labels, seed_labels) if len(seed_labels) > 0 else np.zeros((h, w), dtype=bool)
+
+    if alpha_source == "exterior_checkerboard_strip":
+        interior_bg = bg_candidate & ~connected_bg & occluded_mask
+        bg_meta["stripped_interior_checkerboard_px"] = _strip_interior_checkerboard(
+            connected_bg, interior_bg, full_luma, luma_p10, luma_p90)
 
     fg_mask = valid_warp & (~connected_bg)
     fg_u8 = fg_mask.astype(np.uint8) * 255

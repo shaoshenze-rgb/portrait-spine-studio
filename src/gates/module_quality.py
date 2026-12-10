@@ -37,6 +37,12 @@ LIMITS = {
     'contact_drift_px_at1080': 1.5,
     'grip_relative_linear_deviation': 1e-6,
     'visible_rgba_error': 2,
+    # Planted grounded weapons: the weighted mesh tip must stay pinned to its
+    # rest ground contact, and the grip end must stay rigidly driven by the
+    # sway driver. The pin is intentional, weight-based deformation, so the
+    # single-affine rigid gate does not apply to the planted pieces.
+    'planted_tip_drift_px_at1080': 0.5,
+    'planted_grip_sync_px_at1080': 2.5,
 }
 BODY_ROLES = {'head', 'face', 'body', 'torso', 'chest', 'pelvis', 'hips',
               'arm', 'upper_arm', 'lower_arm', 'forearm', 'hand', 'leg',
@@ -469,6 +475,25 @@ def _actual_skin_influences(renderer: Any, slot: Dict[str,Any], att: Dict[str,An
     return used
 
 
+def _mesh_vertex_weights(att: Dict[str, Any]) -> Dict[int, np.ndarray]:
+    """Per-vertex weight array for every influencing bone index of a weighted mesh."""
+    uvs = att.get('uvs', [])
+    n = len(uvs) // 2 if uvs and not isinstance(uvs[0], (list, tuple)) else len(uvs)
+    data = att.get('vertices', [])
+    weights: Dict[int, np.ndarray] = {}
+    i = 0
+    k = 0
+    while i < len(data) and k < n:
+        count = int(data[i]); i += 1
+        for _ in range(count):
+            bi, weight = int(data[i]), float(data[i + 3]); i += 4
+            if bi not in weights:
+                weights[bi] = np.zeros(n)
+            weights[bi][k] = weight
+        k += 1
+    return weights
+
+
 def locked_root_runtime_error(declaration: Dict[str, Any], by_name: Dict[str, Any]) -> Optional[str]:
     """Return a reason if driver/soft chain is missing or mis-parented in the live skeleton."""
     driver = declaration.get('bone')
@@ -506,6 +531,7 @@ class ModuleQualityAuditor:
         self.hidden_attachments=[]
         self.locked_root_rotations={}
         self.locked_root_invalid=set()
+        self.plant_driver_rest={}
         if not self.applicable:
             return
         try:
@@ -570,6 +596,43 @@ class ModuleQualityAuditor:
                   'rigidMax':{},'softMax':{},'softMaxNormal':{},'motionMax':0.0,'pieceNames':names,
                   'boneReferences':{},'softBoneSingularDeviation':0.0,'softBoneShear':0.0}
             allowed_bones={m.get('bone')}|set(m.get('softBones',[]))
+            planted_parts=sorted(m.get('plantedParts')or[])
+            info['plantedParts']=[name for name in planted_parts if name in names]
+            info['plantLegitimate']=False
+            if planted_parts:
+                plant_bone=m.get('plantBone');plant_tip=m.get('plantTip')
+                if not hasattr(self,'_integrated_sway_ids'):
+                    from src.pipeline.module_rig import integrated_sway_weapons
+                    self._integrated_sway_ids=integrated_sway_weapons(self.contract or {})
+                sway_ok=ident in self._integrated_sway_ids
+                bone_row=self.r.sk.by_name.get(plant_bone)if isinstance(plant_bone,str)else None
+                bone_ok=(bone_row is not None and plant_bone!='root'
+                         and bone_row.parent is not None and bone_row.parent.name=='root')
+                # The plant bone must be genuinely static in every animation: any
+                # keyed transform channel on it means the pin itself moves.
+                if bone_ok:
+                    for anim_row in (self.r.sk.json.get('animations')or{}).values():
+                        tracks=(anim_row.get('bones')or{}).get(plant_bone)or{}
+                        if any(tracks.get(channel)for channel in('translate','rotate','scale','shear','x','y')):
+                            bone_ok=False
+                            break
+                declared=set(planted_parts)
+                if sway_ok and bone_ok and set(info['plantedParts'])==declared:
+                    allowed_bones.add(plant_bone)
+                    info['plantLegitimate']=True
+                    info['plantBone']=plant_bone
+                    tip=np.asarray(plant_tip,dtype=float)if isinstance(plant_tip,(list,tuple))and len(plant_tip)==2 else None
+                    pivot=np.asarray(m.get('pivot'),dtype=float)if isinstance(m.get('pivot'),(list,tuple))and len(m.get('pivot'))==2 else None
+                    info['plantTipCanvas']=tip
+                    info['plantPivotCanvas']=pivot
+                else:
+                    reasons=[]
+                    if not sway_ok:reasons.append('module is not an integrated sway weapon')
+                    if not bone_ok:reasons.append('plant bone is not a static root child')
+                    if set(info['plantedParts'])!=declared:reasons.append('plantedParts missing from module pieces')
+                    self.pending.append('Planted weapon structure invalid ('+', '.join(reasons)+'): '+ident)
+            if planted_parts and m.get('bone') in self.r.sk.by_name:
+                self.plant_driver_rest.setdefault(m['bone'],self.r.sk.by_name[m['bone']].matrix().copy())
             if not m.get('bone'):self.pending.append('Module driver identity missing: '+ident)
             for name in names:
                 if name in seen:raise ValueError('Piece belongs to more than one module: '+str(name))
@@ -591,6 +654,36 @@ class ModuleQualityAuditor:
                                    'referenceSamples':pts,'module':ident,
                                    'uv':uv.copy(),'textureSHA256':hashlib.sha256(memoryview(np.ascontiguousarray(self.r.tex[name]))).hexdigest(),
                                    'declaredMask':self._mask(masks[names.index(name)]) if isinstance(masks,list)and len(masks)==len(names)else owned}
+                if info.get('plantLegitimate'):
+                    plant_bi=self.r.sk.bone_index.get(info['plantBone'])
+                    vertex_weights=_mesh_vertex_weights(att)if att.get('type')=='mesh'else {}
+                    plant_weights=vertex_weights.get(plant_bi)
+                    has_plant_weight=plant_weights is not None and bool((plant_weights>0).any())
+                    is_mesh=att.get('type')=='mesh'and len(att.get('vertices',[]))!=len(att.get('uvs',[]))
+                    if name in info['plantedParts']:
+                        # A planted piece needs a genuinely pinned core: vertices
+                        # carrying plant weight < 0.99 belong to the blend zone
+                        # and legitimately sway with the driver. If a piece only
+                        # has blended weights, nothing in it is anchored, so it
+                        # must not earn the rigid-gate exemption or skip drift
+                        # measurement.
+                        pin_vertices=bool(plant_weights is not None and (plant_weights>=0.99).any())
+                        if is_mesh and has_plant_weight and pin_vertices:
+                            info.setdefault('plantedPieces',[]).append(name)
+                            info.setdefault('plantedPinWeights',{})[name]=plant_weights
+                        else:
+                            info['plantLegitimate']=False
+                            info['plantedPieces']=[]
+                            allowed_bones.discard(info.get('plantBone'))
+                            if is_mesh and has_plant_weight:
+                                self.pending.append('Planted part has no fully pinned (plant weight >= 0.99) vertices: '+name)
+                            else:
+                                self.pending.append('Planted part is not a mesh weighted to the plant bone: '+name)
+                    elif has_plant_weight:
+                        info['plantLegitimate']=False
+                        info['plantedPieces']=[]
+                        allowed_bones.discard(info.get('plantBone'))
+                        self.pending.append('Non-planted part carries plant bone weight: '+name)
                 info['references'].append(vc.copy())
             info['reference']=np.vstack(info['references']);self.modules[ident]=info;self.module_order.append(ident)
         missing_required=[x for x in (required or[])if x not in self.modules]
@@ -658,8 +751,13 @@ class ModuleQualityAuditor:
                 self.errors.append('effect_group soft chain requires lockedRoot: '+ident)
             if role=='armor' and (m.get('shape')!='rigid' or m.get('motionProfile') not in ('sway','follow')):
                 self.errors.append('Armor must be rigid sway or follow: '+ident)
-            if role=='weapon' and (m.get('shape')!='rigid' or m.get('motionProfile')!='follow'):
-                self.errors.append('Weapon must be rigid follow: '+ident)
+            if role=='weapon':
+                if not hasattr(self,'_integrated_sway_ids'):
+                    from src.pipeline.module_rig import integrated_sway_weapons
+                    self._integrated_sway_ids=integrated_sway_weapons(self.contract or {})
+                sway_ok=m.get('motionProfile')=='sway' and ident in self._integrated_sway_ids
+                if m.get('shape')!='rigid' or (m.get('motionProfile')!='follow' and not sway_ok):
+                    self.errors.append('Weapon must be rigid follow: '+ident)
             if m.get('lockedRoot'):
                 cur=m.get('parent'); active=False
                 while cur is not None:
@@ -1207,6 +1305,56 @@ class ModuleQualityAuditor:
             posed[name]=v
             motion_bound=max(motion_bound,float(np.linalg.norm(v-p['reference'],axis=1).max(initial=0)))
         for ident,info in self.modules.items():
+            if info.get('plantedPieces'):
+                if 'plantedTipIdx' not in info:
+                    scale_z=max(1.0,float(self.body_height_px or 1080)/1080.0)
+                    pivot=info.get('plantPivotCanvas')
+                    info['plantedTipIdx']={}
+                    info['plantedGripIdx']={}
+                    for pname in info['plantedPieces']:
+                        ref=self.pieces[pname]['reference']
+                        # Every fully pinned vertex (plant weight >= 0.99) is the
+                        # anchor set: measuring all of them makes the declared
+                        # plantTip unable to carve the anchor down to an empty or
+                        # shifted subset. Blend-zone vertices legitimately sway
+                        # with the upper shaft and are excluded by the weight cut.
+                        plant_weights=(info.get('plantedPinWeights')or{}).get(pname)
+                        if plant_weights is not None and len(plant_weights)==len(ref):
+                            info['plantedTipIdx'][pname]=np.nonzero(plant_weights>=0.99)[0]
+                        else:
+                            info['plantedTipIdx'][pname]=np.array([],dtype=int)
+                        if pivot is not None:
+                            info['plantedGripIdx'][pname]=np.nonzero(np.linalg.norm(ref-pivot,axis=1)<=32.0*scale_z)[0]
+                drv=info['declaration'].get('bone')
+                rest=self.plant_driver_rest.get(drv)
+                if rest is not None:
+                    current3=self.r.sk.by_name[drv].matrix()
+                    inv_lr=np.linalg.inv(rest[:,:2])
+                    wl=current3[:,:2]@inv_lr
+                    wt=current3[:,2]-wl@rest[:,2]
+                    delta=np.eye(3);delta[:2,:2]=wl;delta[:2,2]=wt
+                    sx=float(getattr(self.r,'_canvas_sx',1.0));sy=float(getattr(self.r,'_canvas_sy',1.0))
+                    ox=float(getattr(self.r,'origin_x',0.0));oy=float(getattr(self.r,'origin_y',0.0))
+                    for pname in info['plantedPieces']:
+                        ref=self.pieces[pname]['reference'];cur=posed[pname]
+                        sm=soft_deformation_metrics(ref,cur,self.pieces[pname]['triangles'])
+                        topo=info.setdefault('plantedTopology',{'foldedTriangles':0,'degenerateTriangles':0})
+                        topo['foldedTriangles']=max(topo['foldedTriangles'],int(sm.get('foldedTriangles',0)))
+                        topo['degenerateTriangles']=max(topo['degenerateTriangles'],int(sm.get('degenerateTriangles',0)))
+                        tip_idx=info['plantedTipIdx'].get(pname)
+                        if tip_idx is not None and len(tip_idx):
+                            drift=float(np.linalg.norm(cur[tip_idx]-ref[tip_idx],axis=1).max())
+                            info['plantedTipDrift']=max(info.get('plantedTipDrift',0.0),drift)
+                        grip_idx=info['plantedGripIdx'].get(pname)
+                        if grip_idx is not None and len(grip_idx):
+                            # Invert to_canvas back into the Spine world frame, apply the
+                            # driver bone world delta there, then project forward. The y
+                            # flip makes direct canvas-frame conjugation error-prone.
+                            refw=np.column_stack([ref[:,0]/sx-ox,oy-ref[:,1]/sy])
+                            curw=np.column_stack([cur[:,0]/sx-ox,oy-cur[:,1]/sy])
+                            predw=apply_affine(refw,delta)
+                            sync_world=float(np.linalg.norm(curw[grip_idx]-predw[grip_idx],axis=1).max())
+                            info['plantedGripSyncError']=max(info.get('plantedGripSyncError',0.0),sync_world)
             decl=info['declaration']
             if decl.get('lockedRoot'):
                 reason=locked_root_runtime_error(decl, self.r.sk.by_name)
@@ -1217,7 +1365,9 @@ class ModuleQualityAuditor:
                          'driver':float(self.r.sk.by_name[decl.get('bone')].rotation),
                          'first':float(self.r.sk.by_name[decl.get('softBones')[0]].rotation)}
                     self.locked_root_rotations.setdefault(ident, []).append(rec)
-            current=np.vstack([posed[n]for n in info['pieceNames']]);ref=info['reference']
+            planted_set=set(info.get('plantedPieces')or[])
+            gate_names=[n for n in info['pieceNames']if n not in planted_set]or list(info['pieceNames'])
+            current=np.vstack([posed[n]for n in gate_names]);ref=np.vstack([self.pieces[n]['reference']for n in gate_names])
             matrix,residual=fit_affine(ref,current);transforms[info['owner']]=matrix
             hard=rigidity_metrics(ref,current)
             if info['declaration']['shape']=='soft':
@@ -1332,7 +1482,9 @@ class ModuleQualityAuditor:
             hard=info['rigidMax'];soft=info['softMax'];soft_n=info.get('softMaxNormal')or {};m=info['declaration']
             if not hard:
                 self.pending.append('No geometry samples: '+ident);continue
-            if m['shape']=='rigid':
+            fully_planted=(m['shape']=='rigid'and bool(info.get('plantedPieces'))
+                           and set(info['plantedPieces'])>=set(info['pieceNames']))
+            if m['shape']=='rigid'and not fully_planted:
                 if (hard['singularDeviation']>LIMITS['rigid_singular_deviation']or hard['distanceRelativeError']>LIMITS['rigid_distance_relative_error']
                     or hard['shear']>LIMITS['rigid_shear']or hard['affineResidualPx']>max(1e-6,LIMITS['rigid_residual_px_at1080']*self.scale)or hard['determinant']<=0):hard_bad.append(ident)
             else:
@@ -1360,7 +1512,50 @@ class ModuleQualityAuditor:
             advisoryScope='normal-playback gain=1.0 numeric strain/curvature; topology remains a hard gate',
             thresholds={k:v for k,v in LIMITS.items()if k.startswith('soft')},
             hardConstraints=['foldedTriangles==0','degenerateTriangles==0'])
-        self.checks_binding['moduleInfluences']=result('fail'if self.foreign_influences else'pass',foreignInfluences=self.foreign_influences)
+        invalid_planted=[ident for ident,info in self.modules.items()
+                         if info['declaration'].get('plantedParts') and not info.get('plantLegitimate')]
+        for ident in invalid_planted:
+            if not any(row.get('module')==ident for row in self.foreign_influences):
+                self.foreign_influences.append({'module':ident,'piece':None,'bones':[self.modules[ident]['declaration'].get('plantBone')],
+                                                'reason':'planted declaration failed independent audit verification'})
+        self.checks_binding['moduleInfluences']=result('fail'if self.foreign_influences else'pass',foreignInfluences=self.foreign_influences,
+            invalidPlantedModules=invalid_planted)
+        planted_metrics={};planted_fail=[];planted_unmeasured=[]
+        for ident,info in self.modules.items():
+            if not info.get('plantedPieces'):continue
+            tip_drift=float(info.get('plantedTipDrift',0.0));grip_sync=float(info.get('plantedGripSyncError',0.0))
+            topo=info.get('plantedTopology')or{}
+            planted_now=list(info.get('plantedPieces')or[])
+            tip_idx_map=info.get('plantedTipIdx')or{}
+            tip_measured=bool(planted_now)and all(len(tip_idx_map.get(pn)if tip_idx_map.get(pn)is not None else[])for pn in planted_now)
+            grip_measured=any(len(v)for v in (info.get('plantedGripIdx')or{}).values())
+            tip_limit=LIMITS['planted_tip_drift_px_at1080']*self.scale
+            grip_limit=LIMITS['planted_grip_sync_px_at1080']*self.scale
+            reasons=[]
+            if tip_measured and tip_drift>tip_limit:reasons.append('tipDriftPx %.3f > %.3f'%(tip_drift,tip_limit))
+            if grip_measured and grip_sync>grip_limit:reasons.append('gripSyncPx %.3f > %.3f'%(grip_sync,grip_limit))
+            if topo.get('foldedTriangles',0):reasons.append('foldedTriangles %d'%topo['foldedTriangles'])
+            if topo.get('degenerateTriangles',0):reasons.append('degenerateTriangles %d'%topo['degenerateTriangles'])
+            if not tip_measured:
+                reasons.append('no fully pinned (plant weight >= 0.99) vertices exist')
+                planted_unmeasured.append(ident)
+            elif not grip_measured:
+                planted_unmeasured.append(ident)
+            if reasons:planted_fail.append(ident)
+            planted_metrics[ident]={'tipDriftPx':round(tip_drift,6),'gripSyncErrorPx':round(grip_sync,6),
+                                    'foldedTriangles':int(topo.get('foldedTriangles',0)),
+                                    'degenerateTriangles':int(topo.get('degenerateTriangles',0)),
+                                    'tipAnchorMeasured':bool(tip_measured),'gripAnchorMeasured':bool(grip_measured),
+                                    'plantedPieces':list(info['plantedPieces'])}
+        if planted_fail:planted_status='fail'
+        elif planted_metrics and planted_unmeasured:planted_status='pending'
+        elif planted_metrics:planted_status='pass'
+        else:planted_status='not_applicable'
+        self.checks_binding['plantedWeaponTip']=result(planted_status,modules=planted_fail,metrics=planted_metrics,
+            unmeasuredModules=planted_unmeasured,
+            tipLimitPx=LIMITS['planted_tip_drift_px_at1080']*self.scale,
+            gripSyncLimitPx=LIMITS['planted_grip_sync_px_at1080']*self.scale,
+            scope='planted weapon tip anchor vertices stay within 0.5px of the rest ground contact; grip-end vertices follow the driver bone; no folded or degenerate triangles; single-affine rigidity does not apply to planted pieces')
         self.checks_binding['softDriverRigidity']=result('fail'if soft_driver_bad or self.uniform_soft_warp else'pass',
             nonRigidWorldInfluenceModules=soft_driver_bad,uniformScaleOrShearModules=sorted(self.uniform_soft_warp),
             scope='soft bend is not permission for whole-module scale/shear; actual world bone matrices and uniform affine geometry checked')

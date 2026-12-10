@@ -178,6 +178,106 @@ def _make_synthetic_portrait(path: Path, width: int = 160, height: int = 240) ->
     return path, part_specs, rig_spec
 
 
+
+class TestOverlapPinning(unittest.TestCase):
+    """Pinned-overlap weighting: cloth covering rigid rear body pieces pins
+    its overlap boundary onto the parent driver bone so the covered edge does
+    not shear open transparent cracks when the bone chain swings."""
+
+    def _png(self, path, x0, y0, x1, y1, w=200, h=200):
+        import numpy as np
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[y0:y1, x0:x1] = [120, 80, 200, 255]
+        Image.fromarray(img, "RGBA").save(path)
+
+    def test_pin_field_zone_and_falloff(self) -> None:
+        import numpy as np
+        from src.pipeline.build_rig import build_overlap_pin_field
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # Cloth covers rows 0..160, x 20..180; rear covers rows 100..180.
+            # The cover zone reaches 48px above the rear top (y >= 52), so
+            # y = 42 sits near the zone boundary and y = 4 is far outside.
+            self._png(tdp / "cloth.png", 20, 0, 180, 160)
+            self._png(tdp / "rear.png", 20, 100, 180, 180)
+            cloth_meta = {"image": "cloth.png", "bbox": [0, 0, 200, 200]}
+            rear_meta = {"image": "rear.png", "bbox": [0, 0, 200, 200]}
+            # Use a small explicit falloff (24px) so the decay is measurable
+            # inside this 200px fixture.
+            query = build_overlap_pin_field(tdp, cloth_meta, [rear_meta], 200, 200, falloff_px=24)
+            self.assertIsNotNone(query)
+            # Deep inside the overlap zone: fully pinned.
+            inside = np.array([[60.0, 120.0]])
+            self.assertGreater(float(query(inside)[0]), 0.95)
+            # Just inside the zone boundary (zone starts at y = 52): pinned.
+            edge = np.array([[60.0, 55.0]])
+            self.assertGreater(float(query(edge)[0]), 0.95)
+            # Mid-falloff (12px outside the zone boundary): partial pin.
+            mid = np.array([[60.0, 40.0]])
+            mid_pin = float(query(mid)[0])
+            self.assertGreater(mid_pin, 0.2)
+            self.assertLess(mid_pin, 0.8)
+            # Far above the cover zone (beyond the falloff): unpinned.
+            free = np.array([[60.0, 4.0]])
+            self.assertLess(float(query(free)[0]), 0.01)
+
+    def test_pin_field_none_without_overlap(self) -> None:
+        from src.pipeline.build_rig import build_overlap_pin_field
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            self._png(tdp / "cloth.png", 20, 0, 100, 40)
+            self._png(tdp / "rear.png", 20, 150, 180, 190)
+            cloth_meta = {"image": "cloth.png", "bbox": [0, 0, 200, 200]}
+            rear_meta = {"image": "rear.png", "bbox": [0, 0, 200, 200]}
+            self.assertIsNone(build_overlap_pin_field(tdp, cloth_meta, [rear_meta], 200, 200))
+
+    def test_pin_query_consolidates_chain_weights_onto_parent(self) -> None:
+        import numpy as np
+        from src.pipeline.build_rig import _compute_mesh_weights
+        joints = np.array([[100.0, 40.0], [100.0, 90.0], [100.0, 140.0]], dtype=np.float64)
+        chains_info = {"coat": {"parent": "module_torso", "joints": joints, "bones": ["coat1", "coat2"]}}
+        recipe = {"recipe": "chain", "chain": "coat"}
+        P = np.array([[110.0, 130.0], [110.0, 55.0]], dtype=np.float64)
+
+        base_ws, base_bone = _compute_mesh_weights(recipe, P, {}, chains_info, {})
+        base = {tuple(p): dict(ws) for p, ws in zip(P, base_ws)}
+
+        pin_field = {"inside": 1.0}
+        def pin_query(Pq):
+            out = np.zeros(len(Pq), dtype=np.float64)
+            out[np.rint(Pq[:, 1]).astype(int) > 100] = pin_field["inside"]
+            return out
+        pin_ws, pin_bone = _compute_mesh_weights(recipe, P, {}, chains_info, {}, pin_query=pin_query)
+        pinned = {tuple(p): dict(ws) for p, ws in zip(P, pin_ws)}
+
+        low, high = tuple(P[0]), tuple(P[1])
+        # Pinned vertex (inside): parent driver weight rises, chain weights drop.
+        self.assertGreater(pinned[low].get("module_torso", 0.0), base[low].get("module_torso", 0.0) + 0.3)
+        self.assertLess(pinned[low].get("coat2", 0.0), base[low].get("coat2", 0.0))
+        # Unpinned vertex (outside): weights unchanged.
+        self.assertAlmostEqual(pinned[high].get("module_torso", 0.0), base[high].get("module_torso", 0.0), places=5)
+        self.assertAlmostEqual(pinned[high].get("coat2", 0.0), base[high].get("coat2", 0.0), places=5)
+        # Weights stay normalized.
+        for ws in pin_ws:
+            self.assertAlmostEqual(sum(w for _, w in ws), 1.0, places=5)
+
+    def test_partial_pin_interpolates(self) -> None:
+        import numpy as np
+        from src.pipeline.build_rig import _compute_mesh_weights
+        joints = np.array([[100.0, 40.0], [100.0, 90.0], [100.0, 140.0]], dtype=np.float64)
+        chains_info = {"coat": {"parent": "module_torso", "joints": joints, "bones": ["coat1", "coat2"]}}
+        recipe = {"recipe": "chain", "chain": "coat"}
+        P = np.array([[110.0, 130.0]], dtype=np.float64)
+        def half_pin(Pq):
+            return np.full(len(Pq), 0.5)
+        base_ws, _ = _compute_mesh_weights(recipe, P, {}, chains_info, {})
+        pin_ws, _ = _compute_mesh_weights(recipe, P, {}, chains_info, {}, pin_query=half_pin)
+        base = dict(base_ws[0]); pinned = dict(pin_ws[0])
+        chain_base = sum(base.get(b, 0.0) for b in ("coat1", "coat2"))
+        chain_pinned = sum(pinned.get(b, 0.0) for b in ("coat1", "coat2"))
+        self.assertAlmostEqual(chain_pinned, chain_base * 0.5, places=4)
+        self.assertGreater(pinned.get("module_torso", 0.0), base.get("module_torso", 0.0))
+
 class TestCorePipeline(unittest.TestCase):
     def test_old_transparency_cannot_exempt_new_tear(self) -> None:
         rest = np.full((128, 128), 255, dtype=np.uint8)

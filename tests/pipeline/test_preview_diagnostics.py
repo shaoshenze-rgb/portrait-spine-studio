@@ -2,6 +2,7 @@ import hashlib
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -9,6 +10,7 @@ from src.gates.preview_diagnostics import (
     _followed_rest_holes, _hole_records, _interior_transparency,
     inspect_dynamic, inspect_exposure_stress,
 )
+from src.gates.human_preview import general_rig_review_gates
 from src.pipeline.local_hidden_backing import fill_opaque_backing, read_hidden_backing_masks
 
 
@@ -117,6 +119,125 @@ class DynamicChecksTests(unittest.TestCase):
             report=inspect_dynamic(Renderer(),{0.:base,.5:hole},base,tmp)
             self.assertGreater(report['new_gap']['area_px'],0)
             self.assertEqual(report['new_gap']['time'],.5)
+
+    def test_comoving_rigid_hole_is_exempt_but_a_tear_between_its_layers_is_not(self):
+        top = np.zeros((176, 200, 4), np.uint8)
+        top[30:78, 32:168] = 255
+        top[58:78, 74:126] = 0
+        bottom = np.zeros_like(top)
+        bottom[78:146, 32:168] = 255
+        bottom[78:111, 74:126] = 0
+        # Rigid side rails keep a real tear enclosed when the top moves alone.
+        rails = np.zeros_like(top)
+        rails[34:142, 32:48] = 255
+        rails[34:142, 152:168] = 255
+
+        class Renderer:
+            origin_x = origin_y = 0
+            _canvas_sx = _canvas_sy = 1
+
+            def __init__(self, tear):
+                self.tear = tear
+                self.shifts = {}
+                self.layers = {'top': top, 'bottom': bottom, 'rails': rails}
+                modules = [{'id': n, 'bone': n, 'shape': 'rigid'} for n in self.layers]
+                self.build_report = {'moduleContract': {'modules': modules}}
+                self.sk = SimpleNamespace(
+                    slots=[{'name': n, 'bone': n, 'attachment': n} for n in self.layers],
+                    attachments={n: {n: {'type': 'region'}} for n in self.layers},
+                    by_name={n: SimpleNamespace(matrix=lambda name=n: self.matrix(name)) for n in self.layers},
+                )
+
+            def matrix(self, name):
+                return np.array([[1, 0, 0], [0, 1, self.shifts[name]]], dtype=float)
+
+            def pose(self, time, gain=1.):
+                self.shifts = {n: int(20 * bool(time) * (n == 'top' or not self.tear))
+                               for n in self.layers}
+
+            def frame(self, time, *, slot_names=None):
+                self.pose(time)
+                result = np.zeros_like(top)
+                for name in self.layers if slot_names is None else slot_names:
+                    shift = self.shifts[name]
+                    result |= np.roll(self.layers[name], -shift, axis=0)
+                return result
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]/'.studio-work') as tmp:
+            for tear in (False, True):
+                with self.subTest(tear=tear):
+                    renderer = Renderer(tear)
+                    frames = {t: renderer.frame(t) for t in (0., .5)}
+                    report = inspect_dynamic(renderer, frames, frames[0.], tmp)
+                    diagnostics = {'dynamic_checks': report, 'cleanup': {}}
+                    gap = general_rig_review_gates(diagnostics, grip_failures=[])['no_gaps']
+                    if tear:
+                        self.assertGreater(report['new_gap']['area_px'], 0)
+                        self.assertIs(gap, False)
+                    else:
+                        self.assertEqual(report['new_gap']['area_px'], 0)
+                        self.assertIsNone(gap)
+
+    def test_exterior_air_can_be_enclosed_but_a_crack_into_solid_art_remains(self):
+        class Renderer:
+            build_report = {'moduleContract': {'modules': []}}
+
+            def pose(self, time):
+                pass
+
+        base = np.zeros((176, 200, 4), np.uint8)
+        base[20:156, 20:180] = 255
+        base[20:96, 80:120] = 0
+        enclosed = base.copy()
+        enclosed[20:38, 80:120] = 255
+        torn = enclosed.copy()
+        torn[50:82, 120:147] = 0
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]/'.studio-work') as tmp:
+            report = inspect_dynamic(Renderer(), {0.: base, .5: enclosed}, base, tmp)
+            self.assertEqual(report['new_gap']['area_px'], 0)
+            report = inspect_dynamic(Renderer(), {0.: base, .5: torn}, base, tmp)
+            self.assertGreater(report['new_gap']['area_px'], 0)
+            self.assertIs(general_rig_review_gates(
+                {'dynamic_checks': report, 'cleanup': {}}, grip_failures=[])['no_gaps'], False)
+
+    def test_preexisting_enclosed_hole_that_moves_is_not_a_new_gap(self):
+        class Renderer:
+            build_report = {'moduleContract': {'modules': []}}
+
+            def pose(self, time):
+                pass
+
+        base = np.zeros((176, 200, 4), np.uint8)
+        base[20:156, 20:180] = 255
+        base[60:110, 80:120] = 0  # authored enclosed slit inside the solid art
+        moved = np.zeros_like(base)
+        moved[20:156, 34:194] = 255
+        moved[60:110, 94:134] = 0  # same slit, carried with the texture
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]/'.studio-work') as tmp:
+            report = inspect_dynamic(Renderer(), {0.: base, .5: moved}, base, tmp)
+            self.assertEqual(report['new_gap']['area_px'], 0)
+            self.assertIs(general_rig_review_gates(
+                {'dynamic_checks': report, 'cleanup': {}}, grip_failures=[])['no_gaps'], None)
+
+    def test_new_tear_into_solid_art_is_still_reported_beside_followed_holes(self):
+        class Renderer:
+            build_report = {'moduleContract': {'modules': []}}
+
+            def pose(self, time):
+                pass
+
+        base = np.zeros((176, 200, 4), np.uint8)
+        base[20:156, 20:180] = 255
+        base[60:110, 80:120] = 0  # authored enclosed slit inside the solid art
+        torn = np.zeros_like(base)
+        torn[20:156, 34:194] = 255
+        torn[60:110, 94:134] = 0  # same slit, carried with the texture
+        torn[120:150, 60:90] = 0   # plus a brand-new tear ripped into solid art
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]/'.studio-work') as tmp:
+            report = inspect_dynamic(Renderer(), {0.: base, .5: torn}, base, tmp)
+            self.assertGreater(report['new_gap']['area_px'], 0)
+            self.assertIs(general_rig_review_gates(
+                {'dynamic_checks': report, 'cleanup': {}}, grip_failures=[])['no_gaps'], False)
 
     def test_scans_both_soft_and_local_rigid_edges_without_role_or_coordinates(self):
         class Renderer:

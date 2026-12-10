@@ -122,18 +122,33 @@ def defringe_rgba(rgba, *, max_radius=None):
     return layer, count
 
 
-def clean_layer(layer_rgba, original_rgba, *, effect_mode='keep'):
+def clean_layer(layer_rgba, original_rgba, *, effect_mode='keep', preserve_source_pixels=False,
+                occluded=None):
     if effect_mode not in ('keep', 'omit', 'original_extract'):
         raise ValueError('effect_mode must be keep/omit/original_extract')
     layer = np.asarray(layer_rgba, dtype=np.uint8).copy()
     if layer.shape != original_rgba.shape: raise ValueError('Layer and source sizes must match')
-    fg = dilate(original_rgba[...,3] > 8)
+    source_support = original_rgba[..., 3] > 0
+    fg = source_support if preserve_source_pixels else dilate(original_rgba[...,3] > 8)
     occupied = layer[...,3] > 0
     outside = occupied & ~fg
     stats = {'removed_outside_pixels':int(outside.sum()),
              'outside_ratio_before':float(outside.sum()/max(1,occupied.sum())), 'outside_ratio_after':0.,
              'effect_mode':effect_mode}
     layer[~fg] = 0
+    if preserve_source_pixels:
+        safe = ~fg if occluded is None else (~fg | occluded)
+        faint = (layer[..., 3] > 0) & (layer[..., 3] <= 3)
+        layer[faint & safe] = 0
+        corrected, _ = defringe_rgba(layer)
+        fringe = np.any(corrected[..., :3] != layer[..., :3], axis=2)
+        layer[fringe & safe] = corrected[fringe & safe]
+        # A visible edge whose RGB matches the source can be intentional.
+        differs_from_source = np.any(layer[..., :3] != original_rgba[..., :3], axis=2)
+        stats['visible_residue_pixels'] = int(((fringe | faint) & ~safe & differs_from_source).sum())
+        stats['defringed_pixels'] = int((fringe & safe).sum())
+        stats['removed_hidden_faint_pixels'] = int((faint & safe).sum())
+        return layer, stats
     layer[layer[...,3] <= 3] = 0
     layer, defringed_px = defringe_rgba(layer)
     stats['defringed_pixels'] = int(defringed_px)
@@ -289,7 +304,7 @@ def inspect_local_layer_warnings(layers, original_rgba):
         if not layer.get('enabled', True) or layer.get('effect_mode') == 'omit':
             continue
         opaque = layer['rgba'][..., 3] >= 120
-        if layer.get('kind') == 'soft':
+        if layer.get('kind') == 'soft' and layer.get('role') != 'effect_group':
             islands = separated_soft_islands(opaque)
             if islands:
                 warnings.append({'code': 'separated_soft_islands', 'layer': layer['id'],
@@ -324,28 +339,161 @@ def inspect_local_layer_warnings(layers, original_rgba):
     return warnings
 
 
-def cleanup_layers(layers, original_rgba):
+def cleanup_layers(layers, original_rgba, *, preserve_source_pixels=False, verified_psd_layer_ids=None):
     """Layers have id, rgba, role, draw_order, enabled and effect_mode."""
-    result=[];metrics={};warnings=inspect_local_layer_warnings(layers,original_rgba)
-    for layer in layers:
-        clean,stats=clean_layer(layer['rgba'],original_rgba,effect_mode=layer.get('effect_mode','keep'))
+    verified_psd_layer_ids = set(verified_psd_layer_ids or ())
+    result = {}
+    metrics = {}
+    warnings = inspect_local_layer_warnings(layers, original_rgba)
+    opaque_front = np.zeros(original_rgba.shape[:2], dtype=bool)
+    order = sorted(range(len(layers)), key=lambda i: layers[i]['draw_order'], reverse=True)
+    for index in order:
+        layer = layers[index]
+        enabled = layer.get('enabled', True) and layer.get('effect_mode', 'keep') != 'omit'
+        clean, stats = clean_layer(
+            layer['rgba'], original_rgba, effect_mode=layer.get('effect_mode', 'keep'),
+            preserve_source_pixels=preserve_source_pixels, occluded=opaque_front if enabled else None,
+        )
+        if preserve_source_pixels and enabled:
+            opaque_front |= clean[..., 3] == 255
+            if stats['visible_residue_pixels']:
+                warnings.append({'code': 'visible_layer_residue', 'layer': layer['id'],
+                                 'pixels': stats['visible_residue_pixels'],
+                                 'suggestion': 'review the layer against the source before removing visible fringe'})
         lower=np.zeros(original_rgba.shape[:2],bool)
         for other in layers:
             if other.get('role')!='effect_group' and other['draw_order']<layer['draw_order'] and other.get('enabled',True):
                 lower |= other['rgba'][...,3]>=120
         cover=(layer['rgba'][...,3]>=120)&lower
         stats['solid_overlap_ratio']=float(cover.sum()/max(1,(layer['rgba'][...,3]>=120).sum()))
-        if layer.get('role')=='effect_group' and (stats['outside_ratio_before']>.10 or stats['solid_overlap_ratio']>.25):
+        muddy_overlap = stats['solid_overlap_ratio']>.25 and layer['id'] not in verified_psd_layer_ids
+        if layer.get('role')=='effect_group' and (stats['outside_ratio_before']>.10 or muddy_overlap):
             warnings.append({'code':'MUDDY_EFFECT_LAYER_DETECTED','layer':layer['id'],
                              'suggestion':'omit or original_extract'})
-        enabled=layer.get('enabled',True) and layer.get('effect_mode','keep')!='omit'
-        result.append({**layer,'rgba':clean,'enabled':enabled});metrics[layer['id']]=stats
+        result[index] = {**layer, 'rgba': clean, 'enabled': enabled}
+        metrics[layer['id']] = stats
+    result = [result[index] for index in range(len(layers))]
     canvas=Image.new('RGBA',(original_rgba.shape[1],original_rgba.shape[0]))
     for layer in sorted(result,key=lambda v:v['draw_order']):
         if layer['enabled']:canvas.alpha_composite(Image.fromarray(layer['rgba']))
     composite=np.asarray(canvas)
     regions=check_missing_original_regions(original_rgba,composite)
     return result,{'layers':metrics,'warnings':warnings,'missing_original_regions':regions},composite
+
+
+def repair_small_layer_holes(layers, original):
+    """Fill visible pinholes with original pixels; record larger holes for localized repair."""
+    import cv2
+
+    visible_alpha = np.zeros(original.shape[:2], dtype=bool)
+    for layer in layers:
+        if layer['enabled']:
+            visible_alpha |= layer['rgba'][..., 3] > 0
+    source_opaque = original[..., 3] >= 180
+    small_area = max(9, round(original.shape[0] * original.shape[1] * 0.00001))
+    candidates = {}
+    claims = np.zeros(original.shape[:2], dtype=np.uint8)
+    for layer in layers:
+        if not layer['enabled'] or layer['role'] in ('effect_group', 'ground'):
+            continue
+        holes = (layer['rgba'][..., 3] < 40).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(holes, connectivity=4)
+        outside = set(np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1]))))
+        local = []
+        for index in range(1, count):
+            if index in outside:
+                continue
+            x, y, width, height, area = map(int, stats[index])
+            window = np.s_[y:y+height, x:x+width]
+            domain = (labels[window] == index) & source_opaque[window] & ~visible_alpha[window]
+            if domain.any():
+                local.append((window, domain, area, [x, y, x+width, y+height]))
+                claims[window] += domain
+        candidates[layer['id']] = local
+    repairs = []
+    for layer in layers:
+        for window, domain, area, box in candidates.get(layer['id'], []):
+            can_fill = area <= small_area and np.all(claims[window][domain] == 1)
+            if can_fill:
+                layer['rgba'][window][domain] = original[window][domain]
+            repairs.append({'layer': layer['id'], 'bbox': box, 'pixels': int(domain.sum()),
+                            'action': 'original_pixels' if can_fill else 'canvas_patch_review'})
+    return repairs
+
+
+def apply_object_masks(layers, masks, *, evidence_root):
+    """Apply disjoint object ownership masks supplied by visual analysis."""
+    by_id = {layer['id']: layer for layer in layers}
+    if not isinstance(masks, dict) or set(masks) - by_id.keys():
+        raise ValueError('Unknown object mask layer')
+    groups = {}
+    digests = {name: hashlib.sha256(layer['rgba']).hexdigest() for name, layer in by_id.items()}
+    for name, declaration in masks.items():
+        layer = by_id[name]
+        height, width = layer['rgba'].shape[:2]
+        _, digest, mask_rgba = read_evidence_rgba(declaration['image'], declaration['sha256'],
+                                                   (width, height), root=evidence_root)
+        mask = mask_rgba[..., 0] >= 128
+        raw = layer['rgba']
+        if not np.any(mask & (raw[..., 3] > 0)):
+            raise ValueError('Object mask has no pixels: ' + name)
+        groups.setdefault(digests[name], []).append((layer, mask, digest))
+    corrections = []
+    for raw_digest, group in groups.items():
+        occupied = group[0][0]['rgba'][..., 3] > 0
+        combined = np.zeros(occupied.shape, dtype=bool)
+        for _, mask, _ in group:
+            if np.any(combined & mask & occupied):
+                raise ValueError('Object masks overlap on source layer pixels')
+            combined |= mask
+        if np.any(occupied & ~combined):
+            raise ValueError('Object masks leave source layer pixels unassigned')
+        duplicate_names = {name for name, digest in digests.items() if digest == raw_digest}
+        if duplicate_names != {layer['id'] for layer, _, _ in group}:
+            raise ValueError('All copies of a mixed layer require object masks')
+        for layer, mask, digest in group:
+            layer['rgba'][~mask] = 0
+            corrections.append({'layer': layer['id'], 'mask_sha256': digest})
+    return corrections
+
+
+def merge_adjacent_fragments(layers, *, limit):
+    """Move small detached pieces only when exactly one other object borders the island."""
+    import cv2
+
+    enabled = [layer for layer in layers if layer['enabled']]
+    surfaces = [layer for layer in enabled if layer['role'] not in ('effect_group', 'ground')]
+    islands = []
+    for source in surfaces:
+        support = (source['rgba'][..., 3] > 0).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(support, connectivity=8)
+        if count <= 2:
+            continue
+        main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        for index in range(1, count):
+            x, y, width, height, area = map(int, stats[index])
+            if index == main or area > limit:
+                continue
+            ys = slice(max(0, y-1), y+height+1)
+            xs = slice(max(0, x-1), x+width+1)
+            window = (ys, xs)
+            island = labels[window] == index
+            border = dilate(island, 1) & ~island
+            targets = []
+            for target in surfaces:
+                coverage = target['rgba'][window][..., 3] > 0
+                if target is not source and (coverage & border).sum() >= 2 and not (coverage & island).any():
+                    targets.append(target)
+            if len(targets) == 1:
+                islands.append((source, targets[0], window, island, area))
+    merged = []
+    for source, target, window, island, area in islands:
+        if any((other['rgba'][window][..., 3][island] > 0).any() for other in enabled if other is not source):
+            continue
+        target['rgba'][window][island] = source['rgba'][window][island]
+        source['rgba'][window][island] = 0
+        merged.append({'from': source['id'], 'to': target['id'], 'pixels': area})
+    return merged
 
 
 def _body_envelope(mask):
@@ -483,7 +631,7 @@ def recover_missing_body_from_original(layers, original_rgba, *, ignore_mask=Non
     return result,report,after
 
 
-def _read_canvas_source(parts, root):
+def read_canvas_source(parts, root, *, raw=False):
     path = resolve_evidence_path(parts['originalSource'], root=root)
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != parts['originalSourceSHA256']:
@@ -491,7 +639,12 @@ def _read_canvas_source(parts, root):
     with Image.open(io.BytesIO(data)) as image:
         if image.size != tuple(parts['canvas']):
             raise ValueError('Original source size mismatch')
-        return np.array(image.convert('RGBA'))
+        original = np.array(image.convert('RGBA'))
+    if not raw and 'solidAlphaNormalization' in parts:
+        from .solid_alpha import verify_solid_alpha
+        return verify_solid_alpha(original, parts['originalSourceSHA256'],
+                                  parts['solidAlphaNormalization'], root=root)
+    return original
 
 
 def _read_cleanup_layer(part, size, root):
@@ -668,7 +821,7 @@ def read_preview_material(parts_dir, *, evidence_root):
                 raise ValueError('invalid material part')
         validate_material_layout(((part['name'], part['moduleId'], part.get('drawOrder'), part['kind'],
                                    part['parent'], part.get('pivot')) for part in parts['parts']), parts['canvas'])
-        original = _read_canvas_source(parts, evidence_root)
+        original = read_canvas_source(parts, evidence_root)
         read_evidence_rgba(parts.get('source'), parts['sourceSHA256'], parts['canvas'], root=evidence_root)
         for part in parts['parts']:
             layer = part['canvasLayer']
@@ -679,11 +832,14 @@ def read_preview_material(parts_dir, *, evidence_root):
         raise InvalidMaterialSourceError('分层来源清单无效，或原图、贴图摘要缺失。') from exc
 
 
-def check_material_source_policy(parts_entries, source_sha256, *, original=None, evidence_root=None):
+def check_material_source_policy(parts_entries, source_sha256, *, original=None, visible_source=None,
+                                 evidence_root=None, normalization=None):
     from .canvas_layer_parts import validate_material_provenance, verify_canvas_intake
 
     canvas_layers, psd_layers, sibling_transfer_layers, local_layers, invalid = [], [], [], [], []
+    verified_psd_native_layers = []
     cache, evidence = {}, {}
+    attributed, native = [], []
     for part in parts_entries if isinstance(parts_entries, list) else [None]:
         if not isinstance(part, dict):
             invalid.append('unknown')
@@ -696,6 +852,12 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
             provenance = entry.get('provenance')
             validate_material_provenance(provenance, source_sha256=source_sha256, result_sha256=entry.get('sha256'))
             operation = provenance['operation']
+            if operation == 'canvas-source-attribution':
+                attributed.append(part)
+                continue
+            if operation == 'psd-native-layer':
+                native.append(part)
+                continue
             if operation != 'local-direct-split':
                 if original is None or evidence_root is None:
                     raise ValueError('Canvas intake evidence required')
@@ -729,23 +891,54 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
                 invalid.append(str(name))
         else:
             local_layers.append(name)
+    if attributed or native:
+        from .canvas_ownership import verify_canvas_ownership
+
+        try:
+            pure_native = not attributed and len(native) == len(parts_entries) and len(native) > 0
+            if (invalid or (not attributed and not pure_native)
+                    or len(attributed) + len(native) != len(parts_entries)
+                    or original is None or evidence_root is None):
+                raise ValueError('Canvas attribution must verify the complete material')
+            verify_canvas_ownership(attributed, source_sha256=source_sha256, original=original,
+                                    visible_source=visible_source,
+                                    root=evidence_root, cache=cache, hashes=evidence, native_entries=native,
+                                    normalization=normalization)
+        except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError,
+                Image.DecompressionBombError, np.linalg.LinAlgError):
+            invalid.extend(part['name'] for part in attributed + native)
+        else:
+            canvas_layers.extend(part['name'] for part in attributed)
+            psd_layers.extend(part['name'] for part in native)
+            # Names written only inside the verified else branch: a same-named forged
+            # local-direct-split psd_artist_layer_split never proves PSD provenance,
+            # and a failed replay strictly fails closed.
+            verified_psd_native_layers.extend(part['name'] for part in native)
     return {'passed': not invalid, 'local_layers': local_layers, 'invalid_layers': invalid,
             'canvas_layers': canvas_layers, 'psd_layers': psd_layers, 'sibling_transfer_layers': sibling_transfer_layers,
-            'canvas_intake_evidence': evidence}
+            'verified_psd_native_layers': verified_psd_native_layers, 'canvas_intake_evidence': evidence}
 
 
 def _checked_material_source(parts, original, root):
+    raw = read_canvas_source(parts, root, raw=True) if 'solidAlphaNormalization' in parts else original
     policy = check_material_source_policy(parts['parts'], parts['originalSourceSHA256'],
-                                         original=original, evidence_root=root)
+                                         original=raw, visible_source=original, evidence_root=root,
+                                         normalization=parts.get('solidAlphaNormalization'))
     if not policy['passed']:
         raise InvalidMaterialSourceError('分层来源或原图、贴图摘要不符：' + '、'.join(policy['invalid_layers']))
     return policy
 
 
-def inspect_canvas_parts_warnings(parts_dir, *, evidence_root):
+def inspect_canvas_parts_warnings(parts_dir, *, evidence_root, plan=None):
     parts, original = read_preview_material(parts_dir, evidence_root=evidence_root)
     source_policy = _checked_material_source(parts, original, evidence_root)
-    layers = [_read_cleanup_layer(part, parts['canvas'], evidence_root) for part in parts['parts']]
+    roles = {module['id']: module.get('role') for module in (plan or {}).get('modules', [])}
+    layers = []
+    for part in parts['parts']:
+        layer = _read_cleanup_layer(part, parts['canvas'], evidence_root)
+        if part.get('moduleId') in roles:
+            layer['role'] = roles[part['moduleId']]
+        layers.append(layer)
     warnings = inspect_local_layer_warnings(layers, original)
     canvas = Image.new('RGBA', tuple(parts['canvas']))
     for layer in sorted(layers, key=lambda item: item['draw_order']):
@@ -788,17 +981,51 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
         entries[name]=part
     if set(overrides)-set(entries):raise ValueError('Unknown layer')
     for m in plan['modules']:m.pop('effect_mode',None)
-    if cleanup:layers,report,composite=cleanup_layers(layers,original)
+    general = plan.get('general_rig') is True
+    masks = plan.pop('object_masks', {}) if general else {}
+    if general and (source_policy['local_layers'] or source_policy['sibling_transfer_layers']):
+        raise InvalidMaterialSourceError('通用拆绑只接受 PSD 原层或具有真实回执的画布图层。')
+    corrections = apply_object_masks(layers, masks, evidence_root=evidence_root) if masks else []
+    normalization = parts.get('solidAlphaNormalization')
+    if general and normalization is None:
+        from .solid_alpha import normalize_solid_interior_alpha
+        raw_original = original
+        original = normalize_solid_interior_alpha(raw_original)
+        changed = original[..., 3] != raw_original[..., 3]
+        if changed.any():
+            # Promote matching source pixels only. Preserve alpha of overlapping or repainted material.
+            active = [layer for layer in layers if layer['enabled'] and layer['effect_mode'] == 'keep']
+            pixels = raw_original[changed]
+            matches = [np.all(layer['rgba'][changed] == pixels, axis=1) for layer in active]
+            if matches:
+                unique = np.count_nonzero(matches, axis=0) == 1
+                for layer, match in zip(active, matches):
+                    alpha = layer['rgba'][..., 3]
+                    alpha[changed] = np.where(unique & match, 255, alpha[changed])
+    if cleanup:layers,report,composite=cleanup_layers(layers,original,preserve_source_pixels=general,
+        verified_psd_layer_ids=set(source_policy.get('verified_psd_native_layers') or []))
     else:
         for layer in layers:layer['enabled'] &= layer['effect_mode']!='omit'
         report={'layers':{},'warnings':inspect_local_layer_warnings(layers,original)}
     recovery_ignore=np.zeros(original.shape[:2],bool)
-    if cleanup and recover_missing:
+    if cleanup and general:
+        report['object_masks'] = corrections
+        report['merged_fragments'] = merge_adjacent_fragments(
+            layers, limit=max(4, round(np.count_nonzero(original[..., 3]) * .0001)))
+        report['hole_repairs'] = repair_small_layer_holes(layers, original)
+    elif cleanup and recover_missing:
         layers,recovery,composite=recover_missing_body_from_original(layers,original)
         recovery_ignore=recovery.pop('_ignore_mask');report.update(recovery)
     out=Path(out_dir).resolve();out.relative_to(Path(evidence_root).resolve());out.mkdir(parents=True,exist_ok=False)
+    if general and normalization is None:
+        from .solid_alpha import write_normalization
+        normalization = write_normalization(raw_original, original, parts['originalSourceSHA256'],
+                                            out/'normalized-source.png')
     assets=out/'layers';assets.mkdir();manifest={'version':1,'material_mode':'canvas_layers',
         'source_image':parts['originalSource'],'source_sha256':parts['originalSourceSHA256'],'image_size':parts['canvas'],'pieces':[]}
+    if normalization is not None:
+        manifest['solidAlphaNormalization'] = normalization
+        report['solid_alpha_normalization'] = normalization
     for order,layer in enumerate(sorted(layers,key=lambda v:v['draw_order'])):
         part=entries[layer['id']];image=assets/(layer['id']+'.png');rgba=layer['rgba']
         # A fully removed background layer is disabled; its original support is
@@ -809,12 +1036,13 @@ def prepare_canvas_parts(parts_dir, plan, out_dir, *, evidence_root, cleanup=Tru
         Image.fromarray(rgba).save(image)
         cleaned_sha=hashlib.sha256(image.read_bytes()).hexdigest()
         prov={**part['canvasLayer']['provenance'],'cleanup_source_image':part['canvasLayer']['image']}
-        if prov.get('operation')=='local-direct-split':
+        if prov.get('operation') in ('local-direct-split', 'canvas-source-attribution', 'psd-native-layer'):
             prov['cleanup_pre_result_sha256']=prov.get('result_asset_sha256')
             prov['result_asset_sha256']=cleaned_sha
         manifest['pieces'].append({'id':part['name'],'module_id':part['moduleId'],'kind':part['kind'],
             'label':part.get('label'),
             'parent':part['parent'],'pivot':part['pivot'],'draw_order':order,'enabled':layer['enabled'],
+            'effect_mode':layer.get('effect_mode','keep'),
             'image':str(image),'sha256':cleaned_sha,
             'provenance':prov})
     result=materialize_canvas_layer_parts(manifest,out/'parts',evidence_root=evidence_root)

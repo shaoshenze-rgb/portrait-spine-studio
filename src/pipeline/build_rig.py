@@ -2,7 +2,7 @@
 
 Supports:
 - `region` attachments and weighted `mesh` attachments (`grid_mesh`);
-- weight recipes: `chain`, `linear_y`, `linear_x`, `limb`, `radial`, and `contact_dist`
+- weight recipes: `chain`, `linear_y`, `linear_x`, `limb`, `radial`, `planted`, and `contact_dist`
   (distance-based contact weights matching Erika v2's CONTACT_DIST so overlapping arm/hair/torso seams never slide);
 - 1-bone and 2-bone IK constraints (auto-computing `bendPositive` when omitted);
 - zero-at-start cubic-bezier 8s periodic loop + optional `twitch` + preset application + `gain`;
@@ -10,6 +10,7 @@ Supports:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -26,6 +27,152 @@ from .presets import DEFAULT_DURATION, DEFAULT_FPS, DEFAULT_KEY_STEP, get_preset
 SPINE_VERSION = "4.2.43"
 REVISION = "portrait-spine-studio-v1"
 PAD = 4
+HARDWARE_WORLD_LIMIT_DEG = 2.0
+HARDWARE_WORLD_LIMIT_PX = 6.0
+
+# Islands below the separated_soft_islands 500px floor are residue, not cloth bodies.
+CHAIN_ISLAND_MIN_AREA = 500
+
+
+def _hardware_modules(contract):
+    controlled = {row["id"] for row in contract["modules"] if row.get("partClass") == "hardware"}
+    for contact in contract.get("contacts", []):
+        if contact["type"] in ("grip", "secondary_grip"):
+            controlled.update((contact["a"]["module"], contact["b"]["module"]))
+    return {row["id"]: row for row in contract["modules"] if row["id"] in controlled}
+
+
+def hardware_world_violations(skeleton, contract, duration, fps, contours=None, *, pose_type=None):
+    """Check baked world angles and native-pixel travel, including ancestor motion."""
+    modules = _hardware_modules(contract)
+    if not modules:
+        return []
+    from .module_rig import articulated_grounded_hosts, integrated_sway_weapons
+
+    sway = integrated_sway_weapons(contract)
+    articulated = articulated_grounded_hosts(contract, pose_type=pose_type)
+    sway_hosts = {
+        modules[mid].get('parent')
+        for mid in sway
+        if modules.get(modules[mid].get('parent'), {}).get('partClass') != 'hardware'
+    }
+    runtime = Skeleton(skeleton)
+    targets = {mid: runtime.by_name[module["bone"]] for mid, module in modules.items()}
+    runtime.apply("idle", 0.)
+    rest = {mid: math.atan2(bone.c, bone.a) for mid, bone in targets.items()}
+    rest_matrix = {mid: bone.matrix().copy() for mid, bone in targets.items()}
+    rest_inverse = {mid: np.linalg.inv(matrix[:, :2]) for mid, matrix in rest_matrix.items()}
+    # A planted two-leg stance shifts the entire held group with the torso.
+    # Its own grip travel remains bounded relative to the declared host.
+    host_local_grip = {}
+    for mid in sway:
+        if modules[mid].get('parent') in (articulated | sway_hosts):
+            host = targets[mid].parent
+            matrix = host.matrix()
+            host_local_grip[mid] = np.linalg.solve(matrix[:, :2], rest_matrix[mid][:, 2] - matrix[:, 2])
+    contours = contours or {}
+    points = []
+    for name, item in contours.items():
+        bone = runtime.by_name[item["bone"]]
+        origin = bone.matrix()
+        world = np.asarray(item["world"])
+        local = np.linalg.solve(origin[:, :2], (world - origin[:, 2]).T).T
+        points.append((item["module"], bone, local, world))
+    angles, travel, distortion = {}, {}, {}
+    for index in range(1, math.ceil(duration * fps * 4) + 1):
+        time = min(duration, index / (fps * 4))
+        runtime.apply("idle", time)
+        for mid, bone in targets.items():
+            angle = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - rest[mid]), 360.))
+            if angle > HARDWARE_WORLD_LIMIT_DEG + 1e-6 and angle > angles.get(mid, (0., 0.))[0]:
+                angles[mid] = (angle, time)
+            matrix = bone.matrix()
+            relative = matrix[:, :2] @ rest_inverse[mid]
+            error = float(np.max(np.abs(relative.T @ relative - np.eye(2))))
+            if error > 1e-5 or np.linalg.det(relative) <= 0:
+                distortion.setdefault(mid, time)
+            if mid in sway:
+                # Angular arc travel grows with the weapon length. Its grip pivot
+                # still obeys the same translation limit as other rigid hardware.
+                grip_reference = rest_matrix[mid][:, 2]
+                if mid in host_local_grip:
+                    host_matrix = bone.parent.matrix()
+                    grip_reference = host_matrix[:, :2] @ host_local_grip[mid] + host_matrix[:, 2]
+                distance = float(np.linalg.norm(matrix[:, 2] - grip_reference))
+                if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
+                    travel[mid] = distance, time
+        for mid, bone, local, world in points:
+            if mid in sway or (mid in (articulated | sway_hosts) and modules[mid].get('partClass') != 'hardware'):
+                continue
+            matrix = bone.matrix()
+            distance = float(np.linalg.norm(local @ matrix[:, :2].T + matrix[:, 2] - world, axis=1).max())
+            if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
+                travel[mid] = (distance, time)
+    return ([{"module": mid, "deformation": True, "time": time} for mid, time in distortion.items()] +
+            [{"module": mid, "degrees": round(angle, 6), "time": time}
+             for mid, (angle, time) in angles.items()] +
+            [{"module": mid, "pixels": round(distance, 6), "time": time}
+             for mid, (distance, time) in travel.items()])
+
+
+def _limit_hardware_travel(skeleton, modules, violations):
+    """Scale the baked offsets of hardware drivers and their actual ancestors."""
+    bones = {row["name"]: row.get("parent") for row in skeleton["bones"]}
+    tracks = skeleton["animations"]["idle"]["bones"]
+    ratios = {}
+    for issue in violations:
+        if "pixels" not in issue:
+            continue
+        ratio = .98 * HARDWARE_WORLD_LIMIT_PX / issue["pixels"]
+        bone = modules[issue["module"]]["bone"]
+        while bone is not None:
+            ratios[bone] = min(ratios.get(bone, 1.), ratio)
+            bone = bones[bone]
+    for bone, ratio in ratios.items():
+        for kind, keys in tracks.get(bone, {}).items():
+            fields = {"rotate": ("value",), "translate": ("x", "y"),
+                      "scale": ("x", "y")}.get(kind, ())
+            neutral = 1. if kind == "scale" else 0.
+            for key in keys:
+                for index, field in enumerate(fields):
+                    key[field] = neutral + ratio * (key[field] - neutral)
+                    curve = key.get("curve")
+                    if isinstance(curve, list):
+                        for control in (index * 4 + 1, index * 4 + 3):
+                            curve[control] = neutral + ratio * (curve[control] - neutral)
+
+
+def _bake_grips_with_hardware_limits(skel, module_contract, duration, fps, hardware_contours, *, pose_type=None):
+    from src.gates.contact_motion import bake_two_hand_grip, two_hand_grips
+    grips = two_hand_grips(module_contract.get("contacts", []))
+    general = module_contract.get("generalRig")
+    hardware_modules = _hardware_modules(module_contract) if general else {}
+    base = skel
+    for attempt in range(4):
+        skel = base
+        grip_failures = []
+        for grip in grips:
+            candidate = bake_two_hand_grip(skel, module_contract["modules"], grip, duration)
+            if candidate is None:
+                grip_failures.append(list(grip))
+            else:
+                skel = candidate
+        violations = (hardware_world_violations(skel, module_contract, duration, fps, hardware_contours, pose_type=pose_type)
+                      if general else [])
+        if not violations:
+            break
+        first = violations[0]
+        if "pixels" not in first or attempt == 3:
+            from src.studio.vision_schema import VisionReviewRequired
+            error = VisionReviewRequired(
+                f"硬件或握持组 {first['module']} 在 {first['time']:.3f}s 超过世界角度或轮廓位移上限。")
+            error.code = ("HARDWARE_WORLD_DEFORMATION" if "deformation" in first else
+                          "HARDWARE_WORLD_ROTATION" if "degrees" in first else "HARDWARE_WORLD_TRAVEL")
+            error.details = {"violations": violations}
+            raise error
+        base = copy.deepcopy(base)
+        _limit_hardware_travel(base, hardware_modules, violations)
+    return skel, grip_failures
 
 
 def smoothstep(a: float, b: float, v: np.ndarray) -> np.ndarray:
@@ -130,8 +277,79 @@ def build_contact_distance_field(parts_dir: Path, part_meta: Dict[str, Any], can
     return query
 
 
-def chain_weights(P: np.ndarray, joints: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Per-vertex weights along a bone chain (column 0 = parent anchor, columns 1..N = chain links)."""
+def build_overlap_pin_field(
+    parts_dir: Path,
+    cloth_meta: Dict[str, Any],
+    rear_metas: List[Dict[str, Any]],
+    canvas_w: int,
+    canvas_h: int,
+    *,
+    cover_px: int = 48,
+    falloff_px: int = 160,
+) -> Optional[Callable[[np.ndarray], np.ndarray]]:
+    """Lateral pin factor for cloth overlapping rigid rear pieces.
+
+    Cloth that covers rear material (or unpainted rear-empty space in the
+    immediate vicinity of rear material) is physically sandwiched against the
+    rear: when the bone chain rotates it by the same amount as the free end,
+    the overlap edge slides tangentially and opens wide transparent cracks,
+    because nothing underneath was ever painted (depth to the nearest visible
+    donor measured 130-350px on cape/coat overlaps — far beyond any backing
+    envelope). Vertices near the overlap boundary must therefore ride the
+    parent driver bone so the pinned side moves with the body, while the
+    free side keeps full chain weighting. The returned callable maps vertex
+    positions to a pin factor in [0, 1]: 1 inside the overlap cover zone,
+    decaying smoothly to 0 across `falloff_px` beyond it. Returns None when
+    there is no significant overlap."""
+    import cv2 as _cv2
+
+    rear_union = np.zeros((canvas_h, canvas_w), dtype=bool)
+    for meta in rear_metas:
+        x, y, w, h = meta["bbox"]
+        im_a = np.asarray(Image.open(parts_dir / meta["image"]).convert("RGBA"), dtype=np.uint8)[..., 3]
+        region = np.zeros((canvas_h, canvas_w), dtype=bool)
+        x1, y1 = min(canvas_w, x + w), min(canvas_h, y + h)
+        if x1 <= x or y1 <= y:
+            continue
+        region[y:y1, x:x1] = im_a[: y1 - y, : x1 - x] >= 128
+        rear_union |= region
+    if not rear_union.any():
+        return None
+    x, y, w, h = cloth_meta["bbox"]
+    cloth_a = np.asarray(Image.open(parts_dir / cloth_meta["image"]).convert("RGBA"), dtype=np.uint8)[..., 3]
+    cloth = np.zeros((canvas_h, canvas_w), dtype=bool)
+    x1, y1 = min(canvas_w, x + w), min(canvas_h, y + h)
+    cloth[y:y1, x:x1] = cloth_a[: y1 - y, : x1 - x] >= 128
+    if not cloth.any():
+        return None
+    kernel = np.ones((3, 3), np.uint8)
+    # Cover zone: cloth pixels within cover_px of opaque rear material,
+    # dilated by the mesh cell scale so boundary vertices fall inside.
+    near_rear = _cv2.dilate(rear_union.astype(np.uint8), kernel,
+                            iterations=max(1, int(math.ceil(cover_px)))).astype(bool)
+    zone = cloth & near_rear
+    if zone.sum() < 256:
+        return None
+    # Distance from the zone boundary outside the zone drives the falloff.
+    inv = (~zone).astype(np.uint8)
+    dist = _cv2.distanceTransform(inv, _cv2.DIST_L2, _cv2.DIST_MASK_PRECISE).astype(np.float64)
+
+    def query(P: np.ndarray) -> np.ndarray:
+        yy = np.clip(np.rint(P[:, 1]).astype(np.int64), 0, canvas_h - 1)
+        xx = np.clip(np.rint(P[:, 0]).astype(np.int64), 0, canvas_w - 1)
+        d = dist[yy, xx]
+        # Inside the zone d == 0 → pin 1; outside, smoothstep decay over falloff.
+        return 1.0 - smoothstep(0.0, float(falloff_px), d)
+
+    return query
+
+
+def chain_s_projection(P: np.ndarray, joints: np.ndarray) -> np.ndarray:
+    """Arc-length coordinate of every vertex's nearest point on the chain polyline.
+
+    Negative values sit before the root, values beyond the chain length past
+    the tip: the first/last segment axes extend infinitely, so cloth hanging
+    past the tip still receives a monotonically increasing parameter."""
     J = np.asarray(joints, dtype=np.float64)
     n = len(J) - 1
     seg = np.diff(J, axis=0)
@@ -151,6 +369,182 @@ def chain_weights(P: np.ndarray, joints: np.ndarray) -> Tuple[np.ndarray, np.nda
         take = dist < best_d
         best_d[take] = dist[take]
         s_par[take] = cum[i] + tc[take]
+    return s_par
+
+
+def chain_s_field(mask: np.ndarray, joints: np.ndarray) -> Optional[np.ndarray]:
+    """Cloth-surface arc-length field with boundary continuity across occlusion gaps.
+
+    A pure Euclidean projection of each pixel onto the chain misplaces cloth
+    islands the original art hides behind occluders. Where the chain bends or
+    ends, cloth continuing past the occlusion projects onto a constant chain
+    point: the island's parameters clamp flat and its vertices freeze while
+    the main body of the same cloth sways. Two rules repair the frame,
+    conservatively:
+    - clamped islands (the flatness is itself proof the projection is wrong:
+    real cloth never has zero parameter variance) continue downstream across
+    the occlusion gap, extending the near rim's parameter by the gap width —
+    the monotonic downstream direction is intrinsic to arc length;
+    - free islands whose own Euclidean parameterization already marches in
+    the continuation direction (checked against the inward-measured
+    directional derivative of the projection foot) keep their frame, only
+    re-anchored to exact rim continuity.
+    Everything else — single-island cloth, ambiguous contacts, frames that
+    already match — stays bit-identical to the legacy projection."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    ys, xs = np.nonzero(mask)
+    if xs.size == 0:
+        return None
+    coords = np.stack([xs + .5, ys + .5], axis=1)
+    s_euclid = chain_s_projection(coords, joints)
+    field = np.full(mask.shape, np.nan, dtype=np.float64)
+    field[ys, xs] = s_euclid
+    count, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=4)
+    if count <= 2:
+        return field
+    sizes = [(int((labels == i).sum()), i) for i in range(1, count)]
+    # Tiny antialiasing fragments (stray alpha specks along the rim) are not
+    # occlusion-separated cloth: below the same 500px floor the
+    # separated_soft_islands probe uses, they keep the Euclidean frame and,
+    # more importantly, must not activate the corrected query for the whole
+    # part — otherwise a single-island cloth would stop being bit-identical.
+    qualifying = [(size, island) for size, island in sizes if size >= CHAIN_ISLAND_MIN_AREA]
+    if not qualifying:
+        return field
+    main = max(qualifying)[1]
+    if len(qualifying) == 1:
+        return field
+    fragment_mask = np.zeros_like(mask)
+    for size, island in sizes:
+        if size < CHAIN_ISLAND_MIN_AREA:
+            fragment_mask |= (labels == island)
+            labels[labels == island] = main
+    interior = (labels == main)
+    if interior.sum() < 9:
+        return field
+    depth_in = cv2.distanceTransform(interior.astype(np.uint8), cv2.DIST_L2, 3)
+    cloth = np.isfinite(field)
+    height, width = mask.shape
+    for size, island in sorted((s, i) for s, i in qualifying if i != main):
+        iy, ix = np.nonzero(labels == island)
+        own = field[iy, ix]
+        clamped = float(np.ptp(own)) < max(4.0, 0.02 * float(np.linalg.norm(np.diff(
+            np.asarray(joints, dtype=np.float64), axis=0), axis=1).sum()))
+        # Fragments never anchor propagation: a stray alpha speck is not cloth
+        # surface, and letting it serve as the near rim would shift a real
+        # island's frame by accident of antialiasing noise. They keep their
+        # Euclidean parameters and stay out of `rest` entirely.
+        rest = cloth & (labels != island) & ~fragment_mask
+        if not rest.any():
+            continue
+        _, nearest_r = cv2.distanceTransformWithLabels((~rest).astype(np.uint8), cv2.DIST_L2, 5,
+                                                       labelType=cv2.DIST_LABEL_PIXEL)
+        rrows, rcols = np.nonzero(rest)
+        eroded_i = cv2.erode((labels == island).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        boundary = (labels == island) & ~eroded_i
+        if not boundary.any():
+            boundary = labels == island
+        by, bx = np.nonzero(boundary)
+        deltas = []
+        weights = []
+        for py, px in zip(by, bx):
+            idx = nearest_r[py, px] - 1
+            if idx < 0 or idx >= len(rrows):
+                continue
+            sy, sx = int(rrows[idx]), int(rcols[idx])
+            if not np.isfinite(field[sy, sx]):
+                continue
+            gap = math.hypot(px - sx, py - sy)
+            if gap < 1.5:
+                continue
+            ux, uy = (px - sx) / gap, (py - sy) / gap
+            rim_s = float(field[sy, sx])
+            if clamped:
+                # Arc length grows downstream along the cloth. The island
+                # continues under the occluder, so its rim parameter extends
+                # the near rim by the crossing span. Where the near rim is
+                # itself clamped flat (chain corner) the inward derivative is
+                # unmeasurable and the physical best estimate is still the
+                # downstream span.
+                continued = rim_s + gap
+            else:
+                sample = 6.0
+                xi = int(round(sx - ux * sample))
+                yi = int(round(sy - uy * sample))
+                if not (0 <= xi < width and 0 <= yi < height and interior[yi, xi] and depth_in[yi, xi] >= 1.0):
+                    continue
+                inner = float(field[yi, xi])
+                along = ux * (sx - xi) + uy * (sy - yi)
+                if along <= 1.0:
+                    continue
+                rate = (rim_s - inner) / along
+                if abs(rate) > 2.0:
+                    continue
+                # Rim continuity only: a free island already carries its own
+                # interior parameterization, so the crossing contributes no
+                # span estimate, just the anchor.
+                continued = rim_s + rate * gap
+            deltas.append(continued - float(field[py, px]))
+            weights.append(1.0 / gap)
+        if len(deltas) < 3:
+            continue
+        # One cloth is one parameter frame: the occlusion continuation is a
+        # rigid shift of the island's own Euclidean parameterization, not a
+        # per-pixel overwrite. Close rim contacts dominate the weighted
+        # median; wide lateral contacts are down-weighted by distance.
+        order = np.argsort(deltas)
+        deltas = np.asarray(deltas, dtype=float)[order]
+        weights = np.asarray(weights, dtype=float)[order]
+        cumulative = np.cumsum(weights)
+        shift = float(deltas[np.searchsorted(cumulative, cumulative[-1] / 2.0)])
+        if abs(shift) < 1e-9:
+            continue
+        for py, px in zip(iy, ix):
+            field[py, px] = field[py, px] + shift
+    return field
+
+
+def chain_weights(P: np.ndarray, joints: np.ndarray, s_field=None, s_query=None) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-vertex weights along a bone chain (column 0 = parent anchor, columns 1..N = chain links).
+
+    `s_query` optionally supplies per-vertex arc-length coordinates from
+    chain_s_field (mask-continuity corrected); when omitted every vertex uses
+    the plain Euclidean projection, exactly as before."""
+    J = np.asarray(joints, dtype=np.float64)
+    n = len(J) - 1
+    seg = np.diff(J, axis=0)
+    L = np.maximum(np.linalg.norm(seg, axis=1), 1e-9)
+    cum = np.concatenate([[0.0], np.cumsum(L)])
+    if s_query is not None:
+        s_par = np.asarray(s_query, dtype=np.float64)
+        # best_d is only diagnostic: keep the Euclidean distance for callers.
+        best_d = np.full(len(P), np.inf, dtype=np.float64)
+        for i in range(n):
+            d = seg[i] / L[i]
+            rel = P - J[i]
+            t = rel @ d
+            hi = np.inf if i == n - 1 else L[i]
+            lo = -np.inf if i == 0 else 0.0
+            q = J[i] + np.clip(t, lo, hi)[:, None] * d
+            dist = np.linalg.norm(P - q, axis=1)
+            take = dist < best_d
+            best_d[take] = dist[take]
+    else:
+        s_par = chain_s_projection(P, joints)
+        best_d = np.full(len(P), np.inf, dtype=np.float64)
+        for i in range(n):
+            d = seg[i] / L[i]
+            rel = P - J[i]
+            t = rel @ d
+            lo = -np.inf if i == 0 else 0.0
+            hi = np.inf if i == n - 1 else L[i]
+            q = J[i] + np.clip(t, lo, hi)[:, None] * d
+            dist = np.linalg.norm(P - q, axis=1)
+            take = dist < best_d
+            best_d[take] = dist[take]
     r = 0.35 * float(L.min())
     Wt = np.zeros((len(P), n + 1), dtype=np.float64)
     edges = np.concatenate([[0.0], cum[1:-1]])
@@ -191,12 +585,70 @@ def _sparse_weights(cols: List[np.ndarray], names: List[str], max_influences: in
     return out
 
 
+def chain_continuity_query(parts_dir: Path, part_meta: Dict[str, Any], joints: np.ndarray,
+                           canvas_w: int, canvas_h: int) -> Optional[Callable[[np.ndarray], np.ndarray]]:
+    """Per-vertex cloth arc-length query honouring boundary continuity across occlusion gaps.
+
+    Builds the corrected s field once over the part's opaque mask and returns
+    a vertex-position lookup. Vertices outside the mask (mesh hull padding)
+    fall back to the nearest cloth pixel's corrected value when there is one,
+    so island edge weights stay consistent with the visible surface. Returns
+    None when no multi-island correction applies or OpenCV is unavailable, in
+    which case weighting keeps the plain Euclidean projection bit-identical."""
+    x, y, w, h = part_meta["bbox"]
+    im_a = np.asarray(Image.open(parts_dir / part_meta["image"]).convert("RGBA"), dtype=np.uint8)[..., 3]
+    if not im_a.size:
+        return None
+    mask = np.zeros((canvas_h, canvas_w), dtype=bool)
+    x1, y1 = min(canvas_w, x + w), min(canvas_h, y + h)
+    if x1 <= x or y1 <= y:
+        return None
+    mask[y:y1, x:x1] = im_a[: y1 - y, : x1 - x] >= 120
+    if not mask.any():
+        return None
+    field = chain_s_field(mask, joints)
+    if field is None:
+        return None
+    ys, xs = np.nonzero(mask)
+    coords = np.stack([xs + .5, ys + .5], axis=1)
+    base = chain_s_projection(coords, joints)
+    cloth_values = field[ys, xs]
+    changed = np.isfinite(cloth_values) & (np.abs(cloth_values - base) > 1e-9)
+    if not changed.any():
+        return None
+    try:
+        import cv2
+        _, nearest = cv2.distanceTransformWithLabels((~mask).astype(np.uint8), cv2.DIST_L2, 5,
+                                                     labelType=cv2.DIST_LABEL_PIXEL)
+        seed_y, seed_x = ys[nearest - 1], xs[nearest - 1]
+    except ImportError:
+        seed_y = seed_x = None
+
+    def query(P: np.ndarray) -> Optional[np.ndarray]:
+        yy = np.clip(np.rint(P[:, 1]).astype(np.int64), 0, canvas_h - 1)
+        xx = np.clip(np.rint(P[:, 0]).astype(np.int64), 0, canvas_w - 1)
+        inside = mask[yy, xx]
+        values = np.full(len(P), np.nan, dtype=np.float64)
+        values[inside] = field[yy[inside], xx[inside]]
+        missing = ~np.isfinite(values)
+        if missing.any() and seed_y is not None:
+            sy, sx = seed_y[yy[missing], xx[missing]], seed_x[yy[missing], xx[missing]]
+            values[missing] = field[sy, sx]
+        if not np.isfinite(values).all():
+            return None
+        return values
+
+    return query
+
+
 def _compute_mesh_weights(
     recipe: Dict[str, Any],
     P: np.ndarray,
     bone_pos_canvas: Dict[str, np.ndarray],
     chains_info: Dict[str, Dict[str, Any]],
     contact_fields: Dict[str, Callable[[np.ndarray], np.ndarray]],
+    pin_query: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    s_query: Optional[Callable[[np.ndarray], Optional[np.ndarray]]] = None,
 ) -> Tuple[List[List[Tuple[str, float]]], str]:
     """Compute per-vertex bone weights for a mesh recipe + optional `contact_overrides`."""
     rtype = recipe["recipe"]
@@ -212,8 +664,18 @@ def _compute_mesh_weights(
     elif rtype == "chain":
         cname = recipe["chain"]
         cinfo = chains_info[cname]
-        w, _ = chain_weights(P, cinfo["joints"])
+        s_values = s_query(P) if s_query is not None else None
+        w, _ = chain_weights(P, cinfo["joints"], s_query=s_values)
         names = [cinfo["parent"]] + list(cinfo["bones"])
+        if pin_query is not None:
+            # Overlap pinning: cloth vertices near the rest overlap boundary
+            # consolidate weight onto the parent driver bone so the pinned
+            # side rides the body instead of sliding tangentially across
+            # unpainted rear space. The free side keeps full chain weighting.
+            pin = np.clip(pin_query(P), 0.0, 1.0)
+            w = w.copy()
+            w[:, 1:] = w[:, 1:] * (1.0 - pin)[:, None]
+            w[:, 0] = 1.0 - w[:, 1:].sum(axis=1)
         cols = [w[:, i] for i in range(w.shape[1])]
         slot_bone = recipe.get("slot_bone", cinfo["parent"])
     elif rtype in ("linear_y", "linear_x"):
@@ -308,6 +770,25 @@ def _compute_mesh_weights(
         cols = [base_w] + ws_list
         names = [base_bone] + cnames
         slot_bone = recipe.get("slot_bone", base_bone)
+    elif rtype == "planted":
+        # Grounded long weapon: the sway driver rotates around its grip pivot while a
+        # static plant bone at the ground tip holds the contact end in place. The pin
+        # lives purely in vertex weights, so baking or calibration scaling of the
+        # driver motion can never lift or slide the tip.
+        driver = recipe["bone"]
+        plant_bone = recipe["plant_bone"]
+        pivot = np.asarray(recipe["pivot"], dtype=np.float64)
+        tip = np.asarray(recipe["tip"], dtype=np.float64)
+        axis = tip - pivot
+        length = float(np.linalg.norm(axis))
+        if length < 32.0:
+            raise ValueError("planted weapon requires a shaft length of at least 32px")
+        u0, u1 = recipe.get("blend", [0.5, 0.9])
+        f = np.clip(((P - pivot) @ axis) / (length * length), 0.0, 1.0)
+        u = smoothstep(float(u0), float(u1), f)
+        cols = [1.0 - u, u]
+        names = [driver, plant_bone]
+        slot_bone = recipe.get("slot_bone", driver)
     elif rtype == "contact_dist":
         base_bone = recipe["base_bone"]
         contacts = recipe["contacts"]  # list of {part, bone, d_in, d_out}
@@ -504,6 +985,27 @@ def build_rig(
         chains_bones_map[cname] = link_names
 
     # 2. Convert bone rows to Spine local coordinates
+    # Chain bones are emitted after every driver row, but a soft child driver
+    # may legitimately parent onto a parent chain link. Reorder rows so every
+    # parent precedes its children before local coordinates are derived.
+    row_names = {row["name"] for row in rows}
+    ordered_rows: List[Dict[str, Any]] = []
+    remaining = list(rows)
+    placed = set()
+    while remaining:
+        progress = False
+        leftovers = []
+        for row in remaining:
+            if row["parent"] is None or row["parent"] in placed or row["parent"] not in row_names:
+                ordered_rows.append(row)
+                placed.add(row["name"])
+                progress = True
+            else:
+                leftovers.append(row)
+        if not progress:
+            raise ValueError("Bone parent rows form a cycle or reference a missing bone")
+        remaining = leftovers
+    rows = ordered_rows
     world_map: Dict[str, Tuple[np.ndarray, float]] = {}
     bone_pos_canvas: Dict[str, np.ndarray] = {}
     bones_json: List[Dict[str, Any]] = []
@@ -609,8 +1111,85 @@ def build_rig(
         if pn in by_part
     }
 
+    # 3b. Overlap pin fields for soft chain pieces: cloth overlapping rigid
+    # kinematically-connected rear pieces pins its overlap boundary onto the
+    # parent driver bone, so the covered edge moves with the body instead of
+    # shearing open transparent cracks. Modules without parents (floaters,
+    # ground shadows) are excluded: they are never a pinned rear.
+    pin_fields: Dict[str, Callable[[np.ndarray], np.ndarray]] = {}
+    if module_contract:
+        from .module_rig import BODY_ROLES
+        contract_mods = {m["id"]: m for m in module_contract.get("modules", [])}
+
+        def _ancestors(mid: str) -> set:
+            chain = set()
+            cur = mid
+            guard = 0
+            while cur is not None and cur not in chain and guard < 64:
+                chain.add(cur)
+                row = contract_mods.get(cur)
+                cur = row.get("parent") if row else None
+                guard += 1
+            return chain
+
+        for pname, sspec in skin_specs.items():
+            if sspec.get("recipe") != "chain" or pname not in by_part:
+                continue
+            cloth_mod = contract_mods.get(sspec.get("module_id") or "")
+            if cloth_mod is None:
+                continue
+            cloth_anc = _ancestors(cloth_mod["id"])
+            rear_metas = []
+            for rear in parts:
+                if rear["name"] == pname:
+                    continue
+                if not rear.get("enabled", True):
+                    # Disabled pieces render no slot and contribute no pixels;
+                    # their stale masks must never pin live cloth weights.
+                    continue
+                # Rigid anatomy anchors the cloth edge regardless of draw
+                # order: armour painted above the cloth at rest is still the
+                # surface the fabric rests against, and the cloth edge must
+                # stay glued to it instead of shearing open a vacuum crack.
+                # (Soft pieces are filtered below; effects, weapons and
+                # ground are filtered by the body-role whitelist.)
+                rmod = contract_mods.get(rear.get("module_id") or rear.get("moduleId") or "")
+                if rmod is None:
+                    continue
+                if rmod.get("shape") == "soft" or rmod.get("motionType") == "soft":
+                    continue
+                # Only body anatomy is a physically-pinned rear: a rigid
+                # weapon, effect, or prop under the cloth is not a backing
+                # surface, and treating it as one would pin the cloth edge
+                # onto empty air around thin props.
+                if (rmod.get("role") or "") not in BODY_ROLES:
+                    continue
+                rid = rmod["id"]
+                if rmod.get("parent") is None and rid not in cloth_anc:
+                    # Independent floater (ground shadow, prop, pet): never a
+                    # pinned rear. A kinematic chain root (legs) is reachable
+                    # through the cloth's own ancestry.
+                    continue
+                if rid in cloth_anc or cloth_anc & _ancestors(rid):
+                    rear_metas.append(rear)
+            if not rear_metas:
+                continue
+            # Resolution-scale the pinned band: measured at 4096px-tall
+            # canvases, the cover zone needs ~48px of sandwich margin and a
+            # ~160px weight transition across the cloth width.
+            hscale = max(1.0, H / 4096.0)
+            query = build_overlap_pin_field(
+                pdir, by_part[pname], rear_metas, W, H,
+                cover_px=int(round(48 * hscale)),
+                falloff_px=int(round(160 * hscale)))
+            if query is not None:
+                pin_fields[pname] = query
+
     # 4. Build padded images, slots, and region/mesh attachments
     att_report: List[Dict[str, Any]] = []
+    general = bool(module_contract and module_contract.get("generalRig"))
+    hardware_modules = _hardware_modules(module_contract) if general else {}
+    hardware_contours = {}
     for p in parts:
         name = p["name"]
         im = pad_image(pdir / p["image"], img_dir / f"{name}.png", pad=PAD)
@@ -641,7 +1220,13 @@ def build_rig(
         elif att_type == "mesh":
             cell = int(sspec.get("cell", 18))
             P_canvas, uv, tris, hull = grid_mesh(im, (bx, by_), cell=cell)
-            ws, slot_bone = _compute_mesh_weights(sspec, P_canvas, bone_pos_canvas, chains_info, contact_fields)
+            # grid_mesh emits canvas coordinates already (padded-bbox origin),
+            # so the pin field can be queried directly.
+            s_query_fn = None
+            if sspec.get("recipe") == "chain" and sspec.get("chain") in chains_info and module_contract:
+                s_query_fn = chain_continuity_query(pdir, p, chains_info[sspec["chain"]]["joints"], W, H)
+            ws, slot_bone = _compute_mesh_weights(sspec, P_canvas, bone_pos_canvas, chains_info, contact_fields,
+                                                  pin_query=pin_fields.get(name), s_query=s_query_fn)
             verts: List[Union[int, float]] = []
             for xy, ww in zip(P_canvas, ws):
                 verts.append(len(ww))
@@ -666,6 +1251,14 @@ def build_rig(
         if p.get("enabled", True):
             skel["slots"].append({"name": name, "bone": slot_bone, "attachment": name})
         skel["skins"][0]["attachments"][name] = {name: att}
+        module_id = sspec.get("module_id")
+        if p.get("enabled", True) and module_id in hardware_modules:
+            import cv2
+            samples = cv2.findNonZero((im[..., 3] > 0).astype(np.uint8))
+            if samples is not None:
+                hull = cv2.convexHull(samples).reshape(-1, 2).astype(float)
+                world = [to_spine((bx + x + .5, by_ + y + .5)).tolist() for x, y in hull]
+                hardware_contours[name] = {"module": module_id, "bone": slot_bone, "world": world}
         att_report.append({
             "part": name, "attachment": att_type, "recipe": recipe_label, "bone": slot_bone,
             "semanticRole": sspec.get("semantic_role") or sspec.get("role") or bone_roles.get(sspec.get("bone")),
@@ -686,14 +1279,33 @@ def build_rig(
     ik_driven = {bn for c in ik_json for bn in c.get("bones", [])}
     ik_targets = {c.get("target") for c in ik_json if c.get("target")}
 
+    native_translation_bones = set()
     if include_animation:
         parent_world_rot = {
             b.name: (math.degrees(math.atan2(b.parent.c, b.parent.a)) if b.parent is not None else 0.0)
             for b in sk.bones
         }
         if module_contract:
-            from .module_rig import resolve_module_motion
+            from .module_rig import articulated_grounded_hosts, integrated_sway_weapons, resolve_module_motion
             motion = resolve_module_motion(rig_spec, preset, duration=duration)
+            if module_contract.get("generalRig"):
+                by_id = {module["id"]: module for module in module_contract["modules"]}
+                native_translation_bones = {by_id[mid]["bone"] for mid in articulated_grounded_hosts(
+                    module_contract, pose_type=rig_spec.get("pose_type"))}
+                hardware = {module["bone"] for module in by_id.values()
+                            if module.get("partClass") == "hardware"}
+                for module in by_id.values():
+                    if module["role"] == "weapon" and module.get("parent") in by_id:
+                        hardware.add(by_id[module["parent"]]["bone"])
+                sway = {by_id[mid]["bone"] for mid in integrated_sway_weapons(module_contract)}
+                heads = {row["bone"] for row in by_id.values() if row["role"] in {"head", "face"}}
+                for bone in (hardware - sway) | heads:
+                    rotation = motion.get(bone, {}).get("rotate", [])
+                    bound = 2 * gain * sum(abs(amplitude) for amplitude, _, _ in rotation)
+                    limit = HARDWARE_WORLD_LIMIT_DEG if bone in hardware else 3.5
+                    if bound > limit:
+                        motion[bone]["rotate"] = [(amplitude * limit / bound, harmonic, phase)
+                                                   for amplitude, harmonic, phase in rotation]
         else:
             motion = resolve_preset_motion(
                 preset, bone_names=[b.name for b in sk.bones], chains=chains_bones_map,
@@ -717,7 +1329,7 @@ def build_rig(
                 )
                 tl["rotate"] = bezier_keys([(v, d)], ["value"], times)
             if "tx" in ch or "ty" in ch:
-                tx_gain = gain * height_scale
+                tx_gain = gain if bname in native_translation_bones else gain * height_scale
                 times, vx, dx = _keyframes(_fn_from(ch.get("tx"), duration, tx_gain), duration, key_step)
                 _, vy, dy = _keyframes(_fn_from(ch.get("ty"), duration, tx_gain), duration, key_step)
                 pa = math.radians(parent_world_rot[bname])
@@ -734,22 +1346,49 @@ def build_rig(
             if tl:
                 anim_bones[bname] = tl
 
+        if general:
+            for module in module_contract["modules"]:
+                margin = module.get("effectDriftMarginPx")
+                bone_tracks = anim_bones.get(module["bone"], {})
+                keys = bone_tracks.get("translate", [])
+                if margin is None or not keys:
+                    continue
+                # Each cubic lies inside the convex hull of its keys and control points.
+                positions = [(key["x"], key["y"]) for key in keys]
+                positions.extend((curve[x], curve[y]) for key in keys
+                                 if isinstance(curve := key.get("curve"), list)
+                                 for x, y in ((1, 5), (3, 7)))
+                peak = max(math.hypot(x, y) for x, y in positions)
+                if peak + 2 > margin:
+                    del bone_tracks["translate"]
+                    if not bone_tracks:
+                        del anim_bones[module["bone"]]
+
         idle_anim = {"bones": anim_bones}
+        if module_contract and module_contract.get("generalRig"):
+            effect_slots = {}
+            for module in module_contract["modules"]:
+                if module.get("partClass") != "effect" or module["motionProfile"] == "static":
+                    continue
+                ratio = rig_spec.get("canvas_motion_ratios", {}).get(module["id"], 1.)
+                depth = min(.12, .07 * gain * module.get("motion_scale", 1.) * ratio)
+                keys = []
+                for i in range(33):
+                    channel = round(255 * (1 - depth * (1 - math.cos(i * math.pi / 8)) / 2))
+                    keys.append({"time": i * duration / 32, "color": f"{channel:02x}" * 3})
+                for piece in module["pieces"]:
+                    effect_slots[piece] = {"rgb": keys}
+            if effect_slots:
+                idle_anim["slots"] = effect_slots
         check_zero_at_start(idle_anim)
         skel["animations"]["idle"] = idle_anim
 
     grip_failures = []
-    if module_contract and include_animation:
-        from src.gates.contact_motion import bake_two_hand_grip, two_hand_grips
-        for grip in two_hand_grips(module_contract.get('contacts', [])):
-            candidate = bake_two_hand_grip(skel, module_contract['modules'], grip, duration)
-            if candidate is None:
-                grip_failures.append(list(grip))
-            else:
-                skel = candidate
     module_preflight = None
     if module_contract and include_animation:
         from .module_rig import preflight_module_motion
+        skel, grip_failures = _bake_grips_with_hardware_limits(
+            skel, module_contract, duration, fps, hardware_contours, pose_type=rig_spec.get("pose_type"))
         module_preflight = preflight_module_motion(skel, rig_spec, duration=duration)
     skel["skeleton"]["hash"] = hashlib.sha1(json.dumps(skel, sort_keys=True).encode("utf-8")).hexdigest()[:22]
     spine_filename = f"{character}.spine.json"
@@ -797,6 +1436,8 @@ def build_rig(
     if module_contract:
         report["moduleContract"] = module_contract
         report["moduleMotionPreflight"] = module_preflight
+        if general:
+            report["hardwareContours"] = hardware_contours
         source = pj.get("source")
         if isinstance(source, str) and source.strip():
             src = Path(source)

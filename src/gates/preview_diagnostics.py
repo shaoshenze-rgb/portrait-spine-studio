@@ -680,30 +680,110 @@ def inspect_dynamic_silhouette_ghost(renderer, parts_dir, material, modules, tim
     }, worst
 
 
+def _rigid_gap_groups(renderer, modules, times):
+    """Group rigid region slots whose actual canvas transforms agree at every inspected pose."""
+    from src.pipeline.local_hidden_backing import slot_canvas_motion
+
+    sk = getattr(renderer, 'sk', None)
+    if sk is None or not hasattr(renderer, '_canvas_sx'):
+        return []
+    rigid_bones = {m['bone'] for m in modules if m.get('shape') == 'rigid' and m.get('bone')}
+    groups = []
+    motions = {}
+    for slot in sk.slots:
+        name, bone = slot['name'], slot['bone']
+        if bone not in rigid_bones:
+            continue
+        attachment = sk.attachments.get(name, {}).get(slot.get('attachment'), {})
+        if not attachment or attachment.get('type', 'region') != 'region':
+            continue
+        if bone not in motions:
+            motions[bone] = np.stack([slot_canvas_motion(renderer, bone, time) for time in times])
+        motion = motions[bone]
+        linear = motion[:, :2, :2]
+        if not np.allclose(np.linalg.det(linear), 1, atol=1e-5) or not np.allclose(
+            linear @ linear.transpose(0, 2, 1), np.eye(2), atol=1e-5
+        ):
+            continue
+        for group_motion, names in groups:
+            if np.allclose(group_motion, motion, atol=1e-6, rtol=0):
+                names.add(name)
+                break
+        else:
+            groups.append((motion, {name}))
+    return [(motion, names) for motion, names in groups
+            if not np.allclose(motion, np.eye(3), atol=1e-6, rtol=0)]
+
+
+def _rigid_voids(renderer, groups, time_index, time, rest_alpha, missing):
+    """Subtract only old transparent pixels carried inside an independently enclosed rigid group."""
+    height, width = missing.shape
+    size = (width, height)
+    native_size = rest_alpha.shape[::-1]
+    rest_image = Image.fromarray(rest_alpha)
+    for motion, names in groups:
+        transform = motion[time_index]
+        if np.allclose(transform, np.eye(3), atol=1e-6, rtol=0):
+            continue
+        # Move the native alpha before downsampling, as for the posed render.
+        # Moving quarter-resolution alpha first can close a thin original void.
+        moved = rest_image.transform(
+            native_size, Image.Transform.AFFINE, np.linalg.inv(transform)[:2].ravel(),
+            resample=Image.Resampling.BILINEAR, fillcolor=255,
+        )
+        transported = np.asarray(moved.resize(size)) < 40
+        if not (transported & missing).any():
+            continue
+        isolated = renderer.frame(time, slot_names=names)[..., 3]
+        enclosed, _ = _interior_transparency(Image.fromarray(isolated).resize(size))
+        missing &= ~(transported & enclosed)
+    return missing
+
+
 def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, material=None, stress_renderer=None):
     out=Path(out_dir);times=sorted(frames);base=frames[0.]
-    report={'sample_times':times,'gap_detection_scope':'new enclosed transparent holes; open contacts are shown by angle and material seam crops',
+    report={'sample_times':times,'gap_detection_scope':'new enclosed transparent holes after rigid void transport; open contacts are shown by angle and material seam crops',
             'new_gap':{'area_px':0,'time':0.,'bbox':None},'relative_angles':[]}
-    # Work at quarter resolution for detection, retain native crops for review.
-    size=(max(1,base.shape[1]//4),max(1,base.shape[0]//4))
-    initial=np.asarray(Image.fromarray(base[...,3]).resize(size))
-    interior=np.asarray(Image.fromarray(initial).filter(ImageFilter.MinFilter(5)))>180
-    for t,frame in frames.items():
-        alpha=np.asarray(Image.fromarray(frame[...,3]).resize(size))
-        reference=np.zeros((*interior.shape,4),np.uint8);reference[...,3]=interior*255
-        transparent=alpha<40;labels=_components(transparent)
-        exterior=np.unique(np.concatenate((labels[0],labels[-1],labels[:,0],labels[:,-1])))
-        enclosed=transparent & ~np.isin(labels,exterior)
-        current=np.zeros_like(reference);current[...,3]=np.where(enclosed,0,255)
-        regions=check_missing_original_regions(reference,current,min_area=4)
-        if regions and regions[0]['area_px']*16>report['new_gap']['area_px']:
-            report['new_gap']={'area_px':regions[0]['area_px']*16,'time':t,
-                               'bbox':[v*4 for v in regions[0]['bbox']]}
     contract=renderer.build_report.get('moduleContract',{}) if hasattr(renderer,'build_report') else {}
     if not contract:
         import json
         contract=json.loads((renderer.rig_dir/'rig-build-report.json').read_text()).get('moduleContract',{})
     modules=contract.get('modules',[])
+    groups = _rigid_gap_groups(renderer, modules, times)
+    # Work at quarter resolution for detection, retain native crops for review.
+    size = (max(1, base.shape[1] // 4), max(1, base.shape[0] // 4))
+    initial = np.asarray(Image.fromarray(base[..., 3]).resize(size))
+    interior = np.asarray(Image.fromarray(initial).filter(ImageFilter.MinFilter(5))) > 180
+    reference = np.zeros((*interior.shape, 4), np.uint8)
+    reference[..., 3] = interior * 255
+    # Pre-existing enclosed holes/slits of the rest artwork move with their owner
+    # part. Recognize their rigid-followed copy exactly as inspect_exposure_stress
+    # does, so only genuinely new tears count as gaps; expansion beyond the
+    # old-hole footprint still remains in the missing mask.
+    rest_holes_mask, rest_holes_labels = _interior_transparency(initial)
+    rest_hole_records = _hole_records(rest_holes_mask, rest_holes_labels)
+    max_hole_shift = max(3, round(min(initial.shape) * .18))
+    for index, t in enumerate(times):
+        if t == 0.:
+            continue
+        alpha = Image.fromarray(frames[t][..., 3]).resize(size)
+        enclosed, spans = _interior_transparency(alpha)
+        # A closing silhouette can enclose pre-existing exterior air. Only
+        # transparent pixels that replace solid rest interior are candidates.
+        missing = enclosed & interior
+        if not missing.any():
+            continue
+        missing = _rigid_voids(renderer, groups, index, t, base[..., 3], missing)
+        followed = _followed_rest_holes(rest_hole_records, enclosed, spans, max_shift=max_hole_shift)
+        missing &= ~followed
+        if not missing.any():
+            continue
+        current = np.zeros_like(reference)
+        current[..., 3] = np.where(missing, 0, 255)
+        regions = check_missing_original_regions(reference, current, min_area=4)
+        if regions and regions[0]['area_px']*16>report['new_gap']['area_px']:
+            report['new_gap']={'area_px':regions[0]['area_px']*16,'time':t,
+                               'bbox':[v*4 for v in regions[0]['bbox']]}
     arms=[m for m in modules if m.get('role') in ('arm','upper_arm','forearm','hand')]
     anchors=[m for m in modules if m.get('role') in ('head','torso','body')]
     rows=[];rigid_error=0.
@@ -726,10 +806,74 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
     for t in times:
         renderer.pose(t)
         for m in modules:
-            if m.get('shape')=='rigid':
+            if m.get('shape')=='rigid' and m.get('partClass') != 'effect':
                 matrix=renderer.sk.by_name[m['bone']].matrix()[:,:2]
                 rigid_error=max(rigid_error,float(np.abs(np.linalg.svd(matrix,compute_uv=False)-1).max()))
     report['rigid_max_singular_deviation']=rigid_error
+    # Planted weapon tips must stay within 0.5px of their rest ground contact
+    # for the whole loop. Drift is measured on the actual skinned mesh
+    # vertices nearest the rest contact point, so an open lift-off gap cannot
+    # hide behind enclosed-hole-only gap accounting.
+    planted_report={}
+    has_planted=any((m.get('plantedParts')or[])and isinstance(m.get('plantTip'),(list,tuple))and len(m.get('plantTip'))==2 for m in modules)
+    slot_by_name={row['name']:row for row in renderer.sk.slots}if has_planted else {}
+    alpha_nz=np.nonzero(base[...,3]>8)
+    body_h=float(alpha_nz[0].max()-alpha_nz[0].min()+1)if alpha_nz[0].size else float(base.shape[0])
+    tip_limit=max(0.5,0.5*body_h/1080.0)
+    for m in modules:
+        planted=[name for name in (m.get('plantedParts')or[])if name in slot_by_name]
+        tip=m.get('plantTip')
+        if not planted or not isinstance(tip,(list,tuple))or len(tip)!=2:
+            continue
+        tip_xy=np.asarray(tip,dtype=float)*np.array([float(getattr(renderer,'_canvas_sx',1.0)),float(getattr(renderer,'_canvas_sy',1.0))])
+        record={'pieces':planted,'maxTipDriftPx':0.0,'time':0.0,'measuredPieces':[],'limitPx':tip_limit,'passed':True}
+        renderer.pose(None)
+        rest_vertices={}
+        anchor_index={}
+        plant_bi=renderer.sk.bone_index.get(m.get('plantBone'))
+        for name in planted:
+            slot=slot_by_name[name]
+            world,_,_,att=renderer.sk.attachment_vertices(slot)
+            rest=np.asarray(renderer.to_canvas(world),dtype=float)
+            # Measure every fully pinned vertex (plant weight >= 0.99), independent
+            # of any radius or the declared tip: a tampered plantTip cannot narrow
+            # the anchor set, and render scale cannot cut vertices out.
+            idx=np.array([],dtype=int)
+            if plant_bi is not None and att.get('type')=='mesh' and len(att.get('vertices',[]))!=len(att.get('uvs',[])):
+                data=att['vertices'];i=0;k=0
+                n=len(rest)
+                pw=np.zeros(n)
+                while i<len(data) and k<n:
+                    cnt=int(data[i]);i+=1
+                    for _ in range(cnt):
+                        bi,wt=int(data[i]),float(data[i+3]);i+=4
+                        if bi==plant_bi:pw[k]=wt
+                    k+=1
+                idx=np.nonzero(pw>=0.99)[0]
+            rest_vertices[name]=rest
+            anchor_index[name]=idx
+        for t in times:
+            renderer.pose(t)
+            for name in planted:
+                if not len(anchor_index[name]):
+                    continue
+                world,_,_,_=renderer.sk.attachment_vertices(slot_by_name[name])
+                cur=np.asarray(renderer.to_canvas(world),dtype=float)
+                if cur.shape!=rest_vertices[name].shape:
+                    continue
+                idx=anchor_index[name]
+                drift=float(np.linalg.norm(cur[idx]-rest_vertices[name][idx],axis=1).max())
+                if drift>record['maxTipDriftPx']:
+                    record['maxTipDriftPx']=drift;record['time']=t
+                if name not in record['measuredPieces']:
+                    record['measuredPieces'].append(name)
+        # Every declared planted piece must contribute measured pin anchors:
+        # a piece whose weights are all blended (< 0.99) is not anchored at all
+        # and must not hide behind a sibling that is.
+        record['passed']=(sorted(record['measuredPieces'])==sorted(planted))and record['maxTipDriftPx']<=tip_limit
+        planted_report[m['id']]=record
+    if planted_report:
+        report['planted_tip']=planted_report
     report['material_seams'] = _material_seams(frames, times, parts_dir, material) if parts_dir is not None and material else []
     rows.extend(('Seam: ' + ' / '.join(record['pair']), record) for record in report['material_seams'])
     if stress_renderer is not None and parts_dir is not None and material:

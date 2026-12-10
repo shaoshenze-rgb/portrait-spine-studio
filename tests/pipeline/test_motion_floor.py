@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from src.gates.motion_floor import (REFERENCE, evaluate_motion_floor, measure_screen_track, motion_binding, motion_structure_issues, requires_motion_floor,
-                                    _same_patched_pixels, _verify_exposure_proof, _visibility)
+                                    _general_support_exemptions, _same_patched_pixels, _verify_exposure_proof, _visibility)
 from src.studio.server import StudioJobManager
 
 
@@ -32,6 +32,134 @@ class MotionFloorTests(unittest.TestCase):
                'canvas_diagnostics': {'motion_floor': report, 'exposure_stress': {'status': 'pass'}}}
         self.assertEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'needs_fix'}, job)[0], 'red')
         self.assertNotEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'approved_locked', 'locked': True}, job)[0], 'red')
+
+    def test_general_held_hardware_requires_real_amplitude(self):
+        modules = {row['id']: dict(row, generalRig=True, pieces=[row['id']])
+                   for row in self.modules if row['role'] != 'arm'}
+        modules['torso'].update(parent='lower_body', shape='rigid', motionProfile='sway')
+        modules['weapon'].update(parent='torso', shape='rigid', motionProfile='follow')
+        modules['lower_body'] = dict(id='lower_body', role='lower_body', parent=None,
+            pieces=['lower_body'], shape='rigid', motion='static', motionProfile='static',
+            generalRig=True, effective_scale=1.)
+        modules['head'] = dict(modules['torso'], id='head', role='head', parent='torso', pieces=['head'])
+        rig = dict(pose_type='grounded', moduleContract=dict(generalRig=True, modules=list(modules.values()),
+            contacts=[dict(type='grip', a={'module': 'torso'}, b={'module': 'weapon'})]))
+        metrics = copy.deepcopy(self.measurements)
+        metrics['head'] = metrics['torso']
+        metrics['weapon']['relative_to_torso_px'] = 0.
+
+        def evaluate(spec, expected_exemptions):
+            parts = spec['moduleContract']['modules']
+            exemptions = _general_support_exemptions(spec, parts)
+            self.assertEqual(exemptions, expected_exemptions)
+            report = evaluate_motion_floor(parts, metrics, 1000, self.policy, {},
+                pose_type=spec['pose_type'], anchored_grip=all(exemptions))
+            return report, motion_structure_issues(spec, parts, {})
+
+        report, issues = evaluate(rig, (True, True))
+        self.assertEqual(issues, [])
+        self.assertEqual(report['status'], 'pass')
+        self.assertEqual(report['categories']['limbs']['status'], 'not_applicable')
+        self.assertEqual(report['categories']['weapon']['status'], 'pass')
+
+        for key, value in (('absolute_tip_peak_px', 0.), ('tip_peak_from_rest_px', 1.)):
+            with self.subTest(below_floor=key):
+                target = metrics['weapon']
+                prior = target[key]
+                target[key] = value
+                report, _ = evaluate(rig, (True, True))
+                self.assert_red(report, 'active_module_below_floor')
+                target[key] = prior
+
+        cases = ('wrong_parent', 'weapon_soft', 'airborne', 'missing_lower', 'disconnected_lower')
+        for case in cases:
+            with self.subTest(invalid_structure=case):
+                invalid = copy.deepcopy(rig)
+                rows = invalid['moduleContract']['modules']
+                by_id = {row['id']: row for row in rows}
+                if case == 'wrong_parent':
+                    by_id['weapon']['parent'] = 'lower_body'
+                elif case == 'weapon_soft':
+                    by_id['weapon']['shape'] = 'soft'
+                elif case == 'airborne':
+                    invalid['pose_type'] = 'airborne'
+                elif case == 'missing_lower':
+                    rows.remove(by_id['lower_body'])
+                else:
+                    by_id['torso']['parent'] = None
+                missing_arms = case in ('wrong_parent', 'weapon_soft')
+                report, issues = evaluate(invalid, (not missing_arms, missing_arms))
+                self.assertEqual({issue['part'] for issue in issues},
+                                 {'arm_L', 'arm_R'} if missing_arms else {'leg_L', 'leg_R'})
+                self.assert_red(report, 'category_below_floor')
+                self.assertEqual(report['categories']['limbs']['status'], 'fail')
+
+    def test_limbs_not_applicable_when_inventory_exempts_fused_arms(self):
+        # 10-31 fused-armour portraits (e.g. no.10): arms are inventory-exempt because the
+        # original art fuses rigid arm guards with the hand-cannon, legs are static support.
+        # With zero measurable limb rows the limbs category must be not_applicable instead
+        # of failing with category_below_floor, per the P4 contract (no hard limbs quota).
+        modules = [dict(row, generalRig=True, pieces=[row['id']]) for row in self.modules
+                   if row['role'] in ('torso', 'hair', 'effect_group')]
+        inventory = {'categories': {'weapon': {'status': 'not_applicable', 'reason': '手炮与护臂整段融合'}},
+                     'required_parts': {
+            'arm_L': {'status': 'not_applicable', 'reason': '整段刚性护臂融合'},
+            'arm_R': {'status': 'not_applicable', 'reason': '整段刚性护臂融合'}}}
+        report = evaluate_motion_floor(modules, self.measurements, 1000, self.policy, inventory)
+        self.assertEqual(report['categories']['limbs']['status'], 'not_applicable')
+        self.assertNotIn('category_below_floor', [item['code'] for item in report['issues']])
+
+        # Partial exemption (one arm only) must NOT exempt the category: an empty limbs
+        # class then still fails honestly instead of hiding missing structure.
+        partial = {'categories': {'weapon': {'status': 'not_applicable', 'reason': '手炮与护臂整段融合'}},
+                   'required_parts': {
+            'arm_L': {'status': 'not_applicable', 'reason': '整段刚性护臂融合'}}}
+        report = evaluate_motion_floor(modules, self.measurements, 1000, self.policy, partial)
+        self.assertEqual(report['categories']['limbs']['status'], 'fail')
+
+        # Exemption without a documented reason must not count.
+        no_reason = {'categories': {'weapon': {'status': 'not_applicable', 'reason': '手炮与护臂整段融合'}},
+                     'required_parts': {
+            'arm_L': {'status': 'not_applicable', 'reason': ''},
+            'arm_R': {'status': 'not_applicable', 'reason': '  '}}}
+        report = evaluate_motion_floor(modules, self.measurements, 1000, self.policy, no_reason)
+        self.assertEqual(report['categories']['limbs']['status'], 'fail')
+
+        # Exempt arms but measurable limb rows present (e.g. moving legs): category is
+        # evaluated normally, not blanketed as not_applicable.
+        rows = modules + [dict(id='leg', role='leg', motion='required', effective_scale=1.0,
+                               generalRig=True, pieces=['leg'])]
+        self.measurements['leg'] = dict(angle_peak_to_peak_deg=4.0, tip_peak_from_rest_px=10.0,
+                                        relative_to_torso_px=10.0, absolute_tip_peak_px=10.0)
+        report = evaluate_motion_floor(rows, self.measurements, 1000, self.policy, inventory)
+        self.assertEqual(report['categories']['limbs']['status'], 'pass')
+
+    def test_general_uses_measured_soft_and_grip_motion_with_global_floor(self):
+        modules = [dict(row, generalRig=True) for row in self.modules]
+        scarf = next(row for row in modules if row['role'] == 'hair')
+        scarf['effective_scale'] = .36
+        weapon = next(row for row in modules if row['role'] == 'weapon')
+        weapon.update(motionProfile='sway', integrated_sway=True)
+        self.measurements['weapon']['angle_peak_to_peak_deg'] = 2.1
+
+        def evaluate(gain):
+            return evaluate_motion_floor(modules, self.measurements, 1000, self.policy, {}, bake_gain=gain)
+
+        self.assertEqual(evaluate(1.)['status'], 'pass')
+        self.assert_red(evaluate(.79), 'bake_gain_below_floor')
+        self.measurements['hair']['angle_peak_to_peak_deg'] = 1.
+        self.assert_red(evaluate(1.), 'active_module_below_floor')
+        self.measurements['hair']['angle_peak_to_peak_deg'] = 4.
+        self.measurements['weapon']['tip_peak_from_rest_px'] = 2.
+        self.assert_red(evaluate(1.), 'active_module_below_floor')
+
+    def test_general_missing_weapon_is_not_automatically_exempt(self):
+        self.modules = [dict(row, generalRig=True) for row in self.modules if row['role'] != 'weapon']
+        for inventory in ({}, {'categories': {'weapon': {'status': 'present'}}}):
+            with self.subTest(inventory=inventory):
+                report = self.evaluate(inventory=inventory)
+                self.assert_red(report, 'category_below_floor')
+                self.assertEqual(report['categories']['weapon']['status'], 'fail')
 
     def test_full_scale(self):
         self.assertEqual(self.evaluate()['status'], 'pass')

@@ -117,7 +117,7 @@ def _max_connected_area(mask, open_px=0):
         return int(counts[1:].max()) if len(counts) > 1 else 0
 
 
-def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=False):
+def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=False, visible_mask=None):
     """Balanced intake quality gate for Canvas split-layers outputs.
 
     Calibrated on real Mivo Canvas 2K splits vs 4K portraits to avoid both
@@ -137,6 +137,15 @@ def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=
 
     reasons = []
     warnings = []
+    rgb_fg = orig_fg
+    if visible_mask is not None:
+        if visible_mask.shape != source.shape[:2] or visible_mask.dtype != np.bool_:
+            raise ValueError('Invalid Canvas RGB visibility mask')
+        # Use the same sampling grid as RGBA, retaining boundary samples with visible pixels.
+        visible_rgba = np.broadcast_to((visible_mask.astype(np.uint8) * 255)[..., None], source.shape)
+        rgb_fg = orig_fg & (_downsample_rgba(visible_rgba)[..., 0] > 0)
+        if not rgb_fg.any():
+            reasons.append('empty_original_rgb_visibility')
 
     usable_thresh = max(64, int(0.005 * max(1, fg_area)))
     sliver_thresh = max(32, int(0.002 * max(1, fg_area)))
@@ -158,31 +167,36 @@ def assess_canvas_split_quality(results, aligned_layers, source, *, is_subsplit=
         src_rgb = src_s[..., :3].astype(np.int16)
         for _, rgba in layers_s:
             union_cov |= rgba[..., 3] >= 80
-            solid = orig_fg & (rgba[..., 3] >= 160)
+            solid = rgb_fg & (rgba[..., 3] >= 160)
             if solid.any():
                 diff = np.abs(rgba[..., :3].astype(np.int16) - src_rgb).mean(axis=2)
                 best_diff = np.minimum(best_diff, np.where(solid, diff, np.inf))
         missing_mask = orig_fg & ~union_cov
         uncovered_ratio = float(missing_mask.sum() / fg_area)
         max_missing_hole_ratio = float(_max_connected_area(missing_mask, open_px=1) / fg_area)
+        # Coverage and RGB fidelity of the canvas layers are informational
+        # only: in the mixed intake the visible pixels are clipped from the
+        # original artwork byte-exactly, and pixels no canvas layer claims fall
+        # to the remainder piece. The AI repaint/coverage ceiling therefore no
+        # longer blocks an otherwise well-formed split.
         if uncovered_ratio > 0.12 or max_missing_hole_ratio > 0.035:
-            reasons.append('missing_original_coverage')
+            warnings.append('missing_original_coverage')
         elif uncovered_ratio > 0.06:
             warnings.append('minor_coverage_gap')
 
-        covered_solid = orig_fg & np.isfinite(best_diff)
+        covered_solid = rgb_fg & np.isfinite(best_diff)
         if covered_solid.any():
             vals = best_diff[covered_solid]
             min_rgb_mae = float(vals.mean())
             high_rgb_diff_ratio = float((vals > 40.0).mean())
             drift_mask = covered_solid & (best_diff > 45.0)
-            max_drift_patch_ratio = float(_max_connected_area(drift_mask, open_px=1) / fg_area)
+            max_drift_patch_ratio = float(_max_connected_area(drift_mask, open_px=1) / rgb_fg.sum())
         elif aligned_count > 0:
             min_rgb_mae = 255.0
             high_rgb_diff_ratio = 1.0
             max_drift_patch_ratio = 1.0
         if aligned_count > 0 and (min_rgb_mae > 18.0 or high_rgb_diff_ratio > 0.10 or max_drift_patch_ratio > 0.03):
-            reasons.append('original_rgb_fidelity_drift')
+            warnings.append('original_rgb_fidelity_drift')
 
     if total_layers > 0:
         if reg_fail_ratio > 0.50 or (reg_fail_ratio > 0.35 and (is_subsplit or uncovered_ratio > 0.06)):
@@ -841,7 +855,7 @@ def main():
     flow.add_argument('--action',required=True,choices=['start','inspect','status','record_layer_issue','decide','reserve_submission',
         'record_submission','record_result','apply_input','review_layers','bind'])
     flow.add_argument('--payload',help='当前动作的JSON文件；status可省略')
-    ep=sub.add_parser('apply-edit-patch',help='将Canvas不透明/带棋盘格或RGBA定点补图对齐后，仅贴入前景遮挡区，保留4K原画可见区100%无损')
+    ep=sub.add_parser('apply-edit-patch',help='将Canvas不透明/带棋盘格或RGBA定点补图对齐后，仅贴入前景遮挡区，保留4K原画可见区100%%无损')
     ep.add_argument('--base-layer',required=True);ep.add_argument('--original',required=True);ep.add_argument('--edit-image',required=True)
     ep.add_argument('--front-layer',help='前景遮挡层PNG（取alpha>=16作为补底上限掩码）')
     ep.add_argument('--occluded-mask',help='显式单通道遮挡掩码PNG（优先于--front-layer）')
@@ -852,7 +866,7 @@ def main():
     ep.add_argument('--max-underlap-px',type=int,default=0)
     ep.add_argument('--feather-px',type=int,default=4)
     ep.add_argument('--no-color-match',action='store_true')
-    ep.add_argument('--replace-occluded',action='store_true',help='允许替换遮挡区内的底层旧像素（如未挖空主体或旧半透明残影），可见区仍100%无损')
+    ep.add_argument('--replace-occluded',action='store_true',help='允许替换遮挡区内的底层旧像素（如未挖空主体或旧半透明残影），可见区仍100%%无损')
     ep.add_argument('--scene-id');ep.add_argument('--node-id')
 
     pc=sub.add_parser('prepare-edit-crop',help='根据压测诊断或前后层自动生成带锚点上下文的局部裁图与遮挡掩码，消除手写坐标')
@@ -875,11 +889,11 @@ def main():
     rb.add_argument('--diagnostics');rb.add_argument('--failing-pair',action='append',help='显式指定失败层对 layer_a,layer_b，可多次传入')
     rb.add_argument('--max-rebinds',type=int,default=4)
 
-    tp=sub.add_parser('trim-hidden-pokeout',help='裁掉藏在静态不透明前景边缘内侧、易在运动中探出形成双边重影的隐藏后层像素（静止100%无损）')
+    tp=sub.add_parser('trim-hidden-pokeout',help='裁掉藏在静态不透明前景边缘内侧、易在运动中探出形成双边重影的隐藏后层像素（静止100%%无损）')
     tp.add_argument('--material',required=True);tp.add_argument('--plan',required=True);tp.add_argument('--out-dir',required=True)
     tp.add_argument('--keep-underlap-px',type=int,default=48);tp.add_argument('--pokeout-margin-px',type=int,default=64)
 
-    fu=sub.add_parser('fill-translucent-underlap',help='为半透明光效层在前景道具遮挡区内平滑补齐连续垫边，消除道具移开后的硬切轮廓边（静止100%无损）')
+    fu=sub.add_parser('fill-translucent-underlap',help='为半透明光效层在前景道具遮挡区内平滑补齐连续垫边，消除道具移开后的硬切轮廓边（静止100%%无损）')
     fu.add_argument('--fx-layer',required=True);fu.add_argument('--occluder-layer',required=True);fu.add_argument('--out',required=True)
     fu.add_argument('--max-underlap-px',type=int,default=72);fu.add_argument('--blur-sigma',type=float,default=4.0)
     fu.add_argument('--inpaint-radius',type=int,default=14);fu.add_argument('--check-out');fu.add_argument('--report-out')
@@ -888,6 +902,21 @@ def main():
     ts.add_argument('--donor-material',required=True);ts.add_argument('--donor-plan',required=True)
     ts.add_argument('--target-source',required=True);ts.add_argument('--out-dir',required=True)
     ts.add_argument('--max-diff-ratio',type=float,default=0.15);ts.add_argument('--diff-threshold',type=int,default=4)
+
+    pob=sub.add_parser('plan-occluded-backing',help='为 occluded-backing 主链路导出补全裁图、遮挡掩码与 prompt')
+    pob.add_argument('--run-dir',required=True);pob.add_argument('--piece',required=True)
+    pob.add_argument('--width-px',type=int,default=64);pob.add_argument('--pad-px',type=int,default=96)
+    pob.add_argument('--min-edge',type=int,default=512)
+
+    iob=sub.add_parser('ingest-occluded-backing',help='消费 canvas_edit_image 补全回件：配准校验后只写入遮挡区，合入入库纹理并登记 manifest 与 ownership')
+    iob.add_argument('--run-dir',required=True);iob.add_argument('--piece',required=True)
+    iob.add_argument('--edit-image',required=True);iob.add_argument('--occluded-mask',required=True)
+    iob.add_argument('--crop-bbox',required=True,help='x,y,w,h')
+    iob.add_argument('--model',default=None);iob.add_argument('--scene-id',default='')
+    iob.add_argument('--input-node-id',default='');iob.add_argument('--node-id',default='')
+    iob.add_argument('--task-id',default='');iob.add_argument('--parent',action='append',default=[],
+                       help='canvas 归属父节点三元组 node,raw_sha,task_id，可多次')
+    iob.add_argument('--check-out',default=None)
 
     a=p.parse_args()
     try:
@@ -945,6 +974,23 @@ def main():
                 a.donor_material,a.donor_plan,a.target_source,a.out_dir,
                 max_diff_ratio=a.max_diff_ratio,diff_threshold=a.diff_threshold,
             )
+        elif a.command=='plan-occluded-backing':
+            from src.pipeline.occluded_backing_intake import plan_occluded_backing
+            out={'ok':True,**plan_occluded_backing(a.run_dir,a.piece,width_px=a.width_px,pad_px=a.pad_px,min_edge=a.min_edge)}
+        elif a.command=='ingest-occluded-backing':
+            from src.pipeline.occluded_backing_intake import ingest_occluded_backing
+            parts=[int(v.strip()) for v in a.crop_bbox.split(',')]
+            if len(parts)!=4:raise ValueError('--crop-bbox must be x,y,w,h')
+            parents=[]
+            for item in a.parent:
+                trio=[s.strip() for s in item.split(',')]
+                if len(trio)!=3:raise ValueError('--parent must be node_id,raw_sha256,task_id')
+                parents.append(tuple(trio))
+            out={'ok':True,**ingest_occluded_backing(
+                a.run_dir,a.piece,a.edit_image,a.occluded_mask,
+                crop_bbox=tuple(parts),model=a.model,canvas_scene_id=a.scene_id,
+                input_node_id=a.input_node_id,node_id=a.node_id,task_id=a.task_id,
+                parents=parents,check_out=a.check_out)}
         else:out=attach_completion(a.analysis,a.import_report,a.node,a.front,a.back,a.out,domain_from_layer=a.domain_from_layer)
         print(json.dumps(out,ensure_ascii=False,indent=2))
         if isinstance(out,dict) and out.get('ok') is False:

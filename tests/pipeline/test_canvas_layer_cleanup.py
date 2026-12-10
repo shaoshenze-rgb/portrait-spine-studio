@@ -3,6 +3,80 @@ import numpy as np
 from src.pipeline.canvas_layer_cleanup import clean_layer,cleanup_layers,check_missing_original_regions,dilate
 
 class CanvasCleanupTests(unittest.TestCase):
+    def test_general_cleanup_keeps_original_translucent_details(self):
+        from PIL import Image
+        from src.pipeline.canvas_layer_cleanup import cleanup_layers
+
+        original = np.zeros((40, 40, 4), dtype=np.uint8)
+        original[12:28, 12:28] = (24, 30, 48, 255)
+        original[11, 12:28] = (220, 220, 220, 100)
+        original[7, 7] = (240, 170, 30, 3)
+        layer = original.copy()
+        layer[2, 2] = (60, 60, 60, 100)
+        layers = [{'id': 'body', 'role': 'torso', 'draw_order': 0, 'rgba': layer}]
+        _, _, composite = cleanup_layers(layers, original, preserve_source_pixels=True)
+        np.testing.assert_array_equal(composite, np.asarray(Image.fromarray(original)))
+
+    def test_general_cleanup_removes_hidden_fringe_and_preserves_visible_art(self):
+        from PIL import Image
+        from src.gates.contact_motion import compare_premultiplied_rgba as diff, premultiply_rgba as pm
+
+        back = np.zeros((32, 36, 4), dtype=np.uint8)
+        back[10:26, 5:30] = (4, 16, 32, 255)
+        back[9, 5:30] = (255, 255, 255, 220)
+        back[8, 7] = (230, 230, 230, 3)
+        front = np.zeros_like(back)
+        front[7:12, 5:15] = (80, 32, 16, 255)
+        original = np.asarray(Image.alpha_composite(Image.fromarray(back), Image.fromarray(front)))
+        layers = [{'id': 'rear', 'role': 'torso', 'draw_order': 0, 'rgba': back},
+                  {'id': 'front', 'role': 'head', 'draw_order': 1, 'rgba': front}]
+
+        _, _, old_composite = cleanup_layers(layers, original)
+        self.assertGreater(diff(pm(original), pm(old_composite))['maxRGBA'], 190)
+        cleaned, report, composite = cleanup_layers(layers, original, preserve_source_pixels=True)
+        self.assertEqual(diff(pm(original), pm(composite))['maxRGBA'], 0)
+        np.testing.assert_array_equal(cleaned[0]['rgba'][9, 7], (4, 16, 32, 220))
+        np.testing.assert_array_equal(cleaned[0]['rgba'][8, 7], (0, 0, 0, 0))
+        np.testing.assert_array_equal(cleaned[0]['rgba'][9, 21], back[9, 21])
+        self.assertGreater(report['layers']['rear']['defringed_pixels'], 0)
+
+    def test_general_cleanup_routes_contributing_residue_for_adjustment(self):
+        from PIL import Image
+        from src.gates.human_preview import general_rig_review_gates
+        rear = np.zeros((24, 24, 4), dtype=np.uint8)
+        rear[10:20, 5:19] = (25, 40, 55, 255)
+        rear[9, 5:19] = (220, 220, 220, 180)
+        front = np.zeros_like(rear)
+        front[9, 5:19] = (100, 30, 45, 128)
+        original = np.asarray(Image.alpha_composite(Image.fromarray(rear), Image.fromarray(front)))
+        layers = [{'id': 'rear', 'role': 'torso', 'draw_order': 0, 'rgba': rear},
+                  {'id': 'front', 'role': 'head', 'draw_order': 1, 'rgba': front}]
+        cleaned, report, composite = cleanup_layers(layers, original, preserve_source_pixels=True)
+        np.testing.assert_array_equal(cleaned[0]['rgba'], rear)
+        np.testing.assert_array_equal(composite, original)
+        self.assertTrue(any(w['code'] == 'visible_layer_residue' and w['layer'] == 'rear'
+                            for w in report['warnings']))
+        diagnostics = {'cleanup': report, 'dynamic_checks': {'new_gap': {'area_px': 0},
+                       'rigid_max_singular_deviation': 0}}
+        self.assertIs(general_rig_review_gates(diagnostics, grip_failures=[])['one_object_per_part'], False)
+
+    def test_general_repairs_visible_pinholes_and_leaves_large_holes_for_canvas(self):
+        from src.pipeline.canvas_layer_cleanup import repair_small_layer_holes
+
+        original = np.zeros((24, 24, 4), np.uint8)
+        original[2:22, 2:22] = (20, 60, 100, 255)
+        rgba = original.copy()
+        rgba[4, 4] = 0
+        rgba[8:13, 8:13] = 0
+        rgba[20, 20] = 0
+        original[20, 20] = 0
+        layer = {'id': 'body', 'rgba': rgba, 'role': 'torso', 'enabled': True}
+        repairs = repair_small_layer_holes([layer], original)
+        self.assertEqual({entry['action'] for entry in repairs}, {'original_pixels', 'canvas_patch_review'})
+        np.testing.assert_array_equal(rgba[4, 4], original[4, 4])
+        self.assertFalse(rgba[8:13, 8:13, 3].any())
+        self.assertEqual(rgba[20, 20, 3], 0)
+
     def test_outside_and_background_holes_removed_hidden_interior_kept(self):
         original=np.zeros((80,80,4),np.uint8);original[10:70,10:70]=[20,30,40,255];original[30:40,30:40]=0
         layer=np.full_like(original,255);clean,stats=clean_layer(layer,original)
@@ -23,6 +97,33 @@ class CanvasCleanupTests(unittest.TestCase):
         _,report,composite=cleanup_layers(layers,original)
         np.testing.assert_array_equal(composite[20,20],original[20,20])
         self.assertEqual(report['warnings'][0]['code'],'MUDDY_EFFECT_LAYER_DETECTED')
+
+    def test_verified_psd_effect_overlap_is_exempt_but_outside_never_is(self):
+        def fixture():
+            original=np.zeros((50,50,4),np.uint8);original[10:40,10:40]=[40,80,110,255]
+            flame=np.zeros_like(original);flame[10:40,10:40]=[240,70,0,255]
+            return original,[{'id':'body','rgba':original.copy(),'role':'torso','draw_order':0},
+                             {'id':'ring','rgba':flame.copy(),'role':'effect_group','draw_order':1}]
+        def muddy(report):
+            return [w for w in report['warnings'] if w['code']=='MUDDY_EFFECT_LAYER_DETECTED']
+
+        original,layers=fixture()
+        _,report,_=cleanup_layers([{**layer,'rgba':layer['rgba'].copy()} for layer in layers],original,
+                                 verified_psd_layer_ids={'ring'})
+        self.assertEqual(muddy(report),[])
+
+        _,report,_=cleanup_layers([{**layer,'rgba':layer['rgba'].copy()} for layer in layers],original)
+        self.assertEqual(len(muddy(report)),1)
+        _,report,_=cleanup_layers([{**layer,'rgba':layer['rgba'].copy()} for layer in layers],original,
+                                 verified_psd_layer_ids={'other'})
+        self.assertEqual(len(muddy(report)),1)
+
+        original,layers=fixture()
+        layers[1]['rgba'][:, 0:8]=[240,70,0,255]
+        _,report,_=cleanup_layers([{**layer,'rgba':layer['rgba'].copy()} for layer in layers],original,
+                                 verified_psd_layer_ids={'ring'})
+        self.assertEqual(len(muddy(report)),1)
+
     def test_original_extract_uses_source_pixels_and_missing_component_threshold(self):
         original=np.zeros((60,60,4),np.uint8);original[5:30,5:30]=[250,120,15,255];original[35:55,35:55]=[80,90,110,255]
         clean,_=clean_layer(np.full_like(original,255),original,effect_mode='original_extract')
@@ -86,6 +187,164 @@ class CanvasCleanupTests(unittest.TestCase):
             self.assertEqual(warnings,json.loads((root/'prepared/cleanup-report.json').read_text())['warnings'])
             self.assertEqual(warnings[0]['code'],'separated_soft_islands')
             self.assertEqual([island['pixels'] for island in warnings[0]['islands']],[660,810])
+
+    def test_scattered_effect_particles_never_flagged_but_soft_fins_still_flagged(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from src.pipeline.canvas_layer_cleanup import prepare_canvas_parts
+        from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+        root_dir=Path(__file__).resolve().parents[2]/'.studio-work'
+
+        def build_and_prepare(root,role):
+            original=np.full((75,120,4),255,np.uint8)
+            source=root/'original.png';Image.fromarray(original).save(source)
+            original_hash=hashlib.sha256(source.read_bytes()).hexdigest()
+            soft=np.zeros_like(original);soft[5:35,5:27]=255;soft[5:35,69:96]=255
+            pieces=[]
+            for index,(name,kind,rgba) in enumerate([('spray','soft',soft),('body','rigid',original)]):
+                path=root/(name+'.png');Image.fromarray(rgba).save(path)
+                pieces.append({'id':name,'module_id':name,'kind':kind,'parent':None,'pivot':[15,15],
+                               'draw_order':index,'image':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                               'provenance':{'operation':'local-direct-split',
+                                             'local_derivation':{'method':'test_fixture','source_sha256':original_hash},
+                                             'source_asset_sha256':original_hash,'result_asset_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                                             'transform':[[1,0,0],[0,1,0]]}})
+            parts=root/'base'
+            materialize_canvas_layer_parts({'version':1,'material_mode':'canvas_layers','image_size':[120,75],
+               'source_image':str(source),'source_sha256':original_hash,'pieces':pieces},parts,evidence_root=root)
+            plan={'modules':[{'id':'spray','role':role},{'id':'body','role':'torso'}]}
+            _,_,report=prepare_canvas_parts(parts,plan,root/'prepared',evidence_root=root,cleanup=False)
+            return report['warnings']
+
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            warnings=build_and_prepare(Path(tmp),'effect_group')
+            self.assertNotIn('separated_soft_islands',[w['code'] for w in warnings])
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            warnings=build_and_prepare(Path(tmp),'fin')
+            islands=[w for w in warnings if w['code']=='separated_soft_islands']
+            self.assertEqual(len(islands),1)
+            self.assertEqual(islands[0]['layer'],'spray')
+
+    def test_inspect_warnings_entrypoint_honors_plan_roles_for_effect_groups(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from src.pipeline.canvas_layer_cleanup import inspect_canvas_parts_warnings
+        from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+        root_dir=Path(__file__).resolve().parents[2]/'.studio-work'
+
+        def build(root):
+            original=np.full((75,120,4),255,np.uint8)
+            source=root/'original.png';Image.fromarray(original).save(source)
+            original_hash=hashlib.sha256(source.read_bytes()).hexdigest()
+            soft=np.zeros_like(original);soft[5:35,5:27]=255;soft[5:35,69:96]=255
+            pieces=[]
+            for index,(name,kind,rgba) in enumerate([('spray','soft',soft),('body','rigid',original)]):
+                path=root/(name+'.png');Image.fromarray(rgba).save(path)
+                pieces.append({'id':name,'module_id':name,'kind':kind,'parent':None,'pivot':[15,15],
+                               'draw_order':index,'image':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                               'provenance':{'operation':'local-direct-split',
+                                             'local_derivation':{'method':'test_fixture','source_sha256':original_hash},
+                                             'source_asset_sha256':original_hash,'result_asset_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                                             'transform':[[1,0,0],[0,1,0]]}})
+            parts=root/'base'
+            materialize_canvas_layer_parts({'version':1,'material_mode':'canvas_layers','image_size':[120,75],
+               'source_image':str(source),'source_sha256':original_hash,'pieces':pieces},parts,evidence_root=root)
+            return parts
+
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            root=Path(tmp);parts=build(root)
+            plan={'modules':[{'id':'spray','role':'effect_group'},{'id':'body','role':'torso'}]}
+            report=inspect_canvas_parts_warnings(parts,evidence_root=root,plan=plan)
+            self.assertNotIn('separated_soft_islands',[w['code'] for w in report['warnings']])
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            root=Path(tmp);parts=build(root)
+            plan={'modules':[{'id':'spray','role':'fin'},{'id':'body','role':'torso'}]}
+            report=inspect_canvas_parts_warnings(parts,evidence_root=root,plan=plan)
+            islands=[w for w in report['warnings'] if w['code']=='separated_soft_islands']
+            self.assertEqual(len(islands),1)
+            self.assertEqual(islands[0]['layer'],'spray')
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            # Backward compatibility: no plan means no role injection, the
+            # conservative default still flags scattered soft islands.
+            root=Path(tmp);parts=build(root)
+            report=inspect_canvas_parts_warnings(parts,evidence_root=root)
+            self.assertIn('separated_soft_islands',[w['code'] for w in report['warnings']])
+
+    def test_forged_psd_artist_split_label_never_exempts_muddy_effect(self):
+        import hashlib
+        import json
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from src.pipeline.canvas_layer_cleanup import prepare_canvas_parts
+        from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
+        root_dir=Path(__file__).resolve().parents[2]/'.studio-work'
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            root=Path(tmp)
+            original=np.zeros((50,50,4),np.uint8);original[10:40,10:40]=[40,80,110,255]
+            source=root/'original.png';Image.fromarray(original).save(source)
+            original_hash=hashlib.sha256(source.read_bytes()).hexdigest()
+            body=np.zeros_like(original);body[10:40,10:40]=[40,80,110,255]
+            flame=np.zeros_like(original);flame[10:40,10:40]=[240,70,0,255]
+
+            def provenance(path,method):
+                result=hashlib.sha256(path.read_bytes()).hexdigest()
+                return {'operation':'local-direct-split',
+                        'local_derivation':{'method':method,'source_sha256':original_hash},
+                        'source_asset_sha256':original_hash,'result_asset_sha256':result,
+                        'transform':[[1,0,0],[0,1,0]]}
+
+            pieces=[]
+            for index,(name,kind,rgba,method) in enumerate([
+                    ('body','rigid',body,'psd_artist_layer_split'),
+                    ('ring','rigid',flame,'psd_artist_layer_split')]):
+                path=root/(name+'.png');Image.fromarray(rgba).save(path)
+                pieces.append({'id':name,'module_id':name,'kind':kind,'parent':None,'pivot':[15,15],
+                               'draw_order':index,'image':str(path),
+                               'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                               'provenance':provenance(path,method)})
+            parts=root/'base'
+            materialize_canvas_layer_parts({'version':1,'material_mode':'canvas_layers','image_size':[50,50],
+               'source_image':str(source),'source_sha256':original_hash,'pieces':pieces},parts,evidence_root=root)
+            plan={'modules':[{'id':'body','role':'torso'},{'id':'ring','role':'effect_group'}]}
+            _,_,report=prepare_canvas_parts(parts,plan,root/'prepared',evidence_root=root)
+            policy=report['material_source_policy']
+            self.assertTrue(policy['passed'],policy)
+            self.assertEqual(policy['psd_layers'],['body','ring'])
+            self.assertEqual(policy['verified_psd_native_layers'],[])
+            muddy=[w for w in report['warnings'] if w['code']=='MUDDY_EFFECT_LAYER_DETECTED']
+            self.assertEqual([w['layer'] for w in muddy],['ring'])
+
+    def test_same_named_forged_split_and_failed_native_replay_fail_closed(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from src.pipeline.canvas_layer_cleanup import check_material_source_policy
+        root_dir=Path(__file__).resolve().parents[2]/'.studio-work'
+        with tempfile.TemporaryDirectory(dir=root_dir) as tmp:
+            root=Path(tmp)
+            layer=root/'ring.png'
+            Image.fromarray(np.zeros((8,8,4),np.uint8)).save(layer)
+            layer_sha=hashlib.sha256(layer.read_bytes()).hexdigest()
+            source_sha='ab'*32
+            forged={'operation':'local-direct-split',
+                    'local_derivation':{'method':'psd_artist_layer_split','source_sha256':source_sha},
+                    'source_asset_sha256':source_sha,'result_asset_sha256':layer_sha,
+                    'transform':[[1,0,0],[0,1,0]]}
+            fake_native={'operation':'psd-native-layer','psd_layer':{'index':0,'path':'Root / Native'},
+                         'source_asset_sha256':source_sha,'result_asset_sha256':layer_sha}
+            entries=[{'name':'ring','canvasLayer':{'image':str(layer),'sha256':layer_sha,'provenance':forged}},
+                     {'name':'ring','canvasLayer':{'image':str(layer),'sha256':layer_sha,'provenance':fake_native}}]
+            original=np.zeros((8,8,4),np.uint8)
+            result=check_material_source_policy(entries,source_sha,original=original,evidence_root=root)
+            self.assertEqual(result['psd_layers'],['ring'])
+            self.assertEqual(result['verified_psd_native_layers'],[])
+            self.assertFalse(result['passed'])
 
 class OriginalBodyRecoveryTests(unittest.TestCase):
     def fixture(self):

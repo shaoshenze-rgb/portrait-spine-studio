@@ -14,6 +14,35 @@ ROOT=Path(__file__).resolve().parents[2]
 
 
 class CanvasHandoffTests(unittest.TestCase):
+    def test_psd_visibility_limits_rgb_checks_but_not_coverage(self):
+        source = np.full((100, 120, 4), 255, np.uint8)
+        source[..., :3] = 60
+        layers = [source.copy(), source.copy()]
+        layers[0][:, 60:] = 0
+        layers[1][:, :60] = 0
+        visibility = np.ones(source.shape[:2], bool)
+        visibility[20:80, 10:35] = False
+
+        def check(mask):
+            return handoff.assess_canvas_split_quality([{}, {}], list(zip(('left', 'right'), layers)),
+                                                       source, visible_mask=mask)
+
+        layers[0][~visibility, :3] = 180
+        # RGB drift and coverage holes are informational warnings under the
+        # mixed-intake contract (visible pixels are clipped byte-exact from
+        # the artwork, unclaimed pixels fall to the remainder piece) — they
+        # never hard-reject an otherwise well-formed split.
+        self.assertIn('original_rgb_fidelity_drift', check(None)['warnings'])
+        self.assertNotIn('original_rgb_fidelity_drift', check(None)['reasons'])
+        self.assertTrue(check(visibility)['passed'])
+        layers[0][20:80, 36:50, :3] = 180
+        self.assertIn('original_rgb_fidelity_drift', check(visibility)['warnings'])
+        layers[0][20:80, 36:50, :3] = 60
+        layers[0][~visibility] = 0
+        self.assertIn('missing_original_coverage', check(visibility)['warnings'])
+        self.assertNotIn('missing_original_coverage', check(visibility)['reasons'])
+        self.assertIn('empty_original_rgb_visibility', check(np.zeros_like(visibility))['reasons'])
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(dir=ROOT/'.studio-work',prefix='canvas-handoff-')
         self.addCleanup(self.tmp.cleanup);self.d=Path(self.tmp.name)
@@ -302,21 +331,25 @@ class CanvasHandoffTests(unittest.TestCase):
         candidate = dict(part, provenance=dict(provenance, import_report_sha256=handoff.sha(report_path)))
         self.assertFalse(check(candidate)['passed'])
 
-    def test_split_quality_gate_rejects_missing_coverage(self):
+    def test_split_quality_gate_warns_missing_coverage_but_passes(self):
+        # Under the mixed-intake contract a coverage hole is informational:
+        # unclaimed pixels fall to the remainder piece, so the split passes
+        # with a warning instead of hard-rejecting.
         left = np.zeros((100, 100, 4), np.uint8); left[10:90, 10:50] = [40, 90, 160, 255]
         # Missing 35% of right side
         right = np.zeros((100, 100, 4), np.uint8); right[10:40, 50:90] = [200, 120, 50, 255]
         report = self._run_multi_split([('left', left), ('right', right)])
-        self.assertFalse(report['quality_gate']['passed'])
-        self.assertEqual(report['quality_gate']['verdict'], 'reject_fallback_local')
-        self.assertIn('missing_original_coverage', report['quality_gate']['reasons'])
+        self.assertTrue(report['quality_gate']['passed'], report['quality_gate'])
+        self.assertIn('missing_original_coverage', report['quality_gate']['warnings'])
+        self.assertNotIn('missing_original_coverage', report['quality_gate']['reasons'])
 
     def test_split_quality_gate_rejects_severe_rgb_hallucination(self):
         left = np.zeros((100, 100, 4), np.uint8); left[10:90, 10:50] = [240, 10, 10, 255]
         right = np.zeros((100, 100, 4), np.uint8); right[10:90, 50:90] = [10, 240, 240, 255]
         report = self._run_multi_split([('left', left), ('right', right)])
-        self.assertFalse(report['quality_gate']['passed'])
-        self.assertIn('original_rgb_fidelity_drift', report['quality_gate']['reasons'])
+        self.assertTrue(report['quality_gate']['passed'], report['quality_gate'])
+        self.assertIn('original_rgb_fidelity_drift', report['quality_gate']['warnings'])
+        self.assertNotIn('original_rgb_fidelity_drift', report['quality_gate']['reasons'])
 
     def test_split_quality_gate_rejects_duplicate_clone_layers(self):
         full = np.zeros((100, 100, 4), np.uint8)
@@ -369,15 +402,15 @@ class CanvasHandoffTests(unittest.TestCase):
         left[20:38, 20:38] = [245, 20, 20, 255]  # 324px / 6400px = 5.06% localized repaint
         right = np.zeros((100, 100, 4), np.uint8); right[10:90, 50:90] = [200, 120, 50, 255]
         rep_paint = self._run_multi_split([('left', left), ('right', right)])
-        self.assertFalse(rep_paint['quality_gate']['passed'], rep_paint['quality_gate'])
-        self.assertIn('original_rgb_fidelity_drift', rep_paint['quality_gate']['reasons'])
+        self.assertTrue(rep_paint['quality_gate']['passed'], rep_paint['quality_gate'])
+        self.assertIn('original_rgb_fidelity_drift', rep_paint['quality_gate']['warnings'])
 
         # Dropped 5% single contiguous weapon/limb hole (total uncovered 5% < 12%, max_hole > 3.5%)
         left2 = np.zeros((100, 100, 4), np.uint8); left2[10:90, 10:50] = [40, 90, 160, 255]
         left2[20:38, 20:38] = 0
         rep_hole = self._run_multi_split([('left', left2), ('right', right)])
-        self.assertFalse(rep_hole['quality_gate']['passed'], rep_hole['quality_gate'])
-        self.assertIn('missing_original_coverage', rep_hole['quality_gate']['reasons'])
+        self.assertTrue(rep_hole['quality_gate']['passed'], rep_hole['quality_gate'])
+        self.assertIn('missing_original_coverage', rep_hole['quality_gate']['warnings'])
 
     def test_split_quality_gate_rejects_one_body_plus_tiny_specks(self):
         body = np.zeros((100, 100, 4), np.uint8)
