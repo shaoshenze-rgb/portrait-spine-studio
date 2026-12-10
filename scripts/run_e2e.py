@@ -293,6 +293,7 @@ def run_e2e_pipeline(
     export_web: bool = False,
     web_fps: int = 30,
     web_max_frames: Optional[int] = None,
+    user_signoff: Optional[Union[str, Path]] = None,
     raise_on_error: bool = True,
 ) -> Dict[str, Any]:
     """Run the full or minimal-layer partial-rerun pipeline with strict fail-stop semantics."""
@@ -386,6 +387,7 @@ def run_e2e_pipeline(
                 preview_fps=preview_fps,
                 preview_max_frames=preview_max_frames,
                 ffmpeg_bin=ff,
+                user_signoff_path=user_signoff,
             )
             web_res = None
             if export_web:
@@ -485,6 +487,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-web", action="store_true", help="Also run on-demand transparent web video export")
     p.add_argument("--web-fps", type=int, default=30, help="Transparent web video FPS")
     p.add_argument("--web-max-frames", type=int, default=None, help="Optional cap on transparent web video frames")
+    p.add_argument("--user-signoff", help="Explicit human signoff JSON (decision=pass + user_quote/reviewer); the legacy diagnostic chain has no module-V2 contract, so export without it is refused by design")
     return p
 
 
@@ -510,6 +513,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             export_web=args.export_web,
             web_fps=args.web_fps,
             web_max_frames=args.web_max_frames,
+            user_signoff=args.user_signoff,
             raise_on_error=False,
         )
     except Exception as exc:
