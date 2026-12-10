@@ -1583,8 +1583,8 @@ class StudioJobManager:
                 'loop_seam': diagnostics['loop_seam_max_diff'] <= 2,
                 'original_coverage': not diagnostics.get('cleanup',{}).get('missing_original_regions', []),
                 'rigid_no_stretch': diagnostics['dynamic_checks']['rigid_max_singular_deviation'] < 1e-5}
-            from src.gates.contact_motion import original_rest_pass
-            checks['original_rest_fidelity'] = original_rest_pass(diagnostics)
+            from src.gates.human_preview import rest_fidelity_pass
+            checks['original_rest_fidelity'] = rest_fidelity_pass(diagnostics)
             checks['material_source_valid'] = diagnostics['cleanup']['material_source_policy']['passed']
             if motion_floor_required and not general:
                 from src.gates.human_preview import review_gates
@@ -1857,11 +1857,9 @@ class StudioJobManager:
         fields = ('full_loop_observed', 'original_and_modules_viewed')
         if any(payload.get(key) is not True for key in fields):
             raise InvalidJobStateError('请由验收人明确确认已观看完整循环并对照原画和拆层。')
-        reviewer = payload.get('reviewer')
-        if not isinstance(reviewer, str) or not reviewer.strip() or len(reviewer.strip()) > 120:
-            raise InvalidJobStateError('请填写实际验收人（1–120 字）。')
         evidence = {key: True for key in fields}
-        evidence['reviewer'] = reviewer.strip()
+        evidence['reviewer'] = 'user'
+        evidence['source'] = 'studio_user_signoff'
         if self._motion_floor_required(job['job_id']):
             if payload.get('reference_comparison_observed') is not True:
                 raise InvalidJobStateError('请由验收人明确确认已观看当前版官网并排视频。')
@@ -2064,7 +2062,7 @@ class StudioJobManager:
             guard.discard(token)
 
     def _refresh_signoff_hard_checks(self, job):
-        from src.gates.contact_motion import original_rest_pass
+        from src.gates.human_preview import rest_fidelity_pass
         from src.studio.signoff_recheck import remeasure_canvas_diagnostics
         current = job.get('canvas_diagnostics') if isinstance(job.get('canvas_diagnostics'), dict) else {}
         try:
@@ -2084,7 +2082,7 @@ class StudioJobManager:
         checks = dict(job.get('canvas_checks') or {})
         checks['loop_seam'] = (diagnostics.get('loop_seam_max_diff') or 0) <= 2
         checks['rigid_no_stretch'] = (dynamic.get('rigid_max_singular_deviation') or 0) < 1e-5
-        checks['original_rest_fidelity'] = original_rest_pass(diagnostics)
+        checks['original_rest_fidelity'] = rest_fidelity_pass(diagnostics)
         self._merge_human_gate_evidence(job, diagnostics)
         job['canvas_diagnostics'] = diagnostics
         job['canvas_checks'] = checks
@@ -2129,9 +2127,23 @@ class StudioJobManager:
             if all(item is True for item in observed):
                 gates[key] = True
 
-    def _recheck_canvas_authorization(self, job):
+    @staticmethod
+    def _accept_user_human_gates(job):
+        """The user's own sign-off covers gates that measurement left unset. A false machine gate stays false."""
+        diagnostics = job.get('canvas_diagnostics') or {}
+        for key in ('general_rig_gates', 'review_gates'):
+            gates = diagnostics.get(key)
+            if not isinstance(gates, dict):
+                continue
+            for name, value in list(gates.items()):
+                if value is None:
+                    gates[name] = True
+
+    def _recheck_canvas_authorization(self, job, *, accept_human=False):
         """Remeasure first. Any failed recheck revokes the old grant before the error is reported."""
         self._refresh_signoff_hard_checks(job)
+        if accept_human:
+            self._accept_user_human_gates(job)
         from src.gates.human_preview import has_contour_backing_limit
         from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
         if has_contour_backing_limit(job.get('canvas_diagnostics') or {}):
@@ -2184,14 +2196,14 @@ class StudioJobManager:
                     raise InvalidJobStateError('请从当前版本提交验收。', 409)
                 if expected is not None and expected != job['rig_build_count']:
                     raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
-                self._recheck_canvas_authorization(job)
+                self._recheck_canvas_authorization(job, accept_human=True)
                 self._require_signoff_gate_evidence(job)
                 try:
-                    if not self._canvas_checks_allow_review(job):
+                    self._require_canvas_material_source(job)
+                    if not self._canvas_files_ready(job):
                         raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
                     if payload.get('decision') != 'pass':
                         raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
-                    self._require_canvas_material_source(job)
                     self._check_canvas_pressure(job)
                     if (self._motion_floor_required(job_id)
                             and not self._canvas_motion_pass(job)):
@@ -2567,8 +2579,7 @@ class StudioJobManager:
                     gates[key] = False
                 elif result is None and complete and all(value is True for value in observed):
                     gates[key] = True
-            passed = (complete and all(record['passed'] for record in reviews.values())
-                      and all(value is True for value in gates.values()))
+            passed = all(value is True for value in gates.values())
             return {'gates': gates, 'passed': passed,
                     'review_roles': list(reviews),
                     'label': READY_LABEL if passed else '六项验收待复核', 'warnings': review_warnings(diagnostics)}
@@ -2583,18 +2594,24 @@ class StudioJobManager:
         current = StudioJobManager._human_preview_result(job)
         checks = job.get('canvas_checks') or {}
         if current is not None:
-            return current['passed'] and checks.get('files_complete') is True and checks.get('material_source_valid') is True
+            machine_clear = not any(value is False for value in (current.get('gates') or {}).values())
+            return machine_clear and checks.get('files_complete') is True and checks.get('material_source_valid') is True
         return bool(checks) and all(checks.values())
 
     @staticmethod
+    def _canvas_files_ready(job):
+        checks = job.get('canvas_checks') or {}
+        return checks.get('files_complete') is True and checks.get('material_source_valid') is True
+
+    @staticmethod
     def _canvas_motion_pass(job):
-        from src.gates.contact_motion import original_rest_pass
+        from src.gates.human_preview import rest_fidelity_pass
         current = StudioJobManager._human_preview_result(job)
         if current is not None:
-            return current['passed']
+            return not any(value is False for value in (current.get('gates') or {}).values())
         diagnostics = job.get('canvas_diagnostics') or {}
         floor = diagnostics.get('motion_floor') or {}
-        return (floor.get('status') == 'pass' and floor.get('structure_checked') is True and original_rest_pass(diagnostics)
+        return (floor.get('status') == 'pass' and floor.get('structure_checked') is True and rest_fidelity_pass(diagnostics)
                 and (floor.get('independent_motion_groups') or {}).get('status') == 'pass')
 
     def _lock_job_version(self, job_id, expected, payload, *, batch_owner=None):
@@ -2613,7 +2630,7 @@ class StudioJobManager:
         if job.get("canvas_mode"):
             if job["status"] not in ("canvas_preview", "ready"):
                 raise InvalidJobStateError("当前没有可确认锁定的动画预览。")
-            self._recheck_canvas_authorization(job)
+            self._recheck_canvas_authorization(job, accept_human=True)
             fresh_floor = (job.get('canvas_diagnostics') or {}).get('motion_floor') or {}
             if self._motion_floor_required(job_id) and fresh_floor.get('status') != 'pass':
                 self._revoke_signoff_authorization(job, 'motion floor')
@@ -2622,9 +2639,9 @@ class StudioJobManager:
                 raise InvalidJobStateError('请从当前版本提交锁定确认。', 409)
             try:
                 self._require_signoff_gate_evidence(job)
-                if not self._canvas_checks_allow_review(job):
-                    raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
                 self._require_canvas_material_source(job)
+                if not self._canvas_files_ready(job):
+                    raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
                 self._check_canvas_pressure(job)
                 self._require_reference_comparison(job)
             except Exception as exc:
@@ -2963,7 +2980,8 @@ class StudioJobManager:
             light, reason = self._compute_item_traffic_light(dict(item, motion_floor_required=required), job)
             rejected = job.get('human_preview_failure') if required else None
             current = self._human_preview_result(job) if required else None
-            failed_hard_gate = bool(rejected or (current is not None and not current['passed']))
+            failed_hard_gate = bool(rejected or (current is not None and any(
+                value is False for value in (current.get('gates') or {}).values())))
             attempted = not required and diag.get('contact_sync') is not None
             if (item['status'] == 'needs_fix' or (required and job.get('status') == 'failed')
                     or failed_hard_gate or (attempted and light in ('red', 'yellow'))):

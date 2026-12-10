@@ -68,16 +68,29 @@ def validate_signoff_gate_evidence(diagnostics, *, general_rig_contract=False):
     return None
 
 
+def rest_fidelity_pass(diagnostics):
+    """One rest verdict for generation, remeasure, sign-off and export."""
+    if diagnostics.get('canvas_intake_material'):
+        from src.gates.contact_motion import canvas_intake_rest_pass
+        coverage = diagnostics.get('original_rest_coverage') or {}
+        return all(canvas_intake_rest_pass(diagnostics.get(key), coverage.get(key) or {})
+                   for key in ('original_material_composite_diff', 'original_rest_composite_diff'))
+    return original_rest_pass(diagnostics)
+
+
 def review_gates(diagnostics):
     motion = diagnostics.get('motion_floor') or {}
     grouping = motion.get('independent_motion_groups') or {}
     count = grouping.get('review_moving_count')
-    return {'original_rest': original_rest_pass(diagnostics),
+    return {'original_rest': rest_fidelity_pass(diagnostics),
             'independent_motion': type(count) is int and count >= MIN_REVIEW_MOTION_GROUPS}
 
 
 def has_contour_backing_limit(diagnostics):
-    """Strict backing-limit check for signoff, lock and export. Advisory marks do not waive it."""
+    """Strict backing-limit check for signoff, lock and export. Advisory mode
+    only exists while a P4 preview is being generated; it must never exempt a
+    stored report here, so this function deliberately ignores any advisory
+    marker in the diagnostics."""
     contour = (diagnostics.get('cleanup') or {}).get('contour_backing') or {}
     if not isinstance(contour, dict):
         return False
@@ -117,12 +130,16 @@ def general_rig_review_gates(diagnostics, *, grip_failures):
     warnings = diagnostics['cleanup'].get('warnings', [])
     planted_tip = dynamic.get('planted_tip') or {}
     planted_tip_failed = any(record.get('passed') is False for record in planted_tip.values())
+    # Soft-island warnings stay a hard failure. island_coherence_failures is an
+    # additional measured failure when a producer records it; nothing writes
+    # that field yet, so a real separated_soft_islands warning must not stay None.
+    coherence_failures = (diagnostics.get('motion_floor') or {}).get('island_coherence_failures') or []
     gates.update(
         no_gaps=False if (dynamic['new_gap']['area_px'] or pressure == 'fail'
                           or planted_tip_failed
                           or has_contour_backing_limit(diagnostics)) else None,
         no_deformation=dynamic['rigid_max_singular_deviation'] < 1e-5,
-        one_object_per_part=False if any(warning.get('code') in issues for warning in warnings) else None,
+        one_object_per_part=False if (coherence_failures or any(warning.get('code') in issues for warning in warnings)) else None,
         # Boundary anchoring constrains motion. It cannot tell an authored hard edge
         # from a visible crop inside the picture, which both reviewers inspect.
         no_visible_effect_cut=None,
@@ -166,6 +183,9 @@ def review_warnings(diagnostics):
         lines.append('主体覆盖待复核')
     if (diagnostics.get('dynamic_checks') or {}).get('rigid_max_singular_deviation', 0) >= 1e-5:
         lines.append('刚体保形待复核')
+    for advisory in motion.get('island_phase_advisories') or []:
+        lines.append('遮挡分隔布岛疑似反相摆动：{} 第 {} 岛相位一致性 {:.2f}（提示线 {}，需双人复核确认是否同一块布）'.format(
+            advisory['piece'], advisory['island'], advisory['phase_coherence'], advisory['threshold']))
     lines.extend(dynamic_gap_lines(diagnostics))
     lines.extend(planted_tip_lines(diagnostics))
     lines.extend(contour_backing_advisory_lines(diagnostics))

@@ -1,5 +1,5 @@
 import { PortraitSpinePlayer, effectiveCanvasMotionRatio } from '/player/player-widget.js';
-import { gateStatusLabel, motionFloorLines, visibleReviewNotes } from './motion-floor.js';
+import { gateStatusLabel, motionFloorLines, signoffBlockReason, visibleReviewNotes } from './motion-floor.js';
 
 const stageChecks = {
   files_complete: '文件完整', loop_seam: '8 秒无缝循环',
@@ -82,10 +82,16 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const motionFailed = job?.human_preview ? !job.human_preview.passed
       : job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
     const comparisonMissing = job?.motion_floor_required && (!job.reference_comparison_url || dirty);
-    const reviewGap = agentReviewGap(job);
-    get('btnCanvasSignoff').disabled = locked || dirty || Boolean(reviewGap) || !get('canvasWatched').checked ||
-      !get('canvasReviewer').value.trim() || (job?.motion_floor_required && !get('canvasReferenceWatched').checked);
-    get('btnCanvasSignoff').title = reviewGap ? reviewGap + '后才能签收' : '';
+    const failedGates = Object.entries(job?.human_preview?.gates || {})
+      .filter(([, value]) => value === false).map(([key]) => generalChecks[key] || key);
+    const signoffReason = signoffBlockReason({
+      dirty, locked, watched: get('canvasWatched').checked,
+      needsComparison: Boolean(job?.motion_floor_required),
+      comparisonWatched: get('canvasReferenceWatched').checked,
+      failedGates,
+    });
+    get('btnCanvasSignoff').disabled = Boolean(signoffReason);
+    get('btnCanvasSignoff').title = signoffReason === '先保存烘焙' || signoffReason.startsWith('未通过') ? signoffReason : '';
     get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || motionFailed || comparisonMissing;
     get('canvasMakeComparison').disabled = locked || dirty;
     get('canvasGlobal').disabled = locked;
@@ -99,8 +105,8 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
       const reviewLabel = agentReviewLabel(job);
       get('canvasWorkbenchMessage').textContent = job?.locked
         ? '该角色已确认锁定防误改；如需继续调参请先点上方「解锁」。'
-        : reviewGap ? reviewGap + '后才能签收。页面不录入复核，由执行方和 lead 先记录。'
-        : reviewLabel === '已复核' ? '执行方和 lead 已复核，可以签收。' : get('canvasWorkbenchMessage').textContent;
+        : dirty ? '先保存烘焙，再确认锁定。'
+        : reviewLabel ? '自查提示：' + reviewLabel + '。不影响你直接签收。' : get('canvasWorkbenchMessage').textContent;
     }
     onStatus({ busy: busy || job?.status === 'running', ready });
   }
@@ -409,9 +415,12 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
 
   async function save(signAfter = false) {
     if (isLocked()) return;
-    if (signAfter && (isDirty() || !get('canvasWatched').checked || !get('canvasReviewer').value.trim()
-        || (job?.motion_floor_required && !get('canvasReferenceWatched').checked))) {
-      selectTab('Review'); message('请先保存、实际观看并完成验收声明。'); return;
+    if (signAfter && signoffBlockReason({
+      dirty: isDirty(), locked: false, watched: get('canvasWatched').checked,
+      needsComparison: Boolean(job?.motion_floor_required),
+      comparisonWatched: get('canvasReferenceWatched').checked,
+    })) {
+      selectTab('Review'); message(isDirty() ? '先保存烘焙' : '请先实际观看并完成验收声明。'); return;
     }
     const activate = requiresActivation();
     let target = job;
@@ -429,7 +438,7 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
       if (signAfter && activate) { selectTab('Review'); message('原本静止的部位已激活，请重新看完并确认这版。'); return; }
       if (signAfter) {
         message('正在保存验收记录…');
-        const signed = await post('user-signoff', {decision:'pass', reviewer:get('canvasReviewer').value.trim(),
+        const signed = await post('user-signoff', {decision:'pass',
           full_loop_observed:get('canvasWatched').checked, original_and_modules_viewed:get('canvasWatched').checked,
           reference_comparison_observed:get('canvasReferenceWatched').checked}, target, selection);
         if (!signed || !selection.isCurrent() || job !== signed) return;
@@ -499,7 +508,6 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
   };
   get('canvasWatched').onchange = drawActionState;
   get('canvasReferenceWatched').onchange = drawActionState;
-  get('canvasReviewer').oninput = drawActionState;
   get('canvasSeamButton').onclick = () => {
     selectTab('Review'); get('canvasSeamLink').focus({preventScroll:true});
     get('canvasSeamLink').scrollIntoView({block:'nearest'});

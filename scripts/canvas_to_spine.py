@@ -26,7 +26,7 @@ from src.pipeline.canvas_layer_rig import compile_canvas_layer_bindings
 from src.pipeline.build_rig import build_rig
 from src.render.renderer import SpineRenderer, find_ffmpeg, write_preview_mp4, over_bg
 from src.export.exporter import export_standalone_html
-from src.gates.contact_motion import (compare_premultiplied_rgba as _diff, original_rest_pass,
+from src.gates.contact_motion import (compare_premultiplied_rgba as _diff,
                                      premultiply_rgba as _pm, rest_difference_pass)
 from src.gates.p4_batch import P4_REVIEW_POLICY
 
@@ -568,16 +568,27 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         'new_canvas_calls': 0, 'visual_review': 'pending', 'export_approved': False,
         'files': {str(p.relative_to(out)): p.stat().st_size for p in paths},
     }
+    from src.gates.human_preview import rest_fidelity_pass
+    from src.studio.signoff_recheck import canvas_intake_material, refresh_rest_gate_evidence
+    if canvas_intake_material(material):
+        diagnostics = refresh_rest_gate_evidence(
+            diagnostics, out=out, parts_dir=parts_dir, material=material,
+            frame_zero=np.asarray(frame_zero), evidence_root=evidence_root)
     if motion_floor is not None:
         from src.gates.human_preview import REVIEW_POLICY, review_gates, review_warnings
         sync_path = out / 'contact-sync.json'
         if sync_path.is_file():
             diagnostics['contact_sync'] = json.loads(sync_path.read_text())
-        if not original_rest_pass(diagnostics):
+        if not rest_fidelity_pass(diagnostics):
             motion_floor['status'] = 'fail'
+            from src.gates.contact_motion import canvas_intake_rest_pass, rest_difference_pass
+            coverage = diagnostics.get('original_rest_coverage') or {}
             for key in ('original_material_composite_diff', 'original_rest_composite_diff'):
-                if not rest_difference_pass(diagnostics[key]):
-                    motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **diagnostics[key]})
+                failed = (not canvas_intake_rest_pass(diagnostics.get(key), coverage.get(key) or {})
+                          if diagnostics.get('canvas_intake_material')
+                          else not rest_difference_pass(diagnostics.get(key)))
+                if failed:
+                    motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **(diagnostics.get(key) or {})})
         diagnostics['source_sha256'] = material['originalSourceSHA256']
         diagnostics['motion_floor'] = motion_floor
         diagnostics['review_policy'] = review_policy or REVIEW_POLICY

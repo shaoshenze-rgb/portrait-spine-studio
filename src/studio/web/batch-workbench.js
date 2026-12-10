@@ -218,8 +218,10 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     const item = currentItem();
     $('bwBtnLock').disabled = !item || busyAction || !item.job_id || item.traffic_light === 'pending' ||
       (item.canvas_revision && previewVersion(item) == null) ||
-      !$('bwReviewWatched').checked || !$('bwReviewer').value.trim() ||
-      (item.motion_floor_required && ((item.human_preview ? !item.human_preview.passed : item.motion_floor?.status !== 'pass') ||
+      !$('bwReviewWatched').checked ||
+      (item.motion_floor_required && ((item.human_preview
+        ? Object.values(item.human_preview.gates || {}).some((value) => value === false)
+        : item.motion_floor?.status !== 'pass') ||
         !item.reference_comparison_url || !$('bwReferenceWatched').checked));
   }
 
@@ -503,7 +505,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     }
   };
 
-  $('bwReviewer').oninput = $('bwReviewWatched').onchange = $('bwReferenceWatched').onchange = updateLockAvailability;
+  $('bwReviewWatched').onchange = $('bwReferenceWatched').onchange = updateLockAvailability;
 
   $('bwBtnLock').onclick = async () => {
     const item = currentItem();
@@ -520,7 +522,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
       renderReviewBar();
       const next = await request(
         `/api/batches/${encodeURIComponent(batch.batch_id)}/items/${encodeURIComponent(item.item_id)}/lock`,
-        { method: 'POST', body: JSON.stringify({ reviewer: $('bwReviewer').value.trim(),
+        { method: 'POST', body: JSON.stringify({
           full_loop_observed: $('bwReviewWatched').checked, original_and_modules_viewed: $('bwReviewWatched').checked,
           reference_comparison_observed: $('bwReferenceWatched').checked, expected_job_id: item.job_id, expected_rig_version: version }) }
       );

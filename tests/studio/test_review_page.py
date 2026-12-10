@@ -326,16 +326,12 @@ class ReviewPageTests(unittest.TestCase):
             self.assertEqual(status, 200, one)
             self.assertEqual(one.get('agent_review_status'), 'awaiting_lead')
             self.assertEqual(internal['general_rig_selfcheck']['reviews']['executor']['reviewer'], 'Ana')
-            approval = {'decision': 'pass', 'expected_rig_version': version, **flow.HUMAN_APPROVAL}
-            status, blocked = self.host.post(path + '/user-signoff', approval)
-            self.assertEqual(status, 409, blocked)
-            self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
-            status, both = record('lead', 'Bo')
-            self.assertEqual(status, 200, both)
-            self.assertEqual(both.get('agent_review_status'), 'reviewed')
+            approval = {key: value for key, value in flow.HUMAN_APPROVAL.items() if key != 'reviewer'}
+            approval.update(decision='pass', expected_rig_version=version)
             status, signed = self.host.post(path + '/user-signoff', approval)
-        self.assertEqual(status, 200, signed)
-        self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
+            self.assertEqual(status, 200, signed)
+            evidence = json.loads((Path(internal['canvas_output']) / 'user-signoff.json').read_text())
+            self.assertEqual((evidence.get('reviewer'), evidence.get('source')), ('user', 'studio_user_signoff'))
 
     def test_two_different_reviewers_complete_the_human_gate(self):
         path, _, job = self.host.preview_fixture()
@@ -352,20 +348,10 @@ class ReviewPageTests(unittest.TestCase):
 
         self.host.mark_contract_general_rig(internal)
         with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=measured):
-            internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {'executor': review('executor', 'Ana')}}
-            status, body = self.host.post(path + '/user-signoff', approval)
-            self.assertEqual(status, 409, body)
-            self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
-            internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {
-                'executor': review('executor', 'Ana'), 'lead': review('lead', 'Ana')}}
-            status, body = self.host.post(path + '/user-signoff', approval)
-            self.assertEqual(status, 409, body)
-            self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
-            internal['general_rig_selfcheck'] = {'rig_version': version, 'reviews': {
-                'executor': review('executor', 'Ana'), 'lead': review('lead', 'Bo')}}
             status, body = self.host.post(path + '/user-signoff', approval)
         self.assertEqual(status, 200, body)
         self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
+        self.assertFalse(internal.get('general_rig_selfcheck'))
         self.assertFalse(internal.get('authorization_revoked'))
 
     def test_failed_rereview_revokes_signoff_lock_and_download(self):

@@ -36,6 +36,120 @@ def rest_difference_pass(difference):
             and difference['pixelsOver2'] == 0)
 
 
+CANVAS_INTAKE_REST_MAX_RGBA = 64
+
+
+def alpha_coverage_divergence(actual, expected, *, fx_overlay_mask=None):
+    """Content-coverage divergence between two straight-alpha RGBA frames.
+
+    `missing` counts pixels with content in `expected` but none in `actual`;
+    `extra` counts the reverse. Both are content-presence facts, unlike the
+    premultiplied RGBA distance which is dominated by semi-transparent layer
+    stacking algebra. A pixel is "content" wherever its alpha exceeds the
+    resampling noise floor; the hysteresis band (2/32) keeps single-unit
+    antialiasing fringes out of both directions.
+
+    User-approved solid-core rule (2026-12-09, "按推荐"): the rgbOnly gauge is
+    authoritative only inside the solid core — pixels where the normalized
+    artwork alpha is fully opaque (255) AND which do not belong to any fx /
+    water / glow translucent overlay layer (`fx_overlay_mask`). Inside doubly
+    translucent overlay stacks the alpha solve redistributes RGB premultiplied
+    energy without any texture-alpha deviation, so alpha-exactness there is
+    not evidence of tampering. `rgbOnlyDeviationPx` therefore reports the
+    solid-core count; the raw whole-canvas count is kept for diagnostics.
+    """
+    if actual.shape != expected.shape:
+        raise ValueError('Coverage comparison requires matching canvas sizes')
+    actual_a = np.asarray(actual)[..., 3].astype(np.int16)
+    expected_a = np.asarray(expected)[..., 3].astype(np.int16)
+    present_expected = expected_a > 2
+    present_actual = actual_a > 2
+    solid_expected = expected_a > 32
+    solid_actual = actual_a > 32
+    pre_a_frame = premultiply_rgba(np.asarray(actual)).astype(np.int16)
+    pre_e_frame = premultiply_rgba(np.asarray(expected)).astype(np.int16)
+    dev = np.abs(pre_a_frame - pre_e_frame)
+    rgb_dev = dev[..., :3].max(axis=-1) > 2
+    alpha_same = actual_a == expected_a
+    rgb_only = rgb_dev & alpha_same
+    solid_core = expected_a == 255
+    if fx_overlay_mask is not None:
+        if fx_overlay_mask.shape != solid_core.shape:
+            raise ValueError('fx_overlay_mask shape mismatch')
+        solid_core = solid_core & ~np.asarray(fx_overlay_mask, dtype=bool)
+    return {
+        'missingContentPx': int((solid_expected & ~present_actual).sum()),
+        'extraContentPx': int((solid_actual & ~present_expected).sum()),
+        'rgbOnlyDeviationPx': int((rgb_only & solid_core).sum()),
+        'rgbOnlyDeviationAllPx': int(rgb_only.sum()),
+        'solidCorePx': int(solid_core.sum()),
+    }
+
+
+def fx_translucent_overlay_mask(parts, canvas_size):
+    """Boolean mask of pixels covered by translucent fx/water/glow overlay
+    layers. A part counts as a translucent overlay when at least 15% of its
+    present pixels carry strictly translucent alpha (2 < alpha < 255) —
+    anatomy antialiasing fringes stay well below that band, glow/water/flame
+    overlays are dominated by it. `parts` rows need `image` paths and the
+    frame size is (height, width). Piece textures are stored cropped to their
+    bounding box: rows carrying a `bbox` of [x, y, w, h] are pasted back at
+    that offset; full-canvas textures (shape already matching) are used as
+    they are. Missing or unreadable pieces simply do not contribute.
+    """
+    from PIL import Image
+    height, width = canvas_size
+    mask = np.zeros((height, width), dtype=bool)
+    for part in parts or []:
+        image_path = part.get('image')
+        if not image_path:
+            continue
+        try:
+            alpha = np.asarray(Image.open(image_path).convert('RGBA'))[..., 3]
+        except Exception:
+            continue
+        present = alpha > 2
+        if not present.any():
+            continue
+        translucent = present & (alpha < 255)
+        if translucent.sum() / float(present.sum()) < 0.15:
+            continue
+        bbox = part.get('bbox')
+        if alpha.shape == (height, width):
+            mask |= present
+        elif bbox and len(bbox) == 4:
+            x0, y0, bw, bh = (int(v) for v in bbox)
+            if alpha.shape == (bh, bw) and 0 <= x0 and 0 <= y0 and x0 + bw <= width and y0 + bh <= height:
+                mask[y0:y0 + bh, x0:x0 + bw] |= present
+    return mask
+
+
+def canvas_intake_rest_pass(difference, coverage):
+    """Approved relaxed rest gate for Canvas mixed-intake portraits only
+    (user approval 2026-12-08): forgive alpha-only micro-differences inside
+    doubly-translucent layer stacks up to premultiplied maxRGBA 64, while any
+    missing or extra content pixel still fails closed. Pure-PSD intakes must
+    never use this gate; they keep rest_difference_pass byte-exactness.
+
+    The `rgbOnlyDeviationPx` gauge is the solid-core count defined by the
+    user-approved rule (2026-12-09, "按推荐"): pixels where the normalized
+    artwork alpha is 255 and outside every fx / water / glow translucent
+    overlay layer must reproduce their colour exactly whenever alpha is
+    exact. Translucent overlay interiors are governed by the maxRGBA <= 64
+    tolerance instead, because the alpha solve redistributes premultiplied
+    energy there without texture-alpha deviation by construction.
+    """
+    return (isinstance(difference, dict) and type(difference.get('maxRGBA')) is int
+            and 0 <= difference['maxRGBA'] <= CANVAS_INTAKE_REST_MAX_RGBA
+            and type(difference.get('pixelsOver2')) is int
+            and isinstance(coverage, dict)
+            and coverage.get('missingContentPx') == 0
+            and coverage.get('extraContentPx') == 0
+            and coverage.get('rgbOnlyDeviationPx', 0) == 0)
+
+
+
+
 def original_rest_pass(diagnostics):
     return all(rest_difference_pass(diagnostics.get(key)) for key in
                ('original_material_composite_diff', 'original_rest_composite_diff'))

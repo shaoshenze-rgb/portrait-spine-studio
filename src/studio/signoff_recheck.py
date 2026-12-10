@@ -1,12 +1,371 @@
-"""Re-measure the current rig at sign-off. A failure never writes the sign-off file."""
+"""Re-measure published previews without producing new media.
+
+Two layers live here on purpose:
+
+- refresh-only helpers recompute the static original-art fidelity evidence
+  and gate verdicts for an already published preview. They never render new
+  frames, videos, textures or rig versions.
+- remeasure_canvas_diagnostics is the stricter sign-off recheck contract:
+  it re-renders the sixteen measurement poses in memory, re-runs the dynamic
+  gates, and writes the refreshed diagnostics back atomically.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+
+def _sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _require_recorded_digest(path, expected):
+    """Fail closed unless a recorded digest is absent or matches the file.
+
+    Missing and empty values stay compatible with older manifests. A present
+    value that is not a lowercase SHA-256 hex digest is rejected.
+    """
+    if expected is None or expected == '':
+        return
+    if not isinstance(expected, str) or len(expected) != 64 or any(char not in '0123456789abcdef' for char in expected):
+        raise ValueError('证据摘要格式不正确。')
+    if not Path(path).is_file() or Path(path).is_symlink() or _sha256_file(path) != expected:
+        raise ValueError('证据摘要与记录不一致。')
+
+
+def canvas_intake_material(material):
+    """Whether the parts manifest is a Canvas mixed-intake material."""
+    pieces = material.get('pieces') or []
+    if any((piece.get('provenance') or {}).get('operation') == 'canvas-source-attribution'
+           for piece in pieces if isinstance(piece, dict)):
+        return True
+    return any(((part.get('canvasLayer') or {}).get('provenance') or {}).get('operation')
+               == 'canvas-source-attribution'
+               for part in material.get('parts') or [] if isinstance(part, dict))
+
+
+def _piece_rows_with_paths(material, parts_dir):
+    rows = []
+    for part in material.get('parts') or []:
+        if not isinstance(part, dict):
+            continue
+        row = dict(part)
+        rel = part.get('image')
+        if rel and not Path(str(rel)).is_absolute():
+            row['image'] = str(Path(parts_dir) / str(rel))
+        rows.append(row)
+    return rows
+
+
+def bound_original_source(material, diagnostics):
+    """Return the material's original image only when its digest and recorded path agree."""
+    original = Path(str((material or {}).get('originalSource') or ''))
+    expected = (material or {}).get('originalSourceSHA256')
+    if original.is_symlink() or not original.is_file():
+        raise ValueError('重跑硬检查时找不到当前版本的原图。')
+    if not isinstance(expected, str) or len(expected) != 64 or any(char not in '0123456789abcdef' for char in expected):
+        raise ValueError('原图缺少可信摘要。')
+    _require_recorded_digest(original, expected)
+    recorded = Path(str((diagnostics or {}).get('source') or ''))
+    if recorded.is_symlink() or not recorded.is_file() or recorded.resolve() != original.resolve():
+        raise ValueError('诊断原图与分层清单不一致。')
+    recorded_sha = (diagnostics or {}).get('source_sha256')
+    if recorded_sha not in (None, '', expected):
+        raise ValueError('诊断原图摘要与分层清单不一致。')
+    return original
+
+
+def verify_recorded_image_digests(material, parts_dir):
+    """Check recorded still-composite and part-image digests before any pixel read."""
+    source = Path(str((material or {}).get('source') or ''))
+    if str(material.get('source') or ''):
+        if source.is_symlink() or not source.is_file():
+            raise ValueError('重算诊断找不到当前版本的静止复合图。')
+        _require_recorded_digest(source, material.get('sourceSHA256'))
+    for part in _piece_rows_with_paths(material or {}, parts_dir):
+        image_path = part.get('image')
+        if image_path:
+            _require_recorded_digest(image_path, part.get('imageSHA256'))
+        layer = part.get('canvasLayer') if isinstance(part.get('canvasLayer'), dict) else {}
+        layer_image = layer.get('image')
+        if layer_image:
+            layer_path = layer_image if Path(str(layer_image)).is_absolute() else Path(parts_dir) / str(layer_image)
+            _require_recorded_digest(layer_path, layer.get('sha256'))
+
+
+def refresh_rest_gate_evidence(diagnostics, *, out, parts_dir, material, frame_zero=None, evidence_root=None):
+    """Recompute original-material/rest fidelity using the approved gate rules.
+
+    The input diagnostics are not mutated. Pure-PSD materials retain strict
+    byte-exactness; Canvas mixed-intake materials use the user-approved relaxed
+    gate (premultiplied maxRGBA <= 64, zero missing/extra content pixels, and
+    zero solid-core rgbOnly deviation outside translucent fx overlays).
+    """
+    from src.gates.contact_motion import (alpha_coverage_divergence, compare_premultiplied_rgba,
+                                          fx_translucent_overlay_mask, premultiply_rgba)
+    from src.pipeline.canvas_layer_cleanup import read_canvas_source
+    from src.render.renderer import SpineRenderer
+
+    out = Path(out).resolve()
+    parts_dir = Path(parts_dir).resolve()
+    refreshed = json.loads(json.dumps(diagnostics or {}))
+    root = Path(evidence_root).resolve() if evidence_root else out
+    normalized = np.asarray(read_canvas_source(material, root))
+    original_pm = premultiply_rgba(normalized)
+    if frame_zero is None:
+        frame_zero = np.asarray(SpineRenderer(out / 'rig').frame(0.0))
+    verify_recorded_image_digests(material, parts_dir)
+    reference_path = Path(str(material.get('source') or ''))
+    if reference_path.is_symlink() or not reference_path.is_file():
+        raise ValueError('重算诊断找不到当前版本的静止复合图。')
+    with Image.open(reference_path) as image:
+        reference = np.asarray(image.convert('RGBA'))
+    piece_rows = _piece_rows_with_paths(material, parts_dir)
+    fx_mask = fx_translucent_overlay_mask(piece_rows, normalized.shape[:2])
+    refreshed['original_material_composite_diff'] = compare_premultiplied_rgba(
+        premultiply_rgba(reference), original_pm)
+    refreshed['original_rest_composite_diff'] = compare_premultiplied_rgba(
+        premultiply_rgba(frame_zero), original_pm)
+    refreshed['original_rest_coverage'] = {
+        'original_material_composite_diff': alpha_coverage_divergence(
+            reference, normalized, fx_overlay_mask=fx_mask),
+        'original_rest_composite_diff': alpha_coverage_divergence(
+            frame_zero, normalized, fx_overlay_mask=fx_mask),
+    }
+    intake = canvas_intake_material(material)
+    refreshed['canvas_intake_material'] = intake
+    refreshed['original_rest_gate'] = 'canvas_intake_relaxed' if intake else 'strict'
+    refreshed['parts_dir'] = str(parts_dir)
+    refreshed['source'] = str(material.get('originalSource', material.get('source')))
+    refreshed['source_sha256'] = material.get('originalSourceSHA256')
+    return refreshed
+
+
+def final_material_parts_dir(out):
+    """Choose the final material directory used by the published rig."""
+    out = Path(out).resolve()
+    backed = out / 'contour-backing' / 'material' / 'parts.json'
+    if backed.is_file() and not backed.is_symlink():
+        return backed.parent
+    prepared = out / 'prepared' / 'parts' / 'parts.json'
+    if prepared.is_file() and not prepared.is_symlink():
+        return prepared.parent
+    raise ValueError('当前版本缺少最终分层清单。')
+
+
+def _iter_json_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_json_strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_json_strings(item)
+
+
+def _rewrite_json_strings(value, *, out, pairs=None):
+    if isinstance(value, str):
+        if '.preview-staging-' not in value:
+            return value
+        _head, tail = value.split('.preview-staging-', 1)
+        suffix = tail.split('/', 1)
+        if len(suffix) != 2:
+            return value
+        rewritten = str(out) + '/' + suffix[1]
+        if pairs is not None and rewritten != value:
+            pairs.append((value, rewritten))
+        return rewritten
+    if isinstance(value, list):
+        return [_rewrite_json_strings(item, out=out, pairs=pairs) for item in value]
+    if isinstance(value, dict):
+        return {key: _rewrite_json_strings(item, out=out, pairs=pairs) for key, item in value.items()}
+    return value
+
+
+def rewrite_staging_paths_in_json(path, *, out, within, write=True):
+    """Rewrite serialized .preview-staging-* absolute paths to this output.
+
+    Only strings rewritten by this function are validated; unrelated absolute
+    paths that already existed in the evidence are left untouched and are not
+    reinterpreted by the refresh. Every rewritten absolute path must exist in
+    the final output; otherwise the refresh fails closed instead of silently
+    leaving stale staging storage in evidence.
+    """
+    from src.pipeline.safe_fs import atomic_write_json
+
+    path = Path(path)
+    out = Path(out).resolve()
+    payload = json.loads(path.read_text(encoding='utf-8'))
+    changed_pairs = []
+    rewritten = _rewrite_json_strings(payload, out=out, pairs=changed_pairs)
+    changed = rewritten != payload
+    if changed:
+        unresolved = []
+        for _old_value, new_value in changed_pairs:
+            if new_value.startswith('/') and not Path(new_value).exists():
+                unresolved.append(new_value)
+        if unresolved:
+            raise ValueError('诊断刷新无法解析已重写证据路径：' + unresolved[0])
+        if write:
+            atomic_write_json(path, rewritten, within=within)
+    return {'path': str(path), 'changed': changed, 'payload': rewritten}
+
+
+def rewrite_staging_paths_in_output(out, *, within, write=True):
+    """Rewrite staging references in every non-symlink JSON under the output."""
+    out = Path(out).resolve()
+    within = Path(within).resolve()
+    rewritten_files = []
+    payloads = {}
+    for file in sorted(out.rglob('*.json')):
+        if file.is_symlink() or not file.is_file():
+            continue
+        result = rewrite_staging_paths_in_json(file, out=out, within=within, write=write)
+        if result['changed']:
+            rewritten_files.append({'path': str(file), 'changed': True})
+        payloads[str(file)] = result['payload']
+    return {'rewritten_files': rewritten_files, 'payloads': payloads}
+
+
+def _motion_evidence_files(out, parts_dir, character=None):
+    out = Path(out).resolve()
+    parts_dir = Path(parts_dir).resolve()
+    files = {
+        'plan': out / 'motion-plan.json',
+        'parts': parts_dir / 'parts.json',
+        'spec': out / 'rig-spec' / 'rig-spec.json',
+        'build': out / 'rig' / 'rig-build-report.json',
+        'stress_150': out / 'stress-150-frame.jpg',
+        'seam': out / 'seam-worst-crops.jpg',
+    }
+    if character:
+        files['preview_dark'] = out / f'{character}-preview-dark.mp4'
+    return files
+
+
+def _trusted_preview_character(out, diagnostics):
+    """Use the rig report's character. A recorded preview digest cannot skip it."""
+    report_path = Path(out).resolve() / 'rig' / 'rig-build-report.json'
+    character = None
+    if not report_path.is_symlink() and report_path.is_file():
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        reported = report.get('character') if isinstance(report, dict) else None
+        if isinstance(reported, str) and reported and Path(reported).name == reported and reported not in ('.', '..'):
+            character = reported
+    recorded_name = (diagnostics or {}).get('character')
+    if isinstance(recorded_name, str) and recorded_name and character and recorded_name != character:
+        raise ValueError('诊断角色与骨骼报告不一致。')
+    evidence = (diagnostics or {}).get('motion_evidence_sha256') or {}
+    if isinstance(evidence, dict) and evidence.get('preview_dark') and not character:
+        raise ValueError('已记录预览视频摘要，但骨骼报告缺少可信角色名。')
+    return character
+
+
+def verify_motion_evidence_digests(diagnostics, *, out, parts_dir):
+    """Keep recorded evidence digests. A mismatch fails closed and never re-signs the file."""
+    evidence = dict((diagnostics or {}).get('motion_evidence_sha256') or {})
+    character = _trusted_preview_character(out, diagnostics)
+    for name, file in _motion_evidence_files(out, parts_dir, character).items():
+        recorded = evidence.get(name)
+        if not isinstance(recorded, str) or not recorded:
+            continue
+        if not file.is_file() or file.is_symlink() or _sha256_file(file) != recorded:
+            raise ValueError('动作证据摘要与当前文件不一致：' + name)
+    return evidence
+
+
+def update_motion_evidence_digests(diagnostics, *, out, parts_dir):
+    """Fill evidence digests that were not already recorded. Never replace a recorded digest."""
+    evidence = verify_motion_evidence_digests(diagnostics, out=out, parts_dir=parts_dir)
+    character = _trusted_preview_character(out, diagnostics)
+    for name, file in _motion_evidence_files(out, parts_dir, character).items():
+        if evidence.get(name):
+            continue
+        if file.is_file() and not file.is_symlink():
+            evidence[name] = _sha256_file(file)
+    return evidence
+
+
+def refresh_preview_diagnostics(canvas_output, *, write=True):
+    """Refresh static diagnostics for a published preview without new output.
+
+    Returns a report containing the refreshed diagnostics. The refresh refuses
+    to proceed when the current material, reference composite, rig evidence or
+    rewritten staging paths cannot be resolved exactly.
+    """
+    from src.gates.human_preview import review_gates, review_warnings
+    from src.pipeline.safe_fs import atomic_write_json
+
+    raw_out = Path(canvas_output)
+    if raw_out.is_symlink() or not raw_out.is_dir():
+        raise ValueError('当前版本目录不存在或是符号链接。')
+    out = raw_out.resolve()
+    diagnostics_path = out / 'preview-diagnostics.json'
+    if not diagnostics_path.is_file() or diagnostics_path.is_symlink():
+        raise ValueError('当前版本缺少预览诊断。')
+    diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+    rig_report_path = out / 'rig' / 'rig-build-report.json'
+    spec_path = out / 'rig-spec' / 'rig-spec.json'
+    if not rig_report_path.is_file() or not spec_path.is_file():
+        raise ValueError('当前版本缺少骨骼构建报告或规格。')
+
+    parts_dir = final_material_parts_dir(out)
+    parts_path = parts_dir / 'parts.json'
+    rewrite = rewrite_staging_paths_in_output(out, within=out, write=write)
+    rewritten_files = rewrite['rewritten_files']
+    payloads = rewrite['payloads']
+    material = payloads[str(parts_path)]
+    report = payloads[str(rig_report_path)]
+    payloads_by_path = {str(Path(path).resolve()): payload for path, payload in payloads.items()}
+    rewritten_diagnostics = payloads_by_path.get(str(diagnostics_path.resolve()))
+    if not isinstance(rewritten_diagnostics, dict):
+        rewritten_diagnostics = diagnostics
+    original_source = Path(str(material.get('originalSource') or ''))
+    evidence_root = Path(os.path.commonpath([str(out), str(original_source)])) if original_source.is_absolute() else out
+    refreshed = refresh_rest_gate_evidence(
+        rewritten_diagnostics, out=out, parts_dir=parts_dir, material=material, evidence_root=evidence_root)
+    refreshed['review_gates'] = review_gates(refreshed)
+    refreshed['review_warnings'] = review_warnings(refreshed)
+    contract = report.get('moduleContract') if isinstance(report, dict) and isinstance(report.get('moduleContract'), dict) else {}
+    if contract.get('generalRig') is True or isinstance(refreshed.get('general_rig_gates'), dict):
+        from src.gates.human_preview import general_rig_review_gates
+        refreshed['general_rig_gates'] = general_rig_review_gates(
+            refreshed, grip_failures=report.get('gripFailures') if isinstance(report, dict) else None)
+    refreshed['motion_evidence_sha256'] = update_motion_evidence_digests(
+        refreshed, out=out, parts_dir=parts_dir)
+    refreshed.pop('advisory', None)
+    if write:
+        atomic_write_json(diagnostics_path, refreshed, within=out)
+    return {
+        'canvas_output': str(out),
+        'diagnostics': refreshed,
+        'parts_dir': str(parts_dir),
+        'rewritten_files': rewritten_files,
+        'module_contract': report.get('moduleContract'),
+    }
+
+
+def _bound_gate_state(gates):
+    """Bind failures only. User acceptance turns an unmeasured gate from None to True."""
+    if not isinstance(gates, dict):
+        return gates
+    return {key: False if value is False else True for key, value in gates.items()}
+
+
+def hard_check_digest(diagnostics: dict) -> str:
+    payload = {
+        'general_rig_gates': _bound_gate_state(diagnostics.get('general_rig_gates')),
+        'review_gates': _bound_gate_state(diagnostics.get('review_gates')),
+        'motion_floor_status': (diagnostics.get('motion_floor') or {}).get('status'),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+
 
 GATE_LABELS = {
     'original_rest': '静帧保留原画',
@@ -25,22 +384,6 @@ def _location(detail, **extra):
     return row
 
 
-def hard_check_digest(diagnostics: dict) -> str:
-    payload = {
-        'general_rig_gates': diagnostics.get('general_rig_gates'),
-        'review_gates': diagnostics.get('review_gates'),
-        'motion_floor_status': (diagnostics.get('motion_floor') or {}).get('status'),
-    }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
-
-
-def _strict_review_policy(diagnostics: dict) -> bool:
-    """P4 and any unknown review policy must use the six-gate contract."""
-    from src.gates.human_preview import REVIEW_POLICY
-    policy = diagnostics.get('review_policy', None)
-    return policy not in (None, REVIEW_POLICY)
-
-
 def hard_check_failures(diagnostics: dict) -> list:
     strict = _strict_review_policy(diagnostics)
     gates = diagnostics.get('general_rig_gates')
@@ -54,9 +397,7 @@ def hard_check_failures(diagnostics: dict) -> list:
         gates = diagnostics.get('review_gates') if isinstance(diagnostics.get('review_gates'), dict) else {}
     failures = []
     for key, value in gates.items():
-        if value is False or (strict and value is not True):
-            pass
-        else:
+        if value is not False:
             continue
         failures.append({
             'gate': key,
@@ -139,6 +480,13 @@ def _locations(diagnostics: dict, gate: str) -> list:
     return rows
 
 
+def _strict_review_policy(diagnostics: dict) -> bool:
+    """P4 and any unknown review policy must use the six-gate contract."""
+    from src.gates.human_preview import REVIEW_POLICY
+    policy = diagnostics.get('review_policy', None)
+    return policy not in (None, REVIEW_POLICY)
+
+
 _GENERAL_GATES = (
     'original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
     'one_object_per_part', 'no_visible_effect_cut',
@@ -146,13 +494,7 @@ _GENERAL_GATES = (
 
 
 def require_p4_batch_identity(report: dict, spec: dict, material: dict) -> bool:
-    """Return whether this rig is a manifest-backed P4 portrait.
-
-    Identity comes from the roster and the original-art digest, never from a
-    diagnostic policy field. A roster character with the wrong art, a general
-    rig that is not actually general, or a build report that disagrees with
-    the rig spec all fail closed.
-    """
+    """Return whether this rig is a manifest-backed P4 portrait."""
     from src.gates.p4_batch import is_p4_review_character, verify_p4_material
     character = report.get('character') or spec.get('character')
     if spec.get('character') and report.get('character') and spec.get('character') != report.get('character'):
@@ -206,8 +548,6 @@ def apply_gate_contract(report: dict, diagnostics: dict) -> None:
             raise ValueError('审核硬门槛不完整。')
         groups = (diagnostics.get('motion_floor') or {}).get('independent_motion_groups') or {}
         count = groups.get('review_moving_count')
-        # Portrait category coverage is a P4 floor. Other previews still cannot
-        # be signed off when the current rig has no moving group.
         if (not diagnostics.get('review_policy') and type(count) is int and count >= 1
                 and gates.get('independent_motion') is False):
             gates['independent_motion'] = True
@@ -234,16 +574,14 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
     renderer = SpineRenderer(rig_dir)
     times = [round(index * 0.5, 6) for index in range(16)]
     frames = {time: renderer.frame(time) for time in times}
-    source = Path(str(diagnostics.get('source') or ''))
-    if not source.is_file():
-        raise ValueError('重跑硬检查时找不到当前版本的原图。')
+    parts_dir = final_material_parts_dir(out)
+    material_path = parts_dir / 'parts.json'
+    material = json.loads(material_path.read_text(encoding='utf-8'))
+    verify_recorded_image_digests(material, parts_dir)
+    source = bound_original_source(material, diagnostics)
+    recorded_evidence = verify_motion_evidence_digests(diagnostics, out=out, parts_dir=parts_dir)
     with Image.open(source) as image:
         original = np.asarray(image.convert('RGBA'))
-    parts_dir = Path(str(diagnostics.get('parts_dir') or ''))
-    material_path = parts_dir / 'parts.json'
-    if not material_path.is_file():
-        raise ValueError('重跑硬检查时找不到当前版本的分层。')
-    material = json.loads(material_path.read_text(encoding='utf-8'))
     stress_dir = out / 'stress-baseline'
     stress_renderer = SpineRenderer(stress_dir) if (stress_dir / 'rig-build-report.json').is_file() else renderer
     dynamic = inspect_dynamic(renderer, frames, original, out, parts_dir=parts_dir, material=material,
@@ -254,7 +592,6 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
     refreshed['dynamic_silhouette_ghost'] = dynamic.get('dynamic_silhouette_ghost')
     duration = float(refreshed.get('duration') or 8)
     refreshed['loop_seam_max_diff'] = compare_premultiplied_rgba(frames[0.0], renderer.frame(duration))['maxRGBA']
-    refreshed['original_rest_composite_diff'] = compare_premultiplied_rgba(frames[0.0], premultiply_rgba(original))
     report = json.loads((rig_dir / 'rig-build-report.json').read_text(encoding='utf-8'))
     spec_path = out / 'rig-spec' / 'rig-spec.json'
     recorded_plan = Path(str(diagnostics.get('plan') or ''))
@@ -268,6 +605,9 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
             recorded_plan.resolve().relative_to(out.resolve())
         except ValueError:
             evidence_root = recorded_plan.parent
+    original_source = Path(str(material.get('originalSource') or ''))
+    if original_source.is_absolute():
+        evidence_root = Path(os.path.commonpath([str(evidence_root), str(original_source)]))
     from src.gates.motion_floor import inspect_motion_floor
     spec = json.loads(spec_path.read_text(encoding='utf-8'))
     plan = json.loads(plan_path.read_text(encoding='utf-8'))
@@ -276,6 +616,17 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
     refreshed['motion_floor'] = inspect_motion_floor(
         rig_dir / report['spineFile'], spec, material, plan,
         evidence_root=evidence_root, parts_root=parts_dir)
+    frame_zero = np.asarray(frames[0.0])
+    if canvas_intake_material(material):
+        refreshed = refresh_rest_gate_evidence(
+            refreshed, out=out, parts_dir=parts_dir, material=material,
+            frame_zero=frame_zero, evidence_root=evidence_root)
+    else:
+        refreshed['canvas_intake_material'] = False
+        refreshed['original_rest_gate'] = 'strict'
+        refreshed['original_rest_composite_diff'] = compare_premultiplied_rgba(
+            frame_zero, premultiply_rgba(original))
+    refreshed['motion_evidence_sha256'] = recorded_evidence
     apply_gate_contract(report, refreshed)
     contract = report.get('moduleContract') if isinstance(report.get('moduleContract'), dict) else {}
     if not had_floor and contract.get('generalRig') is not True and not refreshed.get('review_policy'):

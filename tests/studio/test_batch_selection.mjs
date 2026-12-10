@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createBatchWorkbench} from '../../src/studio/web/batch-workbench.js';
-import {batchStopLabels, gateStatusLabel, motionFloorLines, visibleReviewNotes} from '../../src/studio/web/motion-floor.js';
+import {batchStopLabels, gateStatusLabel, motionFloorLines, signoffBlockReason, visibleReviewNotes} from '../../src/studio/web/motion-floor.js';
 
 test('human review shows motion and structure failures only as advisories', () => {
   const report = {status: 'fail', independent_motion_groups: {count: 2, credited_count: 2, required_count: 5},
@@ -17,6 +17,15 @@ test('P4 preview notes stay visible when the human warning list is empty', () =>
   assert.deepEqual(visibleReviewNotes({warnings: ['软层断岛', '露底待看']}, diagnostics),
     ['软层断岛', '露底待看', '四肢／鱼尾动作低于官网基准']);
   assert.deepEqual(visibleReviewNotes({warnings: []}, {review_policy: 'other', review_warnings: ['不该出现']}), []);
+});
+
+test('unsaved tweaks block sign-off but a missing dual review does not', () => {
+  assert.equal(signoffBlockReason({dirty: true, locked: false, watched: true}), '先保存烘焙');
+  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: true, failedGates: ['全程无透明洞或裂缝']}),
+    '未通过：全程无透明洞或裂缝');
+  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: true, needsComparison: true, comparisonWatched: false}),
+    '请先确认已观看官网并排视频');
+  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: true}), '');
 });
 
 test('only gates marked unmeasured use the remeasure label', () => {

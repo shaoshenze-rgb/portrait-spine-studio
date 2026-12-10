@@ -354,7 +354,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 elif gate == 'no_deformation':
                     d['dynamic_checks']['rigid_max_singular_deviation'] = .1
                 elif gate == 'one_object_per_part':
-                    d['cleanup']['warnings'].append({'code': 'separated_soft_islands'})
+                    d['motion_floor']['island_coherence_failures'] = [{'piece': 'dress', 'island': 1}]
                 d['general_rig_gates'] = general_rig_review_gates(d, grip_failures=[])
                 endpoint = path + '/general-rig-selfcheck'
                 result = None
@@ -635,7 +635,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         external, batch_id, item_id = self.make_external_batch(job)
         lock_path = f'/api/batches/{batch_id}/items/{item_id}/lock'
         binding = {'decision':'pass', 'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version']}
-        for key, bad_value in [('reviewer', '  '), ('full_loop_observed', 'true'), ('original_and_modules_viewed', False)]:
+        for key, bad_value in [('full_loop_observed', 'true'), ('original_and_modules_viewed', False)]:
             payload = {**binding, **HUMAN_APPROVAL, key:bad_value}
             for endpoint in (path+'/user-signoff', path+'/lock', lock_path):
                 with self.subTest(field=key, endpoint=endpoint):
