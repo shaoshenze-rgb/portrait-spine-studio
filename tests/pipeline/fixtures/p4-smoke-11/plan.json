@@ -1,0 +1,170 @@
+{
+  "pose_type": "grounded",
+  "anatomy": "humanoid_full",
+  "modules": [
+    {
+      "id": "ground_shadow",
+      "role": "ground",
+      "motion_type": "static",
+      "parent": null,
+      "motion": "static",
+      "pivot": [
+        0.555247084952804,
+        0.86669921875
+      ],
+      "confidence": 0.9,
+      "motion_scale": 1.0,
+      "static_reason": "原画地面投影"
+    },
+    {
+      "id": "legs",
+      "role": "lower_body",
+      "motion_type": "static",
+      "parent": null,
+      "motion": "static",
+      "pivot": [
+        0.4858411993337035,
+        0.6591796875
+      ],
+      "confidence": 0.9,
+      "motion_scale": 1.0,
+      "static_reason": "站姿双腿与地面接触，锁定下身"
+    },
+    {
+      "id": "torso",
+      "role": "torso",
+      "motion_type": "rigid",
+      "parent": "legs",
+      "motion": "breath",
+      "pivot": [
+        0.5127706829539145,
+        0.468017578125
+      ],
+      "confidence": 0.9,
+      "motion_scale": 1.0
+    },
+    {
+      "id": "coat_tail",
+      "role": "cloth",
+      "motion_type": "soft",
+      "parent": "torso",
+      "motion": "soft_bend",
+      "pivot": [
+        0.5893947806774015,
+        0.47265625
+      ],
+      "confidence": 0.9,
+      "motion_scale": 0.3066,
+      "centerline": [
+        [
+          0.5893947806774015,
+          0.47265625
+        ],
+        [
+          0.6524153248195447,
+          0.5859375
+        ],
+        [
+          0.694058856191005,
+          0.7080078125
+        ],
+        [
+          0.7062742920599667,
+          0.808837890625
+        ]
+      ]
+    },
+    {
+      "id": "head",
+      "role": "head",
+      "motion_type": "rigid",
+      "parent": "torso",
+      "motion": "sway",
+      "pivot": [
+        0.48945030538589673,
+        0.27099609375
+      ],
+      "confidence": 0.9,
+      "motion_scale": 1.0
+    },
+    {
+      "id": "gun",
+      "role": "weapon",
+      "motion_type": "rigid",
+      "parent": "torso",
+      "motion": "sway",
+      "pivot": [
+        0.4025541365907829,
+        0.21484375
+      ],
+      "confidence": 0.9,
+      "motion_scale": 1.0
+    },
+    {
+      "id": "flame_fx",
+      "role": "effect_group",
+      "motion_type": "rigid",
+      "parent": "torso",
+      "motion": "sway",
+      "pivot": [
+        0.7218212104386452,
+        0.344970703125
+      ],
+      "confidence": 0.9,
+      "motion_scale": 1.0
+    }
+  ],
+  "connections": [
+    {
+      "id": "attach_torso",
+      "a": "legs",
+      "b": "torso",
+      "type": "attachment",
+      "point": [
+        0.5127706829539145,
+        0.468017578125
+      ]
+    },
+    {
+      "id": "attach_coat_tail",
+      "a": "torso",
+      "b": "coat_tail",
+      "type": "attachment",
+      "point": [
+        0.5893947806774015,
+        0.47265625
+      ]
+    },
+    {
+      "id": "attach_head",
+      "a": "torso",
+      "b": "head",
+      "type": "attachment",
+      "point": [
+        0.48945030538589673,
+        0.27099609375
+      ]
+    },
+    {
+      "id": "attach_gun",
+      "a": "torso",
+      "b": "gun",
+      "type": "grip",
+      "point": [
+        0.4025541365907829,
+        0.21484375
+      ]
+    },
+    {
+      "id": "attach_flame_fx",
+      "a": "torso",
+      "b": "flame_fx",
+      "type": "attachment",
+      "point": [
+        0.7218212104386452,
+        0.344970703125
+      ]
+    }
+  ],
+  "general_rig": true
+}

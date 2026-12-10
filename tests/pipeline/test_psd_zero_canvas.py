@@ -100,6 +100,41 @@ class HiddenLayerDetectionTests(unittest.TestCase):
         self.assertNotIn(1, reasons)  # the ornament is not covered by others
         self.assertNotIn(2, reasons)  # the real figure itself is never an echo
 
+    def test_user_removed_visible_leaf_accepted(self):
+        # A visible contributing leaf (black ink frame) may be hidden only via
+        # an explicit user_removed entry carrying an approval string.
+        fig = self.make_figure()
+        frame = np.zeros((100, 100, 4), np.uint8)
+        frame[:6, :] = [10, 10, 10, 255]  # black bar across the top
+        frame_leaf = FakeLeaf('ink frame', frame)
+        fig_leaf = FakeLeaf('body', fig)
+        psd = FakePsd(100, 100, [fig_leaf, frame_leaf])
+        hidden = detect_hidden_layers(psd, [fig_leaf, frame_leaf],
+                                      user_removed=[dict(index=1, approval='user 2026-12-08 batch approval')])
+        reasons = {h['index']: h['reason'] for h in hidden}
+        self.assertEqual(reasons.get(1), 'user_removed')
+        self.assertNotIn(0, reasons)
+
+    def test_user_removed_rejects_empty_or_invisible_leaf(self):
+        fig = self.make_figure()
+        empty = np.zeros((100, 100, 4), np.uint8)
+        fig_leaf = FakeLeaf('body', fig)
+        empty_leaf = FakeLeaf('empty', empty)
+        psd = FakePsd(100, 100, [empty_leaf, fig_leaf])
+        with self.assertRaises(ValueError):
+            detect_hidden_layers(psd, [empty_leaf, fig_leaf],
+                                 user_removed=[dict(index=0, approval='user')])
+
+    def test_user_removed_rejects_already_hidden_leaf(self):
+        bg = canvas(100, 100, [30, 40, 50, 255])
+        fig = self.make_figure()
+        bg_leaf = FakeLeaf('background', bg)
+        fig_leaf = FakeLeaf('body', fig)
+        psd = FakePsd(100, 100, [bg_leaf, fig_leaf])
+        with self.assertRaises(ValueError):
+            detect_hidden_layers(psd, [bg_leaf, fig_leaf],
+                                 user_removed=[dict(index=0, approval='user')])
+
     def test_partly_visible_bottom_layer_is_not_echo(self):
         fig = self.make_figure()
         wing = np.zeros((100, 100, 4), np.uint8)
@@ -408,7 +443,7 @@ class AnatomyOverlaySymlinkTests(unittest.TestCase):
             top = [(12, 0), (52, 0)] + list(reversed(arc))
             bottom = arc + [(52, 48), (12, 48)]
             spec_path = directory / 'spec.json'
-            spec_path.write_text(json.dumps({'version': 1, 'parts': [
+            spec_path.write_text(json.dumps({'version': 1, 'polygon_scale': 1.0, 'parts': [
                 {'id': 'body', 'psd_indices': [1], 'draw_order': 0,
                  'anatomy': {'members': {'torso': [top], 'legs': [bottom]}}}]}))
             out = directory / 'out'
@@ -820,3 +855,175 @@ class ZeroCanvasIntegrationTests(unittest.TestCase):
             rows_path.write_text(json.dumps(rows))
             policy = self.validate_rows(rows_path, out)
             self.assertFalse(policy['passed'])
+
+
+class PolygonScaleDeclarationTests(unittest.TestCase):
+    """Anatomy/island polygon frames must be declared, never defaulted."""
+
+    def _fixture(self, directory, *, polygon_scale=None):
+        import tempfile
+        from src.pipeline.psd_zero_canvas import prepare_zero_canvas
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        bg = np.zeros((48, 64, 4), np.uint8)
+        bg[:] = [14, 18, 24, 255]
+        fig = np.zeros_like(bg)
+        fig[8:40, 12:52] = [200, 120, 80, 255]
+        psd = PSDImage.new('RGBA', (64, 48), color=(0, 0, 0, 0))
+        PixelLayer.frompil(Image.fromarray(bg), psd, name='bg')
+        PixelLayer.frompil(Image.fromarray(fig), psd, name='figure')
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+        xs = list(range(12, 52))
+        ys = [24 + int(6 * np.sin((x - 12) / 39 * np.pi)) for x in xs]
+        arc = list(zip(xs, ys))
+        top = [(12, 0), (52, 0)] + list(reversed(arc))
+        bottom = arc + [(52, 48), (12, 48)]
+        spec = {'version': 1, 'parts': [
+            {'id': 'body', 'psd_indices': [1], 'draw_order': 0,
+             'anatomy': {'members': {'torso': [top], 'legs': [bottom]}}}]}
+        if polygon_scale is not None:
+            spec['polygon_scale'] = polygon_scale
+        spec_path = directory / 'spec.json'
+        spec_path.write_text(json.dumps(spec))
+        return prepare_zero_canvas, psd_path, spec_path
+
+    def test_missing_polygon_scale_fails_closed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            prepare, psd_path, spec_path = self._fixture(directory)
+            with self.assertRaises(ValueError) as ctx:
+                prepare(psd_path, spec_path, directory / 'out')
+            self.assertIn('polygon_scale', str(ctx.exception))
+
+    def test_islands_also_require_the_declaration(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            prepare, psd_path, spec_path = self._fixture(directory)
+            spec = json.loads(spec_path.read_text())
+            part = spec['parts'][0]
+            part['islands'] = {'members': ['left', 'right']}
+            del part['anatomy']
+            spec_path.write_text(json.dumps(spec))
+            with self.assertRaises(ValueError) as ctx:
+                prepare(psd_path, spec_path, directory / 'out')
+            self.assertIn('polygon_scale', str(ctx.exception))
+
+    def test_declared_full_resolution_frame_prepares(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            prepare, psd_path, spec_path = self._fixture(directory, polygon_scale=1.0)
+            report = prepare(psd_path, spec_path, directory / 'out')
+            self.assertTrue(report['rest_difference_pass'])
+
+    def test_malformed_polygon_scale_rejected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            prepare, psd_path, spec_path = self._fixture(directory, polygon_scale='auto')
+            with self.assertRaises(ValueError):
+                prepare(psd_path, spec_path, directory / 'out')
+
+    def test_full_resolution_annotations_on_capped_frame_prepare(self):
+        """polygon_scale=1.0 annotations stay legal when the output frame is
+        downscaled below the PSD: the coordinate frame remaps, the output size
+        follows even_work_size/long_edge — never the polygon declaration."""
+        import tempfile
+        from src.pipeline.psd_zero_canvas import prepare_zero_canvas
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            bg = np.zeros((96, 128, 4), np.uint8)
+            bg[:] = [14, 18, 24, 255]
+            fig = np.zeros_like(bg)
+            fig[16:80, 24:104] = [200, 120, 80, 255]
+            psd = PSDImage.new('RGBA', (128, 96), color=(0, 0, 0, 0))
+            PixelLayer.frompil(Image.fromarray(bg), psd, name='bg')
+            PixelLayer.frompil(Image.fromarray(fig), psd, name='figure')
+            psd_path = directory / 'artist.psd'
+            psd.save(psd_path)
+            xs = list(range(24, 104))
+            ys = [48 + int(12 * np.sin((x - 24) / 79 * np.pi)) for x in xs]
+            arc = list(zip(xs, ys))
+            top = [(24, 0), (104, 0)] + list(reversed(arc))
+            bottom = arc + [(104, 96), (24, 96)]
+            spec = {'version': 1, 'polygon_scale': 1.0, 'parts': [
+                {'id': 'body', 'psd_indices': [1], 'draw_order': 0,
+                 'anatomy': {'members': {'torso': [top], 'legs': [bottom]}}}]}
+            spec_path = directory / 'spec.json'
+            spec_path.write_text(json.dumps(spec))
+            import src.pipeline.psd_zero_canvas as zc
+            original_cap = zc.MAX_EDGE_PX
+            try:
+                zc.MAX_EDGE_PX = 64  # simulate the 4096px cap on a small PSD
+                report = prepare_zero_canvas(psd_path, spec_path, directory / 'out', long_edge=64)
+            finally:
+                zc.MAX_EDGE_PX = original_cap
+            self.assertLessEqual(max(report['work_size']), 64)
+            self.assertTrue(report['rest_difference_pass'])
+            torso = np.asarray(Image.open(directory / 'out/native/torso.png'))
+            legs = np.asarray(Image.open(directory / 'out/native/legs.png'))
+            torso_px = int((torso[..., 3] > 0).sum())
+            legs_px = int((legs[..., 3] > 0).sum())
+            self.assertGreater(min(torso_px, legs_px), 100,
+                               'remapped members must not be corner scraps: {} {}'.format(torso_px, legs_px))
+
+    def test_pure_layer_specs_need_no_declaration(self):
+        import tempfile
+        from src.pipeline.psd_zero_canvas import prepare_zero_canvas
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            bg = np.zeros((48, 64, 4), np.uint8)
+            bg[:] = [14, 18, 24, 255]
+            fig = np.zeros_like(bg)
+            fig[8:40, 12:52] = [200, 120, 80, 255]
+            psd = PSDImage.new('RGBA', (64, 48), color=(0, 0, 0, 0))
+            PixelLayer.frompil(Image.fromarray(bg), psd, name='bg')
+            PixelLayer.frompil(Image.fromarray(fig), psd, name='figure')
+            psd_path = directory / 'artist.psd'
+            psd.save(psd_path)
+            spec_path = directory / 'spec.json'
+            spec_path.write_text(json.dumps({'version': 1, 'parts': [
+                {'id': 'backdrop', 'psd_indices': [0], 'draw_order': 0},
+                {'id': 'body', 'psd_indices': [1], 'draw_order': 1}]}))
+            report = prepare_zero_canvas(psd_path, spec_path, directory / 'out')
+            self.assertTrue(report['rest_difference_pass'])
+
+class RemovedLayersSpecTests(unittest.TestCase):
+    def _write_spec(self, tmp, extra):
+        spec = {'version': 1, 'parts': [{'id': 'body', 'psd_indices': [1]}]}
+        spec.update(extra)
+        p = Path(tmp) / 'spec.json'
+        p.write_text(json.dumps(spec))
+        return p
+
+    def test_removed_layers_requires_approval(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self._write_spec(tmp, {'removed_layers': [{'index': 2, 'reason': 'user_removed', 'approval': ''}]})
+            with self.assertRaises(ValueError):
+                load_spec(spec)
+
+    def test_removed_layers_valid(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self._write_spec(tmp, {'removed_layers': [{'index': 2, 'reason': 'user_removed', 'approval': 'user batch approval'}]})
+            data, parts = load_spec(spec)
+            self.assertEqual(data['removed_layers'][0]['index'], 2)
+
+    def test_removed_layers_wrong_reason_rejected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self._write_spec(tmp, {'removed_layers': [{'index': 2, 'reason': 'manual_exclude', 'approval': 'x'}]})
+            with self.assertRaises(ValueError):
+                load_spec(spec)
+
+
+if __name__ == '__main__':
+    unittest.main()

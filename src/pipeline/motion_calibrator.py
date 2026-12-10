@@ -23,21 +23,24 @@ from src.studio.vision_schema import VisionReviewRequired
 MAX_CALIBRATION_ROUNDS = 6
 WEAPON_TARGET_DEG = 1.4
 WEAPON_CEILING_DEG = 1.8
-RAISE_MARGIN = 1.12
+RAISE_MARGIN = 1.5
 PRESS_MARGIN = 0.92
-FLOOR_SAFETY_MARGIN = 1.08
+FLOOR_SAFETY_MARGIN = 1.4
 MIN_SCALE = 0.05
-MAX_SCALE = 1.5
+MAX_SCALE = 2.0
 RAISE_CAP = 2.0
-# Healthy idle-amplitude ceilings derived from the official Carino/Erika/Rehan
-# references (limbs peak at ~6deg / 2.3% body height, soft tissue at 2-7deg /
-# 0.5-1.9%). Motion above this band flings translucent fins, tails and cloth
-# far beyond any painted backing envelope, which is exactly what the
-# exposure_stress render gate then measures as failure.
-LIMB_CEILING_DEG = 5.5
-LIMB_CEILING_HEIGHT_PCT = 2.0
-SOFT_CEILING_DEG = 6.0
-SOFT_CEILING_HEIGHT_PCT = 2.0
+# Lively idle-amplitude band (user decision 2026-12-09: "幅度可以再大一点，动态感
+# 明显一点", lead-approved +35~50% over the conservative reference band): ceilings sit
+# roughly 45-60% above the original Carino/Erika/Rehan-derived caps (limbs 5.5deg->8deg /
+# 2.0%->3.0%, soft 6deg->9.5deg / 2.0%->3.4%), the floor safety cushion rises from 1.08
+# to 1.4 so calibration lands modules visibly above their floors instead of hugging
+# them, and the scale cap rises 1.5->2.0. The seam_press backing budget is UNCHANGED:
+# relative travel that would tear painted backing open still presses the amplitude
+# back down, so larger motion never comes at the cost of new cracks or exposure.
+LIMB_CEILING_DEG = 8.0
+LIMB_CEILING_HEIGHT_PCT = 3.0
+SOFT_CEILING_DEG = 9.5
+SOFT_CEILING_HEIGHT_PCT = 3.4
 CEILING_PRESS_MARGIN = 0.95
 CEILING_CATEGORIES = {
     'limbs': (LIMB_CEILING_DEG, LIMB_CEILING_HEIGHT_PCT),

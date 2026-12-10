@@ -81,6 +81,76 @@ def make_staging_dir(parent, *, prefix, within):
     return staging
 
 
+def rewrite_absolute_path_prefixes(root, old_root, new_root, *, within):
+    """Rewrite absolute paths left behind by an atomic directory publish.
+
+    A directory rename is the only atomic publication primitive, but every
+    absolute path already serialized inside the renamed tree still points at
+    the pre-rename staging location. This helper performs a byte-preserving
+    prefix rewrite of JSON/text payloads inside the published tree: bytes
+    outside the exact path strings are unchanged, and every write goes
+    through atomic_write_bytes. Both the literal spelling passed by the
+    caller and its realpath spelling are rewritten, because different
+    pipeline stages may serialize either form on platforms where temporary
+    roots contain symlinks (notably /var -> /private/var). It refuses
+    symlink files and paths outside `within` rather than silently following
+    them.
+
+    Returns a report with scanned/rewritten file counts and any remaining
+    occurrences of the old root spellings. Callers should treat remaining
+    occurrences as a hard failure: the published artifact must not reference
+    vanished staging storage.
+    """
+    root = Path(root).resolve()
+    within = Path(within).resolve()
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError('publish rewrite root is not a real directory: {}'.format(root))
+    root.relative_to(within)
+
+    def spellings(value):
+        literal = str(value)
+        real = os.path.realpath(literal)
+        result = []
+        for item in (literal, real):
+            if item not in result:
+                result.append(item)
+        return result
+
+    mappings = []
+    for old in spellings(old_root):
+        for new in spellings(new_root):
+            if old != new and (old, new) not in mappings:
+                mappings.append((old, new))
+    if not mappings:
+        return {'scanned': 0, 'rewritten': 0, 'remaining': 0, 'files': []}
+
+    scanned = 0
+    rewritten = 0
+    remaining = 0
+    files = []
+    suffixes = {'.json', '.jsonl', '.txt'}
+    for path in sorted(root.rglob('*')):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in suffixes:
+            continue
+        if path.is_symlink():
+            raise ValueError('refusing to rewrite through symlink: {}'.format(path))
+        scanned += 1
+        data = path.read_bytes()
+        updated = data
+        for old, new in mappings:
+            updated = updated.replace(old.encode('utf-8'), new.encode('utf-8'))
+        if updated == data:
+            continue
+        atomic_write_bytes(path, updated, within=within)
+        leftover = sum(updated.count(old.encode('utf-8')) for old, _ in mappings)
+        remaining += leftover
+        rewritten += 1
+        files.append(str(path.relative_to(root)))
+    return {'scanned': scanned, 'rewritten': rewritten, 'remaining': remaining, 'files': files}
+
+
 @contextlib.contextmanager
 def open_lock_file(path, *, within):
     """Open a lock file without following symlinks and hold it for flock

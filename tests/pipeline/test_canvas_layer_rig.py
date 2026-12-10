@@ -1051,7 +1051,9 @@ class CanvasLayerRigTests(unittest.TestCase):
         head['motion_scale'] = 0
         frozen = resolve_module_motion(spec, 'agile_full', duration=8)
         self.assertTrue(all(t[0]==0 for t in frozen['module_head']['rotate']))
-        head['motion_scale'] = 2
+        # motion_scale 2.0 is the approved cap (amplitude widening 2026-12-09);
+        # only values beyond it must fail closed.
+        head['motion_scale'] = 2.5
         with self.assertRaises(ValueError): resolve_module_motion(spec,'agile_full',duration=8)
 
 

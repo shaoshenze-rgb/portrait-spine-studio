@@ -363,5 +363,46 @@ class RigMaskGateTests(unittest.TestCase):
             _validate_rig_mask_placement(modules, [only_foot], masks, w, h, 70.0)
 
 
+class AirborneLowerBodyPivotGateTests(unittest.TestCase):
+    """Guardrail 1 (2026-12-10): airborne lower-body pivots must sit at the hip
+    junction, never in the ankle half of the leg mask (portrait 22 regression)."""
+
+    def _leg_scene(self, h=200, w=100):
+        legs = np.zeros((h, w), dtype=bool)
+        legs[20:180, 30:70] = True  # leg column: hip at y=20, feet at y=180
+        masks = {"legs": legs}
+        return masks, w, h
+
+    def test_airborne_hip_pivot_passes(self):
+        masks, w, h = self._leg_scene()
+        modules = [{"id": "legs", "role": "lower_body", "motion_type": "rigid",
+                    "parent": "torso", "pivot": [50 / w, 40 / h]}]
+        _validate_rig_mask_placement(modules, [], masks, w, h, 150.0,
+                                     pose_type="airborne")
+
+    def test_airborne_ankle_pivot_raises(self):
+        masks, w, h = self._leg_scene()
+        modules = [{"id": "legs", "role": "lower_body", "motion_type": "rigid",
+                    "parent": "torso", "pivot": [50 / w, 150 / h]}]
+        with self.assertRaises(VisionReviewRequired) as ctx:
+            _validate_rig_mask_placement(modules, [], masks, w, h, 150.0,
+                                         pose_type="airborne")
+        self.assertIn("胯部", str(ctx.exception))
+
+    def test_grounded_ankle_pivot_unaffected(self):
+        masks, w, h = self._leg_scene()
+        modules = [{"id": "legs", "role": "lower_body", "motion_type": "rigid",
+                    "parent": "torso", "pivot": [50 / w, 150 / h]}]
+        _validate_rig_mask_placement(modules, [], masks, w, h, 150.0,
+                                     pose_type="grounded")
+
+    def test_airborne_static_leg_unaffected(self):
+        masks, w, h = self._leg_scene()
+        modules = [{"id": "legs", "role": "lower_body", "motion_type": "static",
+                    "parent": "torso", "pivot": [50 / w, 150 / h]}]
+        _validate_rig_mask_placement(modules, [], masks, w, h, 150.0,
+                                     pose_type="airborne")
+
+
 if __name__ == "__main__":
     unittest.main()

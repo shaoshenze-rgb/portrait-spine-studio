@@ -9,6 +9,72 @@ from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgb
 from src.pipeline.canvas_layer_parts import _sha
 from src.pipeline.contour_backing import extend_under_contour
 from src.pipeline.solid_alpha import normalize_solid_interior_alpha, verify_solid_alpha, write_normalization
+from src.pipeline.solid_alpha import apply_contour_clip, contour_clip_record, write_contour_mask
+
+
+class ContourClipTests(unittest.TestCase):
+    def _raw(self):
+        raw = np.full((20, 30, 4), 0, np.uint8)
+        raw[..., :3] = [90, 60, 30]
+        raw[..., 3] = 255
+        return raw
+
+    def test_clip_is_alpha_only_and_binary(self):
+        raw = self._raw()
+        mask = np.zeros((20, 30), np.uint8)
+        mask[:, :15] = 255
+        out = apply_contour_clip(raw, mask)
+        np.testing.assert_array_equal(out[..., :3], raw[..., :3])
+        self.assertTrue((out[:, :15, 3] == 255).all())
+        self.assertTrue((out[:, 15:, 3] == 0).all())
+
+    def test_verify_replays_clip_and_rejects_mask_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            raw = self._raw()
+            mask = np.zeros((20, 30), np.uint8)
+            mask[:, 2:28] = 255
+            mask_sha = write_contour_mask(mask, folder / 'contour-mask.png')
+            normalized = apply_contour_clip(normalize_solid_interior_alpha(raw), mask)
+            contour = contour_clip_record(folder / 'contour-mask.png', mask_sha, (30, 20),
+                                          int(np.count_nonzero(
+                                              normalize_solid_interior_alpha(raw)[..., 3] != normalized[..., 3])))
+            record = write_normalization(raw, normalized, 'a' * 64, folder / 'normalized.png',
+                                         contour=contour)
+            np.testing.assert_array_equal(
+                verify_solid_alpha(raw, 'a' * 64, record, root=folder), normalized)
+            # A wider mask (or any other substitution) must fail closed.
+            wider = np.zeros((20, 30), np.uint8)
+            wider[:, 1:29] = 255
+            write_contour_mask(wider, folder / 'contour-mask.png')
+            # A substituted mask no longer matches the recorded digest: the
+            # evidence reader itself rejects it before any comparison runs.
+            with self.assertRaisesRegex(ValueError, 'Canvas材质字节或摘要变化'):
+                verify_solid_alpha(raw, 'a' * 64, record, root=folder)
+
+    def test_verify_rejects_forged_clipped_pixel_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            raw = self._raw()
+            mask = np.zeros((20, 30), np.uint8)
+            mask[:, 2:28] = 255
+            mask_sha = write_contour_mask(mask, folder / 'contour-mask.png')
+            normalized = apply_contour_clip(normalize_solid_interior_alpha(raw), mask)
+            contour = contour_clip_record(folder / 'contour-mask.png', mask_sha, (30, 20), 0)
+            record = write_normalization(raw, normalized, 'a' * 64, folder / 'normalized.png',
+                                         contour=contour)
+            with self.assertRaisesRegex(ValueError, 'Contour normalization'):
+                verify_solid_alpha(raw, 'a' * 64, record, root=folder)
+
+    def test_records_without_contour_verify_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            raw = self._raw()
+            normalized = normalize_solid_interior_alpha(raw)
+            record = write_normalization(raw, normalized, 'a' * 64, folder / 'normalized.png')
+            self.assertNotIn('contour', record)
+            np.testing.assert_array_equal(
+                verify_solid_alpha(raw, 'a' * 64, record, root=folder), normalized)
 
 
 class SolidAlphaTests(unittest.TestCase):

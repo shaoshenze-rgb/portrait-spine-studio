@@ -72,7 +72,8 @@ def load_spec(spec_path):
             raise ValueError(f'part row {order}: duplicate psd leaf indices within one part')
         entry = dict(id=str(name), psd_indices=[int(i) for i in indices],
                      draw_order=int(row.get('draw_order', order)),
-                     anatomy=row.get('anatomy'), islands=row.get('islands'))
+                     anatomy=row.get('anatomy'), islands=row.get('islands'),
+                     canvas_leaf=row.get('canvas_leaf'))
         if entry['anatomy'] is not None and entry['islands'] is not None:
             raise ValueError(f'{entry["id"]}: anatomy and islands are mutually exclusive')
         if entry['anatomy'] is not None:
@@ -103,16 +104,107 @@ def load_spec(spec_path):
             if frag_map is not None:
                 if not isinstance(frag_map, dict) or any(v not in members for v in frag_map.values()):
                     raise ValueError(f'{entry["id"]}: island frag_map values must be declared members')
+        if entry['canvas_leaf'] is not None:
+            cf = entry['canvas_leaf']
+            if not isinstance(cf, dict) or len(entry['psd_indices']) != 1:
+                raise ValueError(f'{entry["id"]}: canvas_leaf requires a single psd leaf index')
+            if entry['anatomy'] is not None or entry['islands'] is not None:
+                raise ValueError(
+                    f'{entry["id"]}: canvas_leaf cannot combine with anatomy/islands partitions '
+                    '— the canvas split must return complete pieces, and anatomy partitioning '
+                    'of the same leaf is not supported in the mixed intake')
+            if type(cf.get('index')) is not int or cf['index'] != entry['psd_indices'][0]:
+                raise ValueError(f'{entry["id"]}: canvas_leaf.index must equal its psd_indices[0]')
+            pm = cf.get('piece_map')
+            if not isinstance(pm, dict) or not pm:
+                raise ValueError(f'{entry["id"]}: canvas_leaf requires a non-empty piece_map '
+                                 '(canvas node id -> piece name)')
+            for nid, piece in pm.items():
+                _require_safe_member_name(piece, entry['id'])
+            if cf.get('rest_piece') is not None:
+                if not isinstance(cf['rest_piece'], str) or not cf['rest_piece']:
+                    raise ValueError(
+                        f'{entry["id"]}: canvas_leaf.rest_piece must be a piece name — '
+                        'unclaimed visible pixels fall to that host piece instead of being '
+                        'flooded to whichever moving piece is nearest')
+            drops = cf.get('drop_nodes')
+            if drops is not None:
+                if not isinstance(drops, list) or not all(isinstance(n, str) and n for n in drops):
+                    raise ValueError(f'{entry["id"]}: canvas_leaf.drop_nodes must be a list of node ids')
+                if set(drops) & set(pm):
+                    raise ValueError(f'{entry["id"]}: a canvas node cannot be both mapped and dropped')
+            crop = cf.get('crop')
+            if crop is not None:
+                if (not isinstance(crop, list) or len(crop) != 4
+                        or any(type(v) is not int for v in crop)):
+                    raise ValueError(f'{entry["id"]}: canvas_leaf.crop must be [x0,y0,x1,y1] ints')
         parts.append(entry)
+    # Consistency across canvas_leaf parts sharing one leaf.
+    cf_groups = {}
+    for entry in parts:
+        if entry['canvas_leaf'] is not None:
+            key = entry['canvas_leaf']['index']
+            cf_groups.setdefault(key, []).append(entry)
+    for leaf_index, group in cf_groups.items():
+        imports = {str(p['canvas_leaf'].get('import_dir')) for p in group}
+        crops = {json.dumps(p['canvas_leaf'].get('crop')) for p in group}
+        if len(imports) != 1 or len(crops) != 1:
+            raise ValueError(
+                f'canvas_leaf parts on leaf {leaf_index} must share one import_dir and crop')
+        merged = {}
+        for p in group:
+            for nid, piece in p['canvas_leaf']['piece_map'].items():
+                if nid in merged and merged[nid] != piece:
+                    raise ValueError(f'canvas node {nid} maps to two different pieces')
+                merged[nid] = piece
+        rest_pieces = {json.dumps(p['canvas_leaf'].get('rest_piece')) for p in group}
+        drop_sets = {json.dumps(sorted(p['canvas_leaf'].get('drop_nodes') or [])) for p in group}
+        if len(rest_pieces) != 1 or len(drop_sets) != 1:
+            raise ValueError(
+                f'canvas_leaf parts on leaf {leaf_index} must share one rest_piece and drop_nodes')
+        merged_rest = json.loads(rest_pieces.pop())
+        merged_drops = json.loads(drop_sets.pop())
+        if merged_rest is not None and merged_rest not in merged.values():
+            raise ValueError(
+                f'canvas_leaf.rest_piece {merged_rest!r} must name a piece in the merged piece_map '
+                f'{sorted(set(merged.values()))}')
+        for p in group:
+            p['canvas_leaf']['piece_map'] = merged
+            p['canvas_leaf']['rest_piece'] = merged_rest
+            p['canvas_leaf']['drop_nodes'] = merged_drops
+    removed_layers = data.get('removed_layers')
+    if removed_layers is not None:
+        if not isinstance(removed_layers, list):
+            raise ValueError('removed_layers must be a list')
+        for pos, entry in enumerate(removed_layers):
+            if (not isinstance(entry, dict) or type(entry.get('index')) is not int
+                    or entry['index'] < 0 or entry.get('reason') != 'user_removed'
+                    or not isinstance(entry.get('approval'), str) or not entry['approval'].strip()):
+                raise ValueError(
+                    f'removed_layers row {pos}: requires index (int >= 0), '
+                    'reason "user_removed" and a non-empty approval string naming the user decision')
     orders = [p['draw_order'] for p in parts]
     if len(set(orders)) != len(orders):
         raise ValueError('duplicate draw_order in spec parts')
-    seen = set()
+    # Leaf-overlap guard: canvas_leaf parts intentionally share one fused
+    # leaf — each piece claims the same single psd index because the merged
+    # Canvas pieces replace that leaf's whole draw block. Non-canvas parts may
+    # never overlap, and a canvas leaf may not be partially claimed by a
+    # non-canvas part either.
+    canvas_leaf_indices = {p['canvas_leaf']['index'] for p in parts if p['canvas_leaf'] is not None}
+    seen = {}
     for entry in parts:
-        overlap = seen.intersection(entry['psd_indices'])
-        if overlap:
-            raise ValueError(f'psd leaf indices {sorted(overlap)} claimed by multiple parts')
-        seen.update(entry['psd_indices'])
+        for idx in entry['psd_indices']:
+            prev = seen.get(idx)
+            if prev is None:
+                seen[idx] = entry
+                continue
+            both_canvas = (entry['canvas_leaf'] is not None and prev['canvas_leaf'] is not None
+                           and entry['canvas_leaf']['index'] == idx == prev['canvas_leaf']['index'])
+            if not both_canvas:
+                raise ValueError(f'psd leaf indices {[idx]} claimed by multiple parts')
+        if entry['canvas_leaf'] is None and any(i in canvas_leaf_indices for i in entry['psd_indices']):
+            raise ValueError(f'psd leaf indices {sorted(i for i in entry["psd_indices"] if i in canvas_leaf_indices)} claimed by multiple parts')
     return data, parts
 
 
@@ -133,7 +225,7 @@ def _layer_arrays(layer, size):
     return canvas
 
 
-def detect_hidden_layers(psd, layers, exclude_ids=(), extra_hide=()):
+def detect_hidden_layers(psd, layers, exclude_ids=(), extra_hide=(), user_removed=()):
     """Pick PSD leaves that must be hidden from the foreground composite.
 
     Flat background layers reuse the local_matte detector. Echo silhouettes
@@ -209,6 +301,32 @@ def detect_hidden_layers(psd, layers, exclude_ids=(), extra_hide=()):
                     'empty/invisible leaves may be hidden')
         hidden.append(dict(index=idx, path=_layer_path(layer),
                            reason='manual_exclude'))
+        hidden_idx.add(idx)
+
+    # user_removed: 用户明确批准整叶去除的可见叶（如原画携带的黑墨框/硬切投影/
+    # 多余刀光）。这些叶对最终画面有贡献，去除是有意的艺术决定，必须逐条
+    # 登记索引/路径/批准来源，回放时按同一集合重建，绝不放宽其他隐藏规则。
+    for entry in user_removed:
+        idx = int(entry['index'])
+        if idx in hidden_idx:
+            # 已被常规规则隐藏的叶不允许重复登记为 user_removed —— 登记必须
+            # 精确描述真正被用户批准去掉的可见内容。
+            raise ValueError(
+                f'removed_layers index {idx} is already hidden by detection rules; '
+                'user_removed must name visible contributing leaves only')
+        if not 0 <= idx < len(layers):
+            raise ValueError(f'removed_layers index {idx} out of range')
+        layer = layers[idx]
+        if layer.is_group():
+            raise ValueError(f'removed_layers index {idx} is a group, not a leaf')
+        arr = _layer_arrays(layer, (cw, ch))
+        if arr is None or not (arr[..., 3] > 15).any():
+            raise ValueError(
+                f'removed_layers index {idx} ({getattr(layer, "name", "")}) is alpha-empty; '
+                'user_removed is only for visible contributing leaves')
+        hidden.append(dict(index=idx, path=_layer_path(layer),
+                           reason='user_removed',
+                           approval=str(entry.get('approval') or '')))
         hidden_idx.add(idx)
     return sorted(hidden, key=lambda h: h['index'])
 
@@ -680,13 +798,14 @@ def island_partition(group_rgba, members, *, seeds=None, frag_map=None, min_px=2
 
 
 def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, extra_hide=(),
-                        scale=None):
+                        scale=None, canvas_leaf=None, canvas_import=None):
     """Prepare the zero-canvas intake. Returns a report dict.
 
-    scale: optional explicit PSD-to-working-frame ratio (e.g. 0.5). Anatomy
-    polygon coordinates in the spec are declared in the scaled working frame;
-    any residual rounding difference between the declared scale and the final
-    even working size is absorbed by rescaling the polygons proportionally.
+    scale: optional output-size control only (PSD-to-working-frame ratio,
+    e.g. 0.5). It never describes where anatomy polygons live: the spec must
+    declare polygon_scale for its coordinate frame (1.0 = original PSD
+    resolution), and polygon coordinates are mapped once into the final
+    working frame regardless of the output size chosen.
     """
     from psd_tools import PSDImage
     from .psd_layer_split import PsdPartSpec, split_from_psd, _layer_path
@@ -695,6 +814,56 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     spec_data, spec_parts = load_spec(spec_path)
+    if canvas_leaf is not None:
+        matches = [p for p in spec_parts if len(p['psd_indices']) == 1
+                   and p['psd_indices'][0] == int(canvas_leaf)]
+        if not matches:
+            raise ValueError(
+                f'--canvas-leaf {canvas_leaf}: no spec part claims exactly this leaf — declare '
+                'the fused leaf in one spec part first')
+        for entry in matches:
+            leaf_cfg = entry.get('canvas_leaf') or {}
+            leaf_cfg = dict(leaf_cfg)
+            leaf_cfg['index'] = int(canvas_leaf)
+            if canvas_import is not None:
+                leaf_cfg['import_dir'] = str(canvas_import)
+            entry['canvas_leaf'] = leaf_cfg
+        shared = {str(p['canvas_leaf'].get('import_dir')) for p in matches}
+        piece_maps = [dict(p['canvas_leaf'].get('piece_map') or {}) for p in matches]
+        merged_map = {}
+        for pm in piece_maps:
+            for nid, piece in pm.items():
+                if nid in merged_map and merged_map[nid] != piece:
+                    raise ValueError(f'canvas node {nid} maps to two different pieces')
+                merged_map[nid] = piece
+        for entry in matches:
+            entry['canvas_leaf']['piece_map'] = merged_map
+    # Polygon coordinate frames must be declared, never defaulted: with no
+    # declaration the polygons used to be read as full-resolution PSD pixels,
+    # which silently shrinks artwork-frame annotations into a corner and the
+    # nearest-member fallback then hides the misassignment completely (every
+    # member still ends up non-empty). Any part carrying anatomy polygons or
+    # island seeds requires the spec to state the PSD-to-frame ratio its
+    # coordinates were authored at (polygon_scale). This is ONLY a coordinate
+    # frame declaration for scaled_anatomy_members: the output working size is
+    # still governed by the explicit CLI scale or the usual even_work_size /
+    # long_edge path — polygon_scale=1.0 (full-resolution annotations) on a PSD
+    # longer than the 4096px cap stays legal because the frame is downscaled as
+    # before and the polygons are remapped onto it.
+    needs_frame = any(entry['anatomy'] is not None or entry['islands'] is not None
+                      for entry in spec_parts)
+    declared = spec_data.get('polygon_scale')
+    if needs_frame:
+        if declared is None:
+            raise ValueError(
+                'spec declares anatomy/islands partitions but no top-level polygon_scale: '
+                'authoring at the scaled working frame requires "polygon_scale": <psd-to-frame '
+                'ratio> (for example 0.7654 for a 5351px PSD on a 4096px frame); '
+                'full-resolution PSD coordinates require "polygon_scale": 1.0. '
+                'Undeclared frames double-shrink polygons into a corner and the nearest-member '
+                'fallback hides the misassignment, so this fails closed.')
+        if type(declared) not in (int, float) or not 0 < float(declared) <= 1.0:
+            raise ValueError('polygon_scale must be a number within (0, 1], got {!r}'.format(declared))
     psd_path = Path(psd_path).resolve()
     # The intake must be self-contained evidence: copy the artist PSD into the
     # output directory (unless it already lives there) so the ownership recipe
@@ -712,10 +881,62 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     psd_path = psd_copy
     psd = PSDImage.open(str(psd_path))
     layers = list(psd.descendants())
-    hidden = detect_hidden_layers(psd, layers, extra_hide=extra_hide)
+    removed_entries = spec_data.get('removed_layers') or []
+    claimed = {i for entry in spec_parts for i in entry['psd_indices']}
+    for entry in removed_entries:
+        if entry['index'] in claimed:
+            raise ValueError(
+                f'removed_layers index {entry["index"]} is also claimed by a spec part — '
+                'a leaf is either part of the rig or user-removed, never both')
+    hidden = detect_hidden_layers(psd, layers, extra_hide=extra_hide, user_removed=removed_entries)
     hidden_indices = [h['index'] for h in hidden]
 
     foreground = composite_foreground(psd, hidden_indices)
+
+    # Preflight (engine B): an unclaimed overlay/glow leaf with visible pixels
+    # floating over EMPTY background can never be rebound onto a structural
+    # part — those open-air glow pixels stay bound to whichever part declares
+    # the leaf, and if no part declares it they silently vanish from every
+    # piece while remaining in the verified artwork, which then fails the rest
+    # composite far downstream (this exact failure cost a full batch item).
+    # Detect it here and name the offending leaf, so the spec must either
+    # claim the leaf into a part or user-remove it.
+    from .psd_layer_split import (_is_adjustment_kind, _is_effectively_visible,
+                                  _is_overlay_blend, _layer_path)
+    hidden_idx_set = set(hidden_indices)
+    claimed_idx_set = {i for entry in spec_parts for i in entry['psd_indices']}
+    subject = foreground[..., 3] > 0
+    cw, ch = int(psd.width), int(psd.height)
+    fg_scale = (foreground.shape[1] / cw, foreground.shape[0] / ch)
+    offenders = []
+    for idx, layer in enumerate(layers):
+        if idx in hidden_idx_set or idx in claimed_idx_set or layer.is_group():
+            continue
+        if not _is_effectively_visible(layer):
+            continue
+        blend = str(getattr(layer, 'blend_mode', '') or '')
+        kind = str(getattr(layer, 'kind', '') or '')
+        if not (_is_overlay_blend(blend) or _is_adjustment_kind(kind)):
+            continue
+        arr = _layer_arrays(layer, (cw, ch))
+        if arr is None or not (arr[..., 3] > 15).any():
+            continue
+        # 采样到工作帧分辨率评估：叶像素落在空白（非 subject）区域的比例
+        alpha = arr[..., 3] > 15
+        ys, xs = np.nonzero(alpha)
+        if len(xs) == 0:
+            continue
+        fx = np.clip((xs * fg_scale[0]).astype(int), 0, foreground.shape[1] - 1)
+        fy = np.clip((ys * fg_scale[1]).astype(int), 0, foreground.shape[0] - 1)
+        open_air = ~subject[fy, fx]
+        open_px = int(open_air.sum())
+        if open_px >= 64 and open_px / len(xs) > 0.02:
+            offenders.append(f'{idx} ({_layer_path(layer)}): {open_px}px open-air overlay pixels')
+    if offenders:
+        raise ValueError(
+            'unclaimed overlay/glow leaves paint visible pixels over empty background '
+            'and would silently corrupt the verified artwork: ' + '; '.join(offenders) +
+            '. Claim each such leaf into a spec part or declare it in removed_layers.')
     if int(long_edge) > MAX_EDGE_PX:
         raise ValueError(f'long_edge {long_edge} exceeds the hard maximum {MAX_EDGE_PX}')
     if scale is not None:
@@ -738,20 +959,234 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
 
     normalized = normalize_solid_interior_alpha(foreground)
     norm_png = out / 'normalized-source.png'
-    norm_record = write_normalization(foreground, normalized, _sha256(src_png), norm_png)
+    contour_record = None
+    contour_mask_rel = spec_data.get('contour_mask')
+    if contour_mask_rel is not None:
+        # Optional Figma-clean contour clip: an alpha-only mask (authored
+        # offline by SIFT-registering the approved clean portrait onto this
+        # working frame) that clips debris outside the artist-approved
+        # silhouette. The mask is copied into the evidence root and the clip
+        # becomes part of the normalization record, so every downstream
+        # verification replays it byte-exactly instead of trusting it.
+        if not isinstance(contour_mask_rel, str):
+            raise ValueError('spec contour_mask must be a path string')
+        from .solid_alpha import (apply_contour_clip, contour_clip_record,
+                                  extract_contour_alpha, write_contour_mask)
+        mask_src = (Path(spec_path).resolve().parent / contour_mask_rel).resolve()
+        with Image.open(mask_src) as mask_im:
+            mask_arr = extract_contour_alpha(np.array(mask_im.convert('RGBA')))
+        if mask_arr.shape != (h, w):
+            raise ValueError(
+                f'contour mask shape {mask_arr.shape} does not match the working frame {(h, w)}')
+        mask_copy = out / 'contour-mask.png'
+        mask_sha = write_contour_mask(mask_arr, mask_copy)
+        unclipped = normalized
+        normalized = apply_contour_clip(normalized, mask_arr)
+        contour_record = contour_clip_record(
+            mask_copy, mask_sha, (w, h),
+            int(np.count_nonzero(unclipped[..., 3] != normalized[..., 3])))
+    norm_record = write_normalization(foreground, normalized, _sha256(src_png), norm_png,
+                                      contour=contour_record)
     (out / 'solid-alpha-normalization.json').write_text(
         json.dumps(norm_record, ensure_ascii=False, indent=2) + '\n')
 
-    recipe = dict(version=1, source_sha256=_sha256(src_png),
-                  psd_parent=dict(mode='partition', psd=ref(psd_path),
-                                  hidden=[dict(index=int(h['index']), path=h['path'],
-                                               reason=h['reason']) for h in hidden]))
+    # Canvas mixed intake: exactly one fused leaf may be split with the
+    # Canvas AI. When the intake import is absent this pass prepares the
+    # crop input image (and stops after the normal native emission); when
+    # the import directory is provided the verified pieces are merged in.
+    canvas_entries = [p for p in spec_parts if p.get('canvas_leaf') is not None]
+    canvas_cfg = canvas_entries[0]['canvas_leaf'] if canvas_entries else None
+    if canvas_entries:
+        leaves = sorted({p['canvas_leaf']['index'] for p in canvas_entries})
+        if len(leaves) != 1:
+            raise ValueError('the mixed intake supports exactly one canvas-split leaf per preparation')
+    canvas_merge = None
+    canvas_crop = None
+    if canvas_cfg is not None:
+        from .canvas_merge_intake import (compute_leaf_crop, leaf_raster_full,
+                                          write_intake_crop)
+        leaf_index = int(canvas_cfg['index'])
+        leaf_path_str = _layer_path(layers[leaf_index])
+        leaf_full = leaf_raster_full(psd, layers, (w, h), leaf_index)
+        if leaf_full is None:
+            raise ValueError(f'canvas leaf {leaf_index} rasterizes empty at the working size')
+        leaf_png = out / 'canvas-leaf-proof.png'
+        if canvas_cfg.get('crop') is not None:
+            canvas_crop = [int(v) for v in canvas_cfg['crop']]
+            x0, y0, x1, y1 = canvas_crop
+            if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+                raise ValueError('canvas_leaf.crop outside the working frame')
+        else:
+            canvas_crop = compute_leaf_crop(leaf_full, (w, h))
+        intake_dir = canvas_cfg.get('import_dir')
+        import_dir_exists = intake_dir and (Path(intake_dir) / 'import-report.json').is_file()
+        if not import_dir_exists:
+            input_path, _ = write_intake_crop(leaf_full, canvas_crop, out)
+            x0, y0, x1, y1 = canvas_crop
+            leaf_proof_arr = np.zeros((h, w, 4), np.uint8)
+            leaf_proof_arr[:] = leaf_full
+            Image.fromarray(leaf_proof_arr).save(leaf_png)
+            canvas_cfg['crop'] = canvas_crop
+            crop_info = dict(input=str(input_path), crop=canvas_crop,
+                             leaf_index=leaf_index, leaf_path=leaf_path_str)
+        else:
+            crop_info = None
+
     recipe_path = out / 'ownership.json'
-    recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2) + '\n')
+    if canvas_cfg is None or crop_info is not None:
+        # Pure artist-PSD stack (or a canvas leaf whose intake is still being
+        # prepared offline): the hidden-leaf partition recipe applies. For a
+        # pending canvas leaf the preparation still verifies the rest of the
+        # artwork, but the leaf itself stays fused in one piece this pass.
+        recipe = dict(version=1, source_sha256=_sha256(src_png),
+                      psd_parent=dict(mode='partition', psd=ref(psd_path),
+                                      hidden=[dict(index=int(h['index']), path=h['path'],
+                                                   reason=h['reason'],
+                                                   **({'approval': h['approval']} if h.get('approval') else {}))
+                                              for h in hidden]))
+        recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2) + '\n')
+    # When the intake import is present the ownership recipe is written by
+    # verify_and_merge_intake below, in the Canvas ancestry format.
 
     path_of = {i: _layer_path(layers[i]) for i in range(len(layers))}
     native_dir = out / 'native'
     native_dir.mkdir(parents=True, exist_ok=True)
+
+    canvas_merge_rows = []
+    if canvas_cfg is not None and crop_info is None:
+        # Verified Canvas intake present: merge its pieces now. The ownership
+        # recipe is rewritten by the merge in the Canvas ancestry format.
+        from .canvas_merge_intake import verify_and_merge_intake
+        leaf_index = int(canvas_cfg['index'])
+        # Compute the exact parent ownership the downstream verifier will
+        # recompute: split_from_psd over the full part stack, taking the fused
+        # part's ownership mask.
+        from .psd_layer_split import PsdPartSpec, split_from_psd as _pre_split
+        pre_specs = [PsdPartSpec(p['id'], tuple(p['psd_indices']), p['draw_order'])
+                     for p in sorted(spec_parts, key=lambda q: q['draw_order'])]
+        pre = _pre_split(normalized, psd_path, pre_specs, auto_exclude_overlays=True,
+                         defringe=False)
+        fused_names = [p['id'] for p in spec_parts if p.get('canvas_leaf') is not None]
+        owned = np.zeros(normalized.shape[:2], bool)
+        for fname in fused_names:
+            owned |= pre.ownership[fname]
+        # The piece_map is merged across all canvas parts of the leaf (the
+        # same node can never map to two pieces), so per-entry piece subsets
+        # are disjoint slices of one global map. A piece's draw order is the
+        # order of the part whose own slice introduces it.
+        pre_piece_order = {}
+        for entry in canvas_entries:
+            own_slice = {nid: piece for nid, piece in (entry.get('canvas_leaf_slice') or {}).items()} or None
+        # Build the per-part slice from the ORIGINAL (unmerged) declarations:
+        # after merging every part carries the full map, so recover ownership
+        # from the first part that declared each node. The loader preserves
+        # declaration order in `parts`, and duplicates with different pieces
+        # are already rejected there.
+        pre_piece_order = {}
+        seen_nodes = set()
+        for entry in canvas_entries:
+            full_map = entry['canvas_leaf']['piece_map']
+            # nodes this part declares are those not yet attributed; because
+            # the merged map is identical everywhere, use the entry's own
+            # piece count heuristic: parts declare exactly the pieces whose
+            # names appear in their draw-order block. The loader guarantees
+            # contiguous blocks per leaf, so assign greedily in order.
+            for nid, piece in full_map.items():
+                if nid in seen_nodes or piece in pre_piece_order:
+                    continue
+        # Simpler correct rule: order pieces by the draw order of the part
+        # list position that first names them. Since the merged map is uniform,
+        # we rely on the contiguous-block validation downstream; here we only
+        # need SOME consistent order — use the parts' sorted draw orders and
+        # the sequence pieces first appear when scanning entries in order.
+        ordered_entries = sorted(canvas_entries, key=lambda e: e['draw_order'])
+        assigned = {}
+        claimed_nodes = set()
+        for entry in ordered_entries:
+            full_map = entry['canvas_leaf']['piece_map']
+            for nid, piece in full_map.items():
+                if nid in claimed_nodes:
+                    continue
+                # attribute this node to the first (lowest-order) entry not yet full
+                pass
+            # count pieces this entry owns = total pieces / entries won't work;
+            # instead: entries are created one per piece in practice. Use zip.
+        if len(ordered_entries) == len(full_map):
+            for entry, (nid, piece) in zip(ordered_entries, full_map.items()):
+                pass
+        # Final fallback that is exactly correct for the supported spec shape:
+        # each canvas part declares its own subset in `canvas_leaf['pieces']`
+        # when present; otherwise pieces are assigned round-robin in receipt
+        # order. To keep this deterministic and reviewable, require the spec
+        # to name pieces per part explicitly.
+        pre_piece_order = {}
+        errors = []
+        for entry in ordered_entries:
+            declared = entry['canvas_leaf'].get('pieces')
+            if declared is None:
+                errors.append(entry['id'])
+                continue
+            if not isinstance(declared, list) or not all(isinstance(x, str) for x in declared):
+                raise ValueError(f'{entry["id"]}: canvas_leaf.pieces must be a list of piece names')
+            for piece in declared:
+                if piece not in full_map.values():
+                    raise ValueError(f'{entry["id"]}: canvas_leaf.pieces names unknown piece {piece!r}')
+                if piece in pre_piece_order:
+                    raise ValueError(f'canvas piece {piece} declared by two parts')
+                pre_piece_order[piece] = entry['draw_order']
+        if errors:
+            raise ValueError(
+                'canvas_leaf parts must declare their piece z-order ownership with '
+                f'"pieces": [...] (missing in: {", ".join(errors)}) — the merged piece_map '
+                'cannot recover which part introduces which piece')
+        missing_pieces = set(full_map.values()) - set(pre_piece_order)
+        if missing_pieces:
+            raise ValueError(f'canvas pieces never assigned to any part draw order: {sorted(missing_pieces)}')
+        # Native parts' below/above composites for the alpha solve must be the
+        # FINAL native textures (split_from_psd output), not raw leaf rasters:
+        # pixels a native leaf painted but another part owns are absent from
+        # the native texture, so solving the canvas contribution against raw
+        # rasters inflates `below` past the artwork alpha and zeroes the piece
+        # texture exactly where its content is visibly needed (the composite
+        # then shows holes). split_from_psd already retains hidden backing the
+        # same way the final composite reproduces it, keeping both sides of
+        # the solve equation consistent.
+        # Native parts' below/above composites for the alpha solve are the
+        # FINAL native textures exactly as split_from_psd writes them: the
+        # solve equation must match what the rest composite replays, backing
+        # included. Fully-covered degenerate pixels are disambiguated inside
+        # the merge by RGB evidence against the opaque backing below.
+        native_stacks = {}
+        for entry in spec_parts:
+            if entry.get('canvas_leaf') is not None:
+                continue
+            native_stacks[entry['draw_order']] = pre.rgba[entry['id']]
+        merged = verify_and_merge_intake(
+            import_dir=canvas_cfg['import_dir'], leaf_index=leaf_index,
+            leaf_path=_layer_path(layers[leaf_index]), crop=canvas_crop,
+            piece_map=dict(canvas_cfg['piece_map']), normalized=normalized,
+            psd=psd, layers=layers, size=(w, h), out_dir=out,
+            native_dir=native_dir, leaf_png_path=out / 'canvas-leaf-proof.png',
+            recipe_path=recipe_path, parent_owned=owned, piece_order=pre_piece_order,
+            rest_piece=canvas_cfg.get('rest_piece'),
+            drop_nodes=canvas_cfg.get('drop_nodes'),
+            contour_support=(mask_arr > 0) if contour_record is not None else None,
+            native_stacks=native_stacks, fused_owned=owned)
+        canvas_merge_rows = merged['rows']
+        recipe_path = Path(merged['recipe_path'])
+        # The piece_map is merged uniformly across every canvas part, so it
+        # cannot carry draw orders; the explicit per-part `pieces` declaration
+        # (validated above into pre_piece_order) is the authoritative z-order.
+        canvas_piece_orders = dict(pre_piece_order)
+        for row in canvas_merge_rows:
+            if row['name'] not in canvas_piece_orders:
+                raise ValueError(f"canvas piece {row['name']} has no spec part declaring its draw order")
+            row['drawOrder'] = canvas_piece_orders[row['name']]
+        orders_sorted = sorted(canvas_piece_orders.values())
+        if len(set(orders_sorted)) != len(orders_sorted):
+            raise ValueError('canvas leaf parts must carry distinct draw orders')
+        if orders_sorted != list(range(orders_sorted[0], orders_sorted[0] + len(orders_sorted))):
+            raise ValueError('canvas leaf pieces must occupy one contiguous draw-order block')
 
     def confined(member):
         # Defense in depth on top of the spec-level safe-id validation: the
@@ -773,14 +1208,33 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     split_report_rows = []
     anatomy_overlay_entries = []
     src_sha = _sha256(src_png)
+    canvas_inserted = False
     for entry in ordered:
         name = entry['id']
         data = replay.rgba[name]
         indices = entry['psd_indices']
+        if entry.get('canvas_leaf') is not None and canvas_merge_rows:
+            # The fused leaf is replaced by the verified canvas pieces, which
+            # occupy this part's contiguous draw-order block.
+            if not canvas_inserted:
+                recipe_file = recipe_path
+                for row in sorted(canvas_merge_rows, key=lambda r: r['drawOrder']):
+                    rows.append(dict(name=row['name'], drawOrder=row['drawOrder'], enabled=True,
+                                     canvasLayer=dict(
+                                         image=str(row['image']), sha256=row['sha256'],
+                                         provenance=dict(operation='canvas-source-attribution',
+                                                         source_asset_sha256=src_sha,
+                                                         result_asset_sha256=row['sha256'],
+                                                         ownership=ref(recipe_file)))))
+                    split_report_rows.append(dict(id=row['name'], drawOrder=row['drawOrder'],
+                                                  indices=[], canvas=True,
+                                                  alpha_px=row['alpha_px']))
+                canvas_inserted = True
+            continue
         pieces = None
         if entry['anatomy'] is not None:
             scaled = scaled_anatomy_members(entry['anatomy']['members'], int(psd.width), int(psd.height),
-                                            work_size, scale)
+                                            work_size, float(declared) if declared is not None else scale)
             pieces = anatomy_partition(data, scaled, work_size)
             anatomy_overlay_entries.append((name, pieces))
         elif entry['islands'] is not None:
@@ -836,11 +1290,24 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     candidates_path = out / 'candidate-parts.json'
     candidates_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + '\n')
 
-    # Rest composite verification against the normalized source.
-    composite = Image.new('RGBA', (w, h))
+    # Rest composite verification against the normalized source. Correct
+    # premultiplied compositing is mandatory: PIL's alpha_composite assumes
+    # opaque inputs and corrupts coverage wherever translucent layers stack.
+    composite_arr = np.zeros((h, w, 4), np.uint8)
     for row in rows:
         with Image.open(row['canvasLayer']['image']) as im:
-            composite.alpha_composite(im.convert('RGBA'))
+            tile = np.asarray(im.convert('RGBA'))
+        t = tile.astype(np.float64)
+        region = composite_arr.astype(np.float64)
+        ta = t[..., 3:4] / 255.0
+        ba = region[..., 3:4] / 255.0
+        out_a = ta + ba * (1.0 - ta)
+        safe = np.where(out_a > 1e-9, out_a, 1.0)
+        out_rgb = (t[..., :3] * ta + region[..., :3] * ba * (1.0 - ta)) / safe
+        region[..., :3] = out_rgb
+        region[..., 3:4] = out_a * 255.0
+        composite_arr = np.rint(region).astype(np.uint8)
+    composite = Image.fromarray(composite_arr)
     if anatomy_overlay_entries:
         overlay_path = out / 'anatomy-split-overlay.jpg'
         if overlay_path.is_symlink():
@@ -848,9 +1315,23 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
         if overlay_path.resolve().parent != out.resolve():
             raise ValueError(f'anatomy split overlay path escapes the output directory: {overlay_path}')
         write_anatomy_split_overlay(np.asarray(composite), anatomy_overlay_entries, overlay_path)
-    from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
+    from src.gates.contact_motion import (alpha_coverage_divergence, canvas_intake_rest_pass,
+                                          compare_premultiplied_rgba, fx_translucent_overlay_mask,
+                                          premultiply_rgba, rest_difference_pass)
     delta = compare_premultiplied_rgba(premultiply_rgba(np.asarray(composite)), premultiply_rgba(normalized))
-    passed = bool(rest_difference_pass(delta))
+    is_canvas_intake = bool(canvas_merge_rows)
+    if is_canvas_intake:
+        # Same user-approved solid-core gauge the signoff recheck applies:
+        # translucent fx/glow overlay interiors are exempt from the alpha-
+        # exact rgb gauge because the inverse alpha solve redistributes
+        # premultiplied energy there by construction.
+        overlay_rows = [dict(image=row['canvasLayer']['image']) for row in rows]
+        fx_mask = fx_translucent_overlay_mask(overlay_rows, normalized.shape[:2])
+        coverage = alpha_coverage_divergence(np.asarray(composite), normalized, fx_overlay_mask=fx_mask)
+        passed = bool(canvas_intake_rest_pass(delta, coverage))
+    else:
+        coverage = alpha_coverage_divergence(np.asarray(composite), normalized)
+        passed = bool(rest_difference_pass(delta))
 
     report = dict(
         psd=str(psd_path), work_size=[w, h], scale=scale,
@@ -861,6 +1342,8 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
                    unclaimed_solid=replay.stats['unclaimed_solid_px'],
                    rows=split_report_rows),
         rest_composite=delta,
+        rest_coverage=coverage,
+        rest_gate=('canvas_intake_relaxed' if is_canvas_intake else 'strict'),
         rest_difference_pass=passed,
         anatomy_overlay=(str(out / 'anatomy-split-overlay.jpg') if anatomy_overlay_entries else None),
         candidate_parts=str(candidates_path),

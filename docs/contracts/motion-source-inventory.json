@@ -43,6 +43,20 @@
     "7bde69a92c85d44b7f0fe07f07fff3513174b18eb7a95fd5082c00948e963a5f": {
       "categories": {"weapon": {"status": "not_applicable", "reason": "10 荣光游侠原画双持手炮与小臂护甲整段融合（手指间穿插握把、引擎规范禁止在握持指间穿插切割），不存在可独立切割验证的武器模块；手炮随手臂刚体整体摆动，由 limbs 类覆盖验证。"}},
       "required_parts": {"arm_L": {"status": "not_applicable", "reason": "原画手臂为整段刚性护臂（肘部无自然切断边界），手炮与小臂融合，按单刚体验证。"}, "arm_R": {"status": "not_applicable", "reason": "原画手臂为整段刚性护臂（肘部无自然切断边界），手炮与小臂融合，按单刚体验证。"}}
+    },
+    "99b055fe3d5ebac3273a75275f159557fee48d8eed18802024b58189ced1857e": {
+      "categories": {"weapon": {"status": "not_applicable", "reason": "12 号原画（body_leaf psd[9]）双持巨型机炮，炮管横抱胸前、双手手指间穿插握把，炮身与小臂护甲整段融合且双炮管交叠遮挡手臂（引擎规范禁止在握持指间穿插切割），不存在可独立切割验证的武器模块；机炮随手臂刚体整体摆动，由 limbs 类覆盖验证。"}},
+      "required_parts": {
+        "arm_L": {"status": "not_applicable", "reason": "原画手臂与双持机炮、躯干结构性融合（炮管横抱胸前遮合小臂，手指间穿插握把），肘部无自然切断边界，无法解剖拆分，按单刚体验证。"},
+        "arm_R": {"status": "not_applicable", "reason": "同 arm_L：手臂与炮身、躯干融合遮合，肘部无自然切断边界，无法解剖拆分，按单刚体验证。"}
+      }
+    },
+    "3919cee1a4100b8f1ba96aec41b0b382dd459a7b19b969588f27decd59bbcdf6": {
+      "categories": {"weapon": {"status": "not_applicable", "reason": "13 号原画（body_leaf psd[5]）双持巨型机炮，炮管横抱胸前、双手手指间穿插握把，炮身与小臂护甲整段融合且双炮管交叠遮挡手臂（引擎规范禁止在握持指间穿插切割），不存在可独立切割验证的武器模块；机炮随手臂刚体整体摆动，由 limbs 类覆盖验证。"}},
+      "required_parts": {
+        "arm_L": {"status": "not_applicable", "reason": "原画手臂与双持机炮、躯干结构性融合（炮管横抱胸前遮合小臂，手指间穿插握把），肘部无自然切断边界，无法解剖拆分，按单刚体验证。"},
+        "arm_R": {"status": "not_applicable", "reason": "同 arm_L：手臂与炮身、躯干融合遮合，肘部无自然切断边界，无法解剖拆分，按单刚体验证。"}
+      }
     }
   }
 }

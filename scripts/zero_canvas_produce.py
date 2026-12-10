@@ -108,6 +108,19 @@ def main():
 
     try:
         from scripts.canvas_to_spine import P4HardGateFailure, run_preview
+        # Pilot-trial rest exemption (lead decision 2026-12-09): the 18th
+        # portrait intake is produced for motion review while its static rest
+        # gauge still measures a nonzero rgbOnly deviation. The exemption
+        # records the measurement into the production diagnostics; the gate
+        # verdict stays failed and signoff/lock/export never consume this.
+        if os.environ.get('ZERO_CANVAS_PILOT_TRIAL') == '1':
+            # Opt-in only: an operator who consciously runs a pilot trial sets
+            # this variable. Without it the rest gauge fails closed exactly as
+            # before — batch production must never silently waive.
+            from src.pipeline.canvas_ownership import set_pilot_rest_exemption
+            set_pilot_rest_exemption(dict(
+                reason='pilot trial produce 2026-12-09: rest gauge rgbOnly deviation recorded as '
+                       'known deficiency; verdict unchanged, signoff/lock/export not opened'))
         from src.studio.vision_schema import VisionReviewRequired
         diagnostics = run_preview(
             intake / 'parts', run / 'production-seed-plan.json', production, evidence_root=ROOT,
@@ -134,6 +147,11 @@ def main():
                 if isinstance(diagnostics.get('exposure_stress'), dict) else diagnostics.get('exposure_stress'),
             'placement_warnings': diagnostics.get('placement_warnings')}
         state['status'] = 'rendered'
+        # Surface seams the local contour flushing could not back as a standard
+        # occluded-backing work order for the AI-fill intake chain.
+        backing_todo = contour.get('backing_todo') or []
+        atomic_write_json(run / 'occluded-backing-todo.json',
+                          {'version': 1, 'entries': backing_todo}, within=run)
         atomic_write_json(production / 'produce-state.json', state, within=production)
         print(character, 'RENDER_DONE', json.dumps(state['stages']['render'], ensure_ascii=False)[:1200], flush=True)
     except P4HardGateFailure as exc:

@@ -274,7 +274,7 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
         if mid in by_id:
             raise VisionValidationError("模块id重复。")
         motion_scale = _number(module.get("motion_scale", 1.0), mid + ".motion_scale")
-        if not 0 <= motion_scale <= 1.5: raise VisionValidationError("motion_scale必须在0..1.5。")
+        if not 0 <= motion_scale <= 2.0: raise VisionValidationError("motion_scale必须在0..2.0。")
         module["motion_scale"] = motion_scale
         role = module.get("role")
         if role not in MODULE_ROLES:

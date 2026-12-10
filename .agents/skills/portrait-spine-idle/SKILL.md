@@ -46,6 +46,17 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
 
 ## PSD 拆分与归属通用规范（12/11/28 试点验证）
 
+- **整批通用规则（2026-12-08 批量用户拍板，凡遇同类问题直接套用，不再逐张请示）**：
+  - 轮廓基准：每张图的干净轮廓以 Figma 组件集（文件 YPrK8E6PfwCrR4QYuukZ7B，总表 node 4466:4497）中对应干净角色立绘为准；配准到工作坐标后用其 alpha 作最终轮廓掩码（`contour_mask`），部件在掩码外的像素一律裁掉，静帧对照基准以 Figma 干净版为准，特效去留也以它为准。找不到干净版必须显式登记豁免，不许跳过校验。
+  - 单张纠正默认推广整批：一张图上用户确认的修法（如反光并入宿主、硬切投影去除）直接推广到批次内所有同类情况，不再逐张等待确认。
+  - 叠加／光效叶（LINEAR_DODGE、SCREEN、OVERLAY 等加色混合）必须全部被部件认领或声明 `removed_layers`（`user_removed`）；未认领且在空白处有像素时 prepare 直接报错。
+  - 身后黑墨框、硬切投影一类非主体像素一律走 `removed_layers`（reason 必须 `user_removed` 并带用户授权原文），不能只靠轮廓掩码遮盖。
+  - anatomy 分区层序：切缝沿领口时头在下层（先画）、身体在上；切缝穿披散头发时头连发在上层；严禁切缝穿过鼻、口等五官连线。
+  - 部件自带的反光、高光、镶边（含 LINEAR_DODGE 类）与该部件共用 `psd_indices` 合并进宿主、同一权重场，不拆成独立特效件。
+  - 视觉上附着在头部的装饰（头后叶形发饰、冠、角等）归入 head 分区或头组模块。
+  - 画布拆层必须走混合入库通道（`--canvas-leaf/--canvas-import` 直写入库，保留真实画布回执并对接 ownership 验收），严禁把画布结果转成分区多边形去撞锯齿校验门。
+  - 优先利用画师已分好的层；画布只处理剩余的融合叶，不为已分离部件重复消耗画布次数。
+
 - **画师 PSD 优先、单次主体画布拆层**：先对原图 `write_normalization` 得到规范化原图；画师原 PSD 走 `psd_parent.mode=partition` + `input_crop` 保留混合模式光效层（`auto_exclude_overlays=True`），仅对合并的人物主体叶做**一次**画布拆层，不递归重拆。抠图边缘以干净、无背景溅墨为基准。
 - **同叶不交拆岛**：画师常把左右对称花边、飘带、发饰画在同一 PSD 图层。使用已验真的 PSD 叶内不交连通域拆分（`drawOrder` 连续相邻、`psd_indices` 完全一致、掩码两两不交、并集精确等于整叶）；部分重叠或非连续排列一律拒绝。
 - **纯画师 PSD 零画布整栈**：当画师 PSD 已分离绝大多数部件、仅剩连续皮肤/素体融合单叶时，优先走零画布整栈验真——不浪费画布次数（画布 `split-layers` 对连续皮肤/素体融合单叶无法解剖切分，已实证）。整栈 100% 为 `psd-native-layer`（分区模式 `psd_parent.mode=partition`，无 `layer`/`image` 替换声明、无 Canvas 行），融合叶沿真实解剖关节线做本机严格不交切分（两两零重叠、并集精确等于原叶、逐字节复现），照常过同叶不交拆岛验真、静帧双口径与素材策略门禁。
@@ -53,7 +64,7 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
   - 零画布整栈必须提供一份 `ownership.json`：含 `source_sha256`、`psd_parent: {mode: "partition", psd: {file, sha256}, hidden: [...]}`（`psd` 为嵌套对象；`hidden` 记录被隐藏 PSD 叶的 index、`_layer_path` 全路径与原因，验收门会重算平坦背景/echo 检测逐条比对，且任何可见非空结构叶既未被认领又未声明隐藏即拒），**不含** Canvas `layer`/`image` 字段。验收门还会用同一 PSD 与已验证 hidden 清单独立重合成前景并逐像素比对工作原图，伪造前景即使全部摘要重签一致也必被拒。
   - `material.json` 全部件均声明 `operation: "psd-native-layer"`、`psd_indices`、`psd_paths`、`source_asset_sha256`、`result_asset_sha256` 及指向同一 `ownership.json` 的 `ownership` 绑定；同叶切分子件保持 `drawOrder` 连续相邻且共享相同 `psd_indices`/`psd_paths`，从而进入 `verified_psd_native_layers` 并通过完整密码学重放验真。
 - **干净前景导出与预乘缩放**：有画师原 PSD 时，在调用 `prepare` 前直接隐藏背景层由 PSD 合成导出透明前景，不沿用自动抠图留有封闭负空间漏底的旧 PNG；超 4K 原图须在送入 `prepare` 前先按预乘 alpha 缩放到工作尺寸（长边 ≤4096 且宽、高均为偶数），确保 `prepare` 阶段 `resized=false`（不触发 `src/pipeline/preprocess.py` 的 straight-RGBA 二次缩放），从源头避免半透明边缘溢色。
-- **零画布前半段统一用通用 CLI，禁止手写一次性拆件脚本**：纯画师 PSD 零画布整栈的准备（隐藏平坦背景层、自动检测剔除整人底影/剪影拷贝层——位于主体下方、面积 ≥1% 画布且 ≥85% 被上层人物遮住的 echo silhouette、预乘缩放到 ≤4K 偶数、solid-alpha 规范化、`ownership.json`、PSD 分区拆件、融合叶解剖不交切分、组装 `candidate-parts.json`）一律通过 `scripts/psd_zero_canvas_prepare.py PSD SPEC_JSON OUT_DIR [--scale S] [--hide IDX ...]` 执行。每张立绘只新增一份 spec JSON（声明各 PSD 叶归属与融合叶的解剖多边形，多边形按 `--scale` 缩放后的工作坐标系书写），**严禁**再为单张图手写 `prepare-XX.py` / `build-XX.py` 一次性 Python 脚本——机制只许进通用 CLI。CLI 跑完必须 `rest_difference_pass=true`（静帧预乘逐字节等于规范化原图）才允许进入绑定。
+- **零画布前半段统一用通用 CLI，禁止手写一次性拆件脚本**：纯画师 PSD 零画布整栈的准备（隐藏平坦背景层、自动检测剔除整人底影/剪影拷贝层——位于主体下方、面积 ≥1% 画布且 ≥85% 被上层人物遮住的 echo silhouette、预乘缩放到 ≤4K 偶数、solid-alpha 规范化、`ownership.json`、PSD 分区拆件、融合叶解剖不交切分、组装 `candidate-parts.json`）一律通过 `scripts/psd_zero_canvas_prepare.py PSD SPEC_JSON OUT_DIR [--scale S] [--hide IDX ...]` 执行。每张立绘只新增一份 spec JSON（声明各 PSD 叶归属与融合叶的解剖多边形；凡含 anatomy/islands 分区，顶层必须显式声明 `polygon_scale` 标注多边形坐标帧——按工作帧书写时填 PSD 到工作帧的比例如 `4096/5351≈0.7654`，按原 PSD 全分辨率书写时填 `1.0`，缺省即 fail-closed 报错；`polygon_scale` 只声明坐标帧，输出尺寸仍由默认偶数帧上限决定），**严禁**再为单张图手写 `prepare-XX.py` / `build-XX.py` 一次性 Python 脚本——机制只许进通用 CLI。CLI 跑完必须 `rest_difference_pass=true`（静帧预乘逐字节等于规范化原图）才允许进入绑定。
 - **CLI 硬约束（验收门同步强制）**：spec 内任何两个 part（含 anatomy/islands 切分件）不得重复认领同一 PSD 叶索引；切分成员名必须是安全 ID（`^[a-z][a-z0-9_]{0,47}$`）且每个成员切完 alpha 非空。`--hide` 只允许隐藏 PSD 内不可见或 alpha 全空的叶——任何可见非空结构叶都不能被静默剔除；隐藏叶清单及判定原因写入 `ownership.json` 的 `psd_parent.hidden` 证据，ownership 验真重算检测规则并要求其余可见结构叶全部被认领。画师 PSD 由 CLI 复制进 `OUT_DIR/artist-source.psd` 使 intake 证据自包含。`--long-edge` 不超过 4096，显式 `--scale` 也受同一长边硬上限约束。
 - **解剖切分禁止轴对齐直线横切实心内部**：`anatomy` 多边形切分的任意两个成员邻接边界上，若存在连续共线 ≥40px 的纯水平（同一 y）或纯垂直（同一 x）共享切口穿过两侧实心像素（实心 = alpha ≥128；同一对成员即使途中 A/B 次序翻转也连续计数），通用脚本直接报错拒收（19 号实测：`torso/legs` 在裸露大腿正中用 y=2260 水平硬切，backing 挡得住空洞、挡不住裸露皮肤在水平刀口上的错位断层）。切缝必须沿腰带/衣摆/护甲/袜带等天然遮挡边界走**折线**（锯齿齿距错开、齿深不一、不产生新的共线长段），让整个连续材质区域（如大腿皮肤）完整留在同一件内。凡经过多边形手切的接缝，4K 眼检必须单独核对最大位移帧 1:1 特写，确认无齐平刀口错位。
 - **严禁用锯齿折线切裸露皮肤或高开衩边缘来绕过直线横切拦截门**：折线规则的本意是让切缝贴进腰带/护甲/袜带等**被衣物完全遮挡**的边界——锯齿若画过裸露皮肤或高开衩边缘，动起来照样露出锯齿豁口与竖缝（19 号实测打回）。高开衩、无独立腰甲/宽腰带遮挡的融合人体层**不得强切腰胯**：改走画布拆层（AI 补全遮挡像素后沿解剖线拆分），或干脆把躯干+下身合并为同一模块不切。该禁令已由通用脚本自动强制执行：`check_anatomy_zigzag_cuts` 对同一融合叶的任意两个成员做行/列双向扫描，凡单簇内累计 ≥8 条达标扫描线（每条各出现 ≥6 次成员穿插转换；命中行间距 ≤2 行即并入同簇，簇大小按实际命中行数计、不含缺行）即报错拒收；平滑自然的肩/颈弧线与低频摆动的衣褶边界不受影响。凡 spec 含 `anatomy` 拆分，CLI 自动在输出目录生成 `anatomy-split-overlay.jpg`（各成员轮廓高对比色描边并标注成员名），**必须先核对叠加图确认切缝没有误入腰胯/大腿/高开衩**，再进入后续流程。
@@ -78,14 +89,7 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
 
 ## 用户审核（R7）
 
-交审前，执行方和 lead 要各自记录当前版本的复核。每个人工门单独传一个 `--gate`，不要漏。可先用 `python3 scripts/portrait_task.py selfcheck --job <id> --list-pending` 看当前还缺哪些。六门还没算出时，它返回 status=not_computed，并列出 no_gaps、one_object_per_part、no_visible_effect_cut，不是空列表。记录示例：`python3 scripts/portrait_task.py selfcheck --job <id> --role executor|lead --reviewer <名> --frames <至少8个帧号> --gate no_gaps=pass --gate one_object_per_part=pass --gate no_visible_effect_cut=pass --full-loop-observed --seams-at-100`。页面只显示待执行方复核、待 lead 复核或已复核，不替用户录入。交审汇报必须带本机可打开的 Studio 地址，且页面播的是当前版本：单张 `http://127.0.0.1:<端口>/?job=<id>`，批量 `http://127.0.0.1:<端口>/?batch=<id>`。离线成片先登记再启动，只监听 127.0.0.1：
-
-```bash
-python3 scripts/register_review_job.py --production <当前版本目录> --character <角色名> --work-dir .studio-work
-python3 bin/start-studio.py --host 127.0.0.1 --port 8765 --no-open --work-dir .studio-work
-```
-
-已有批次用 `python3 scripts/batch_portrait.py --work-dir .studio-work init --batch <批次号> --input-dir <立绘文件夹> --skip-prepare` 重扫新图，已锁定项不动。新出的预览用 `python3 scripts/batch_portrait.py --work-dir .studio-work attach --batch <批次号> --character <角色名> --production <当前版本目录>` 登记进该批次。深浅底 MP4、关键帧和并排视频只作辅助。「已跑完，待用户审核」只使用 `review_ready_label(page_url)` 的返回值；返回空时不得写「待用户审核」。用户只在基础问题已经解决后微调幅度。签收自动重跑硬检查，通过才写签收，不通过列出失败项和位置且不写签收。不把机检或 Agent 自查当作用户决定。交付前完成原生分辨率逐项眼检：脸/发根/衣领、软体与宿主接缝、装饰花边锁步、武器握持、特效边缘不露切边、原画固有开衩随动无撕裂。完整看一圈，抽样图不替代原速播放。未绑定当前版本的对比不能锁定或导出，不擅自签收、锁定或解锁。严禁改动 01–09 已验收成片、官方模板与 CI，不擅自锁定导出。
+交审汇报必须带本机可打开的 Studio 地址，且页面播的是当前版本：单张 `http://127.0.0.1:<端口>/?job=<id>`，批量 `http://127.0.0.1:<端口>/?batch=<id>`。离线成片先 `python3 scripts/register_review_job.py --production <当前版本目录> --character <角色名> --work-dir .studio-work`，再 `python3 bin/start-studio.py --host 127.0.0.1 --port 8765 --no-open --work-dir .studio-work`。已有批次用 `python3 scripts/batch_portrait.py --work-dir .studio-work init --batch <批次号> --input-dir <立绘文件夹> --skip-prepare` 重扫新图，已锁定项不动。新出的预览用 `python3 scripts/batch_portrait.py --work-dir .studio-work attach --batch <批次号> --character <角色名> --production <当前版本目录>` 登记。交付 Studio 实时页、深浅底各一条预览视频及与当前版本绑定的三条官网并排对比视频（Carino/Rehan/Erika），共 5 条 MP4，附 12 帧关键帧拼图。交付前完成原生分辨率逐项眼检：脸/发根/衣领、软体与宿主接缝、装饰花边锁步、武器握持、特效边缘不露切边、原画固有开衩随动无撕裂。不把机检或 Agent 自查当作用户决定；P4 只标「已跑完，待用户审核」，把每张的提示放在角色旁。完整看一圈，抽样图不替代原速播放。未绑定当前版本的对比不能锁定或导出，不擅自签收、锁定或解锁。严禁改动 01–09 已验收成片、官方模板与 CI，不擅自锁定导出。
 
 ## 通用画布拆层和点对点调整
 
@@ -95,7 +99,13 @@ python3 bin/start-studio.py --host 127.0.0.1 --port 8765 --no-open --work-dir .s
 - **拆层输入必须是剥离其他 PSD 层后的「纯融合单叶」**。PSD 已独立分层的部分（头饰、肩翼、披风、武器、手脚等）严禁随裁图一起送进画布：从整张合成图裁块会让这些已分层件抢占画布拆层名额、目标融合件整件漏拆（26 号实测：按合成图裁块送拆后，拆出的是皇冠/肩翼/腰甲等噪声，目标躯干+双臂右臂覆盖 0%）。正确做法：先把目标融合叶在 PSD 里单独重排到工作原图坐标系（其他叶全部剥离），再按其 alpha 包围盒裁切输入。
 - **输入裁图尺寸硬约束**：`input_crop` 的宽与高必须均为偶数、长边不超过 4096 px；长边超 4096 的原图按批次惯例先把工作原图整体缩到长边 4096（如 11 号 4548→4096、19 号 7886→4096）再在该坐标系内裁切。奇数边或超 4K 图会被画布端静默重编码或补边，ownership 验真的字节相等性与注册变换随之错位。
 - **画布单次拆层的真实能力边界**：对全身焊死在单一图层、横向悬浮或结构复杂的融合叶，画布 `split-layers` 可能整身不拆（25 号实测：仅回底图+1 个与整身轮廓完全重合的未拆层）。质量门报 `insufficient_aligned_layers` 或漏件拒收时直接判为画布能力边界，登记进待调整清单，不盲目重复消耗画布次数，更不手调参数凑数。
-- 补底用 `prepare-edit-crop` 裁局部并带掩码；`canvas_edit_image` 只补遮挡后层，随后用 `apply-edit-patch --crop-meta …` 对齐入库，按需加 `--replace-occluded`、`--alpha-mode inpaint_alpha`。不补透明空域，不改可见原画。去底或补底回件核实真实透明通道，棋盘格或不透明底先剥除，再用深浅底检查边缘。
+- **遮挡补底主链路（occluded-backing，2026-12-09 起标准做法）**：被上层部件静止遮住的 rear 件缺底时，走统一契约而不是离线补丁：
+  1. `python scripts/canvas_handoff.py plan-occluded-backing --run-dir <run>/zero-canvas --piece <rear>` 自动导出裁图、全幅二值遮挡掩码和中文补全 prompt（域 = 上层不透明覆盖 ∩ rear 支撑膨胀带）。接缝位移超本地补底上限或无 donor 时 `zero_canvas_produce` 会把 entries 写进 `run/occluded-backing-todo.json`，按它逐条 plan。
+  2. 把裁图上板后对节点调 `canvas_edit_image` 用该 prompt 补画。
+  3. `python scripts/canvas_handoff.py ingest-occluded-backing --run-dir … --piece … --edit-image <回件.png> --occluded-mask <掩码.png> --crop-bbox x,y,w,h [--model …] [--node-id …] [--check-out …]`：SIFT 配准（残差 ≤3px）、canonical replay 推导、**只在 rest-invisible 域（作品 alpha=255 且 z 序上层不透明覆盖）内、且 rear 纹理完全透明的像素**写入 AI 补画；可见像素 100% 字节不动，域外或 overwrite 直接 fail-closed。证据（backing/mask/receipt+SHA）落 `run/occluded-backing/`，写入 candidate-parts provenance 与 `ownership.json`/`canvas-intake/ownership.json` 的 `occluded_backing` 键，produce 时由 `verify_canvas_ownership` 逐字节重放验证。
+  4. 重跑 `zero_canvas_bind` + `zero_canvas_produce` 即自动生效；`contour_backing` 的 flush 不会覆盖已有 AI 补画（alpha 非零即跳过）。
+  5. **补画合法域 = 画师原叶空白（painter-blank，2026-12-10 起硬语义）**：AI 补画只允许写进 rear 件被上层静止覆盖、且**画师原叶栅格 alpha ≤ 15** 的像素。画师已经画过的像素永远以原叶为准——即使解剖拆分把它分给了兄弟件（如 10 号颈下胸甲），也不接受 backing 改写；auto-bridge 的合成垫色不算画师内容，verified backing 可以替换它。`_backing_explains_diff` 按此逐像素判定：纹理与原叶的差异只有落在 painter-blank 域内才可由 backing 解释，否则 fail-closed。
+  不适用：开放空气补画（如 scarf 尾尖后方延伸）——没有任何上层覆盖，静止会改变画面，契约明确拒绝（11 号 fillhole 实测被拒）。画师把整片身体画满的解剖拆分角色（10/11 号实测）painter-blank 域为 0，没有可补的合法 AI backing 域，「无域可补」是正确结论不是缺陷。补底以外的去底或半透明 FX 沿用 `apply-edit-patch --alpha-mode inpaint_alpha`。不补透明空域，不改可见原画。
 
 ## 导出（R7）
 

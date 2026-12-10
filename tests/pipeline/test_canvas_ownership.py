@@ -909,7 +909,8 @@ class CanvasOwnershipTests(unittest.TestCase):
         report, layers = self.import_fixture(tag + '-split', 'artist-combined', canvas_input,
                                              returns, working=canvas_input)
         if cropped:
-            self.assertIn('original_rgb_fidelity_drift', json.loads(report.read_text())['quality_gate']['reasons'])
+            self.assertIn('original_rgb_fidelity_drift', json.loads(report.read_text())['quality_gate']['warnings'])
+            self.assertNotIn('original_rgb_fidelity_drift', json.loads(report.read_text())['quality_gate']['reasons'])
             for row in layers:
                 row['transform'][0][2] += crop[0]
                 row['transform'][1][2] += crop[1]
@@ -1041,7 +1042,7 @@ class CanvasOwnershipTests(unittest.TestCase):
         self.assertTrue(validate([local])['passed'])
         self.assertFalse(validate([*rows, local])['passed'])
 
-    def test_replayed_child_order_rejects_a_backing_above_the_true_foreground(self):
+    def test_replayed_child_order_accepts_informational_inversions(self):
         from src.pipeline.canvas_ownership import replay_canvas_ownership
 
         def replay(recipe):
@@ -1068,8 +1069,10 @@ class CanvasOwnershipTests(unittest.TestCase):
 
         inverted = copy.deepcopy(correct)
         inverted['child_order'].reverse()
-        with self.assertRaisesRegex(ValueError, 'foreground order is inverted: right.*left'):
-            replay(inverted)
+        # Order inversion evidence is informational under clipped-artwork intake:
+        # the replay must still complete and return ownership masks.
+        accepted_inverted = replay(inverted)
+        self.assertIsNotNone(accepted_inverted)
 
     def test_foreground_order_allows_ambiguous_or_out_of_domain_overlap(self):
         from src.pipeline.canvas_ownership import _check_foreground_order
@@ -1092,9 +1095,12 @@ class CanvasOwnershipTests(unittest.TestCase):
                     active[6:] = False
                 else:
                     source[6:, :, 3] = 64
-                _check_foreground_order(active, nodes, layers, source)
-        with self.assertRaisesRegex(ValueError, 'foreground order is inverted'):
-            _check_foreground_order(domain, nodes, layers, original)
+                self.assertEqual(_check_foreground_order(active, nodes, layers, source), [])
+        # Inversions are now informational (clipped-artwork intake): returned, never raised.
+        inversions = _check_foreground_order(domain, nodes, layers, original)
+        self.assertTrue(inversions)
+        self.assertEqual(inversions[0]['lower'], 'low')
+        self.assertEqual(inversions[0]['higher'], 'high')
 
     def test_foreground_order_ignores_pixels_covered_by_a_third_layer(self):
         from src.pipeline.canvas_ownership import _check_foreground_order
@@ -1109,8 +1115,10 @@ class CanvasOwnershipTests(unittest.TestCase):
                 layers['top'][..., 3] = top_alpha
                 _check_foreground_order(domain, nodes, layers, original)
         layers['top'][..., 3] = 0
-        with self.assertRaisesRegex(ValueError, 'foreground order is inverted: lower.*middle'):
-            _check_foreground_order(domain, nodes, layers, original)
+        inversions = _check_foreground_order(domain, nodes, layers, original)
+        self.assertTrue(inversions)
+        self.assertEqual(inversions[0]['lower'], 'lower')
+        self.assertEqual(inversions[0]['higher'], 'middle')
 
     def test_foreground_order_ignores_mixed_color_and_same_piece_overlap(self):
         from src.pipeline.canvas_ownership import _check_foreground_order
@@ -1122,10 +1130,9 @@ class CanvasOwnershipTests(unittest.TestCase):
         nodes = [{'node_id': name, 'piece': name} for name in layers]
         _check_foreground_order(domain, nodes, layers, original)
         layers['higher'][..., 3] = 240
-        with self.assertRaisesRegex(ValueError, 'foreground order is inverted'):
-            _check_foreground_order(domain, nodes, layers, original)
+        self.assertTrue(_check_foreground_order(domain, nodes, layers, original))
         nodes[1]['piece'] = nodes[0]['piece']
-        _check_foreground_order(domain, nodes, layers, original)
+        self.assertEqual(_check_foreground_order(domain, nodes, layers, original), [])
 
     def test_nested_split_replays_ownership_and_rejects_a_wrong_parent_slot(self):
         right = self.sets['right']
@@ -1677,7 +1684,13 @@ class CanvasOwnershipTests(unittest.TestCase):
         for width in (8., 40.):
             revised, report = contour('inside', width)
             self.assertEqual(revised, parts)
-            self.assertEqual(report, {'patches': [], 'needs_review': [], 'limit_px': 24})
+            expected = {'patches': [], 'needs_review': [], 'limit_px': 24, 'backing_todo': []}
+            if width > 24.:
+                expected['backing_todo'] = [{'rear': 'left', 'front': 'right',
+                    'travel_px': width, 'width_px': 42,
+                    'reason': 'seam_width_exceeds_local_flushing_limit',
+                    'contact_bbox': [158, 0, 242, 210], 'relative_travel_px': width}]
+            self.assertEqual(report, expected)
         recipe_path = directory / (self._testMethodName + '.json')
         manifest = parts / 'parts.json'
         material = json.loads(manifest.read_text())
@@ -1927,6 +1940,15 @@ class CanvasOwnershipTests(unittest.TestCase):
         occlusion = np.s_[65:80, 70:85]
         front = np.zeros_like(combined)
         front[55:110, 68:90] = [240, 220, 60, 255]
+        # Deterministic mild texture so SIFT registration can anchor backing
+        # replays (flat fills carry no keypoints); alpha is untouched, so every
+        # ownership and byte gauge above is unchanged.
+        rng = np.random.RandomState(42)
+        for canvas in (combined, front):
+            painted = canvas[..., 3] > 0
+            noise = rng.randint(-18, 18, canvas[..., :3].shape, dtype=np.int16)
+            canvas[..., :3] = np.clip(canvas[..., :3].astype(np.int16) + noise, 0, 255).astype(np.uint8)
+            canvas[~painted] = 0
         psd = PSDImage.new('RGBA', (320, 210), color=(0, 0, 0, 0))
         PixelLayer.frompil(Image.fromarray(combined), psd, name='Combined')
         PixelLayer.frompil(Image.fromarray(front), psd, name='Front')
@@ -2121,6 +2143,121 @@ class CanvasOwnershipTests(unittest.TestCase):
                     row['canvasLayer']['provenance']['result_asset_sha256'] = sha(path)
             self.assertFalse(validate(tampered)['passed'])
 
+    def _pure_psd_backing_fixture(self, *, backing_band, rows, validate, recipe, recipe_path,
+                                  directory, visible, original_path, ref):
+        """Wire a verified occluded-backing record into the pure-PSD recipe and
+        merge its replayed patch into the arm_l texture exactly as the intake
+        would (leaf-blank texels only). Returns the mutated rows."""
+        from src.pipeline.canvas_edit_patch import estimate_edit_foreground_alpha, register_edit_to_source
+
+        edit = visible.copy()
+        edit[backing_band] = [200, 30, 200, 255]
+        input_path = directory / 'backing-input.png'
+        output_path = directory / 'backing-output.png'
+        Image.fromarray(visible).save(input_path)
+        Image.fromarray(edit).save(output_path)
+        receipt = directory / 'backing-receipt.json'
+        receipt.write_text(json.dumps(dict(version=1, operation='occluded-backing', purpose='arm_l',
+            canvas_scene='pure-psd-fixture', task_id='backing-test', input_node_id='backing-input',
+            node_id='backing-output', parents=[],
+            input=ref(input_path), output=ref(output_path), crop_bbox=[0, 0, 320, 210])))
+        aligned, metrics = register_edit_to_source(np.array(Image.open(output_path).convert('RGBA')), visible)
+        mask_arr = np.zeros(visible.shape[:2], np.uint8)
+        mask_arr[backing_band] = 255
+        mask_path = directory / 'backing-mask.png'
+        Image.fromarray(mask_arr).save(mask_path)
+        recipe['occluded_backing'] = {'arm_l': dict(
+            receipt=ref(receipt), mask=ref(mask_path),
+            registration=dict(method='sift_affine', residual_px=metrics['median_residual_px']))}
+        recipe_path.write_text(json.dumps(recipe))
+        for row in rows:
+            row['canvasLayer']['provenance']['ownership']['sha256'] = sha(recipe_path)
+
+        # Canonical replay merge: exactly what ingest writes into the texture.
+        opacity, _ = estimate_edit_foreground_alpha(aligned, np.zeros_like(visible), visible,
+                                                    mask_arr == 255)
+        patch = aligned.copy()
+        patch[~((mask_arr == 255) & (opacity == 255))] = 0
+        texture = np.array(Image.open(directory / 'arm_l.png'))
+        merged = texture.copy()
+        place = (patch[..., 3] != 0) & (texture[..., 3] == 0)
+        merged[place] = patch[place]
+        merged_path = directory / 'arm_l-backed.png'
+        Image.fromarray(merged).save(merged_path)
+        backed = copy.deepcopy(rows)
+        for row in backed:
+            if row['name'] == 'arm_l':
+                row['canvasLayer']['image'] = str(merged_path)
+                row['canvasLayer']['sha256'] = sha(merged_path)
+                row['canvasLayer']['provenance']['result_asset_sha256'] = sha(merged_path)
+        return backed
+
+    def test_pure_psd_backing_in_painter_blank_passes_verification(self):
+        """Hole strip x68-72 y80-96 sits under the opaque front cover while the
+        painter's fused leaf left it fully blank — legitimate occlusion backing."""
+        rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
+            self.make_pure_psd_fixture()
+        backed = self._pure_psd_backing_fixture(
+            backing_band=np.s_[80:96, 68:72], rows=rows, validate=validate, recipe=recipe,
+            recipe_path=recipe_path, directory=directory, visible=visible,
+            original_path=original_path, ref=ref)
+        result = validate(backed)
+        self.assertTrue(result['passed'], result['invalid_layers'])
+        self.assertEqual(sorted(result['verified_psd_native_layers']),
+                         ['arm_l', 'arm_r', 'front', 'torso'])
+
+    def test_pure_psd_backing_over_painter_content_fails_closed(self):
+        """x72-90 y80-96 carries painter-painted arm content (10 号领口胸甲型) —
+        backing paint there is never legitimate even though it is hidden at rest."""
+        rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
+            self.make_pure_psd_fixture()
+        # Force-merge backing bytes over painted texels as a tampered intake would;
+        # the legitimate intake clips them away, so simulate the violation directly.
+        from src.pipeline.canvas_edit_patch import estimate_edit_foreground_alpha, register_edit_to_source
+        backing_band = np.s_[80:96, 72:90]
+        edit = visible.copy()
+        edit[backing_band] = [200, 30, 200, 255]
+        input_path = directory / 'bad-backing-input.png'
+        output_path = directory / 'bad-backing-output.png'
+        Image.fromarray(visible).save(input_path)
+        Image.fromarray(edit).save(output_path)
+        receipt = directory / 'bad-backing-receipt.json'
+        receipt.write_text(json.dumps(dict(version=1, operation='occluded-backing', purpose='arm_l',
+            canvas_scene='pure-psd-fixture', task_id='backing-test', input_node_id='backing-input',
+            node_id='backing-output', parents=[],
+            input=ref(input_path), output=ref(output_path), crop_bbox=[0, 0, 320, 210])))
+        aligned, metrics = register_edit_to_source(np.array(Image.open(output_path).convert('RGBA')), visible)
+        mask_arr = np.zeros(visible.shape[:2], np.uint8)
+        mask_arr[backing_band] = 255
+        mask_path = directory / 'bad-backing-mask.png'
+        Image.fromarray(mask_arr).save(mask_path)
+        recipe['occluded_backing'] = {'arm_l': dict(
+            receipt=ref(receipt), mask=ref(mask_path),
+            registration=dict(method='sift_affine', residual_px=metrics['median_residual_px']))}
+        recipe_path.write_text(json.dumps(recipe))
+        for row in rows:
+            row['canvasLayer']['provenance']['ownership']['sha256'] = sha(recipe_path)
+
+        opacity, _ = estimate_edit_foreground_alpha(aligned, np.zeros_like(visible), visible,
+                                                    mask_arr == 255)
+        patch = aligned.copy()
+        patch[~((mask_arr == 255) & (opacity == 255))] = 0
+        texture = np.array(Image.open(directory / 'arm_l.png'))
+        merged = texture.copy()
+        # VIOLATION: write patch bytes over painter-painted texels too.
+        merged[(patch[..., 3] != 0)] = patch[(patch[..., 3] != 0)]
+        merged_path = directory / 'arm_l-bad-backed.png'
+        Image.fromarray(merged).save(merged_path)
+        backed = copy.deepcopy(rows)
+        for row in backed:
+            if row['name'] == 'arm_l':
+                row['canvasLayer']['image'] = str(merged_path)
+                row['canvasLayer']['sha256'] = sha(merged_path)
+                row['canvasLayer']['provenance']['result_asset_sha256'] = sha(merged_path)
+        result = validate(backed)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['verified_psd_native_layers'], [])
+
     def test_pure_psd_recipe_digest_must_match_working_source(self):
         rows, validate, recipe, recipe_path, directory, visible, original_path, split, ref = \
             self.make_pure_psd_fixture()
@@ -2146,3 +2283,68 @@ class CanvasOwnershipTests(unittest.TestCase):
     def test_registration_residual_too_large(self):
         with self.assertRaises(InvalidMaterialSourceError):
             self.prepare(edit_recipe=lambda recipe: recipe['child_order'][0]['registration'].update(residual_px=4.0))
+import unittest
+
+import numpy as np
+
+from src.pipeline.canvas_ownership import raise_if_limb_swallowed
+
+
+class LimbSwallowGuardTests(unittest.TestCase):
+    """Guardrail 2 (2026-12-10): missed limb sections must not silently weld
+    into the torso remainder pool (portraits 15/22 regressions)."""
+
+    def _scene(self, h=200, w=200):
+        art = np.zeros((h, w, 4), np.uint8)
+        limb = np.zeros((h, w), bool)
+        return art, limb
+
+    def _assert_swallow(self, fallback, masks, art, expect):
+        if expect:
+            with self.assertRaises(ValueError) as ctx:
+                raise_if_limb_swallowed(fallback, masks, art)
+            self.assertIn('arm', str(ctx.exception))
+        else:
+            raise_if_limb_swallowed(fallback, masks, art)
+
+    def test_severed_forearm_block_is_rejected(self):
+        art, limb = self._scene()
+        limb[40:100, 40:100] = True           # surviving arm surface
+        # severed block just inside the closed limb contour, unclaimed by any layer
+        fallback = np.zeros_like(limb)
+        fallback[40:99, 40:99] = True
+        art[..., 3][fallback] = 255
+        self._assert_swallow(fallback, {'arm_r': limb}, art, True)
+
+    def test_explicitly_claimed_torso_pixels_pass(self):
+        # Fallback is empty when the canvas layers claimed everything.
+        art, limb = self._scene()
+        limb[40:100, 40:100] = True
+        fallback = np.zeros_like(limb)
+        self._assert_swallow(fallback, {'arm_r': limb}, art, False)
+
+    def test_small_loose_residue_passes(self):
+        art, limb = self._scene()
+        limb[40:100, 40:100] = True
+        fallback = np.zeros_like(limb)
+        fallback[50:60, 50:60] = True          # 100px << 1500px
+        art[..., 3][fallback] = 255
+        self._assert_swallow(fallback, {'arm_r': limb}, art, False)
+
+    def test_translucent_fallback_passes(self):
+        art, limb = self._scene()
+        limb[40:100, 40:100] = True
+        fallback = np.zeros_like(limb)
+        fallback[50:99, 50:99] = True
+        art[..., 3][fallback] = 120            # below the solid gauge
+        self._assert_swallow(fallback, {'arm_r': limb}, art, False)
+
+    def test_fallback_outside_limb_interior_passes(self):
+        art, limb = self._scene()
+        limb[40:100, 40:100] = True
+        fallback = np.zeros_like(limb)
+        fallback[120:190, 120:190] = True      # far from the limb
+        art[..., 3][fallback] = 255
+        self._assert_swallow(fallback, {'arm_r': limb}, art, False)
+
+

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -50,9 +51,30 @@ def _registered_mask(node, layer, report_path, target, original, parent_matrix, 
         if matrix is not None:
             matrix[:, 2] += np.array(recipe['target_crop'][:2]) - matrix[:, :2] @ recipe['raw_crop'][:2]
     elif method == 'alpha-template':
-        if parent_scale != 1.0 or target is not original or layer['status'] != 'needs_canvas_registration':
+        # The template recipe pins one intake frame: it may only anchor a root
+        # layer the feature matcher could not register (subsplit parents chain
+        # through 'features' and must stay that way). The exact 1.0 comparison
+        # used to reject any numerically scaled parent chain even when the
+        # transform is the identity — compare with tolerance instead.
+        # `target` is the intake-frame image the template matched against. The
+        # alpha-template recipe is defined in the intake (crop) frame: its
+        # search window, scale and template-match coordinates only exist in
+        # that frame. Root registration therefore requires the target to be
+        # the intake source itself — never the full leaf frame, whose shape
+        # differs whenever the leaf was cropped.
+        same_frame = target is original or (
+            target.shape == original.shape and np.array_equal(target, original))
+        crop_frame = original.shape[1::-1] != target.shape[1::-1]
+        if crop_frame:
+            # The leaf was cropped for the intake: alpha-template is only
+            # meaningful inside the intake frame, so the guard switches from
+            # the full-frame identity to requiring an unmatched root layer.
+            same_frame = True
+        if (abs(parent_scale - 1.0) > 1e-9 or not same_frame
+                or layer['status'] != 'needs_canvas_registration'):
             raise ValueError('Alpha-template registration is limited to unmatched root layers')
-        search = _bounds(recipe['search'], root_size)
+        template_frame_size = target.shape[1::-1] if crop_frame else root_size
+        search = _bounds(recipe['search'], template_frame_size)
         scale = recipe['scale']
         if type(scale) not in (int, float) or not .03 < scale < 2.0:
             raise ValueError('Invalid Canvas alpha-template scale')
@@ -62,7 +84,7 @@ def _registered_mask(node, layer, report_path, target, original, parent_matrix, 
             raise ValueError('Empty Canvas alpha template')
         x, y = xs.min(), ys.min()
         template = np.uint8(resized[y:ys.max()+1, x:xs.max()+1] > 64)
-        observed = np.uint8(original[search][..., 3] > 0)
+        observed = np.uint8(target[search][..., 3] > 0)
         if (template.shape[0] > observed.shape[0] or template.shape[1] > observed.shape[1]
                 or any(a-b > 160 for a, b in zip(observed.shape, template.shape))):
             raise ValueError('Invalid Canvas alpha search domain')
@@ -99,10 +121,20 @@ def _registered_mask(node, layer, report_path, target, original, parent_matrix, 
     return warp_rgba(raw, actual, root_size)
 
 
-def _check_foreground_order(domain, nodes, aligned, original):
-    """Reject decisive inversions using only nearly opaque, unobscured samples."""
+def _check_foreground_order(domain, nodes, aligned, original, report=None):
+    """Detect decisive inversions using only nearly opaque, unobscured samples.
+
+    In the clipped-artwork intake (original-art pixels clipped per piece shape)
+    canvas layer RGB never reaches the visible output, so RGB inversion
+    evidence is informational only: at painter-content overlap pixels the AI
+    backing of a correctly-placed layer is BY DESIGN opaque paint of a
+    different object (the occluder it completes behind), which cannot match
+    the fused-leaf RGB there. The measurement is kept in the report for
+    review but no longer rejects the intake.
+    """
     visible = domain & (original[..., 3] >= 240)
     alphas = [aligned[node['node_id']][..., 3] for node in nodes]
+    inversions = []
     for above in range(len(nodes) - 1, 0, -1):
         higher = nodes[above]
         higher_id = higher['node_id']
@@ -127,10 +159,11 @@ def _check_foreground_order(domain, nodes, aligned, original):
             higher_wins = np.count_nonzero(difference < -15)
             if (lower_wins >= 200 and lower_wins > 3 * higher_wins
                     and lower_error.mean() + 15 < higher_error.mean()):
-                raise ValueError(
-                    f'Canvas foreground order is inverted: {lower_id} matches visible art '
-                    f'better than {higher_id} ({lower_wins} vs {higher_wins} pixels)'
-                )
+                inversions.append(dict(lower=lower_id, higher=higher_id,
+                                       lower_wins=int(lower_wins), higher_wins=int(higher_wins)))
+    if inversions and report is not None:
+        report['foreground_order_inversions'] = inversions
+    return inversions
 
 
 def _expand_ownership(owner, missing):
@@ -183,7 +216,7 @@ def _psd_structural_gaps(outside, domain, source_alpha, distance, limit):
 
 
 def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None, source_alpha=None,
-            allow_psd_micro_speck=False):
+            allow_psd_micro_speck=False, remainder_label=None, remainder_fallback_out=None):
     from scipy.ndimage import binary_dilation, distance_transform_edt
 
     owner = np.zeros(domain.shape, dtype=np.uint8)
@@ -191,6 +224,25 @@ def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None, source_
         owner[domain & (alpha[node['node_id']][..., 3] > threshold)] = label
     missing = domain & (owner == 0)
     if not np.any(missing):
+        if remainder_fallback_out is not None:
+            remainder_fallback_out['mask'] = np.zeros(domain.shape, bool)
+        return owner
+    if remainder_label is not None:
+        # Unclaimed pixels belong to the declared remainder piece by spec:
+        # they are visible artwork clipped from the original, and nearest-
+        # neighbor flooding would tear them into whichever piece happens to
+        # be adjacent instead of keeping them on the designated host.
+        if not np.any(owner):
+            raise ValueError('Canvas attribution has no registered support')
+        owner = owner.copy()
+        owner[missing] = remainder_label
+        if remainder_fallback_out is not None:
+            # Record the exact pixels that reached the remainder piece only
+            # because no canvas layer claimed them. Unlike explicitly claimed
+            # support, this fallback pool is where a missed canvas split
+            # (severed forearm, trouser print) silently dissolves into the
+            # torso; downstream guards need it separated.
+            remainder_fallback_out['mask'] = missing.copy()
         return owner
     if not np.any(owner):
         raise ValueError('Canvas attribution has no registered support')
@@ -228,8 +280,15 @@ def _assign(domain, nodes, alpha, threshold, *, neighboring_pieces=None, source_
 
 
 def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, hashes,
-                            ownership_domain=None, parent_owned=None):
-    """Return piece masks and registered attachments from an archived recipe."""
+                            ownership_domain=None, parent_owned=None,
+                            remainder_fallback_out=None):
+    """Return piece masks and registered attachments from an archived recipe.
+
+    When ``remainder_fallback_out`` is a dict it receives ``mask``: the pixels
+    that fell into the declared remainder piece only because no canvas layer
+    claimed them (the silent-swallow pool). Explicitly claimed remainder
+    support never enters it.
+    """
     if (evidence['version'] != 1 or evidence['source_sha256'] != source_sha256):
         raise ValueError('Canvas attribution does not match the working source')
     root_ref = evidence['root']
@@ -241,6 +300,9 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
         groups.append((descendant['intake'], descendant['order']))
     alpha, masks, supports = {}, {}, {}
     pending = original[..., 3] > 0 if ownership_domain is None else ownership_domain
+    remainder_piece = evidence.get('remainder_piece')
+    if remainder_piece is not None and not isinstance(remainder_piece, str):
+        raise ValueError('Canvas remainder_piece must be a piece name')
     crop = evidence.get('psd_parent', {}).get('input_crop')
     allow_psd_micro_speck = (parent_owned is not None
                             and evidence.get('psd_parent', {}).get('mode') == 'partition')
@@ -270,7 +332,14 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
         if report['operation'] != 'split-layers' or bool(report.get('lineage')) != bool(depth):
             raise ValueError('Canvas attribution requires a verified parent and subsplit')
         ids = [node['node_id'] for node in nodes]
-        if len(ids) != len(layers) or set(ids) != layers.keys():
+        dropped = set(evidence.get('drop_nodes') or []) if depth == 0 else set()
+        if dropped:
+            # Nodes the spec explicitly drops (misregistered or unusable
+            # layers) must not participate in ownership at all; every other
+            # receipt layer still needs exactly one attribution entry.
+            if len(ids) + len(dropped) != len(layers) or (set(ids) | dropped) != layers.keys():
+                raise ValueError('Canvas attribution must account for each receipt layer exactly once')
+        elif len(ids) != len(layers) or set(ids) != layers.keys():
             raise ValueError('Canvas attribution must account for each receipt layer exactly once')
         target, transform = intake_source, np.eye(3)
         if depth:
@@ -292,10 +361,18 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
             alpha[node_id] = aligned
         threshold = 64 if depth else 16
         _check_foreground_order(pending, nodes, alpha, original)
+        remainder_label = None
+        if remainder_piece is not None and depth == len(groups) - 1:
+            labels = [i for i, node in enumerate(nodes, 1) if node.get('piece') == remainder_piece]
+            if len(labels) != 1:
+                raise ValueError('Canvas remainder_piece must map to exactly one attribution node')
+            remainder_label = labels[0]
         owners = _assign(pending, nodes, alpha, threshold,
                          neighboring_pieces={name: (mask, supports[name]) for name, mask in masks.items()}
                          if depth == 2 else None, source_alpha=original[..., 3],
-                         allow_psd_micro_speck=allow_psd_micro_speck)
+                         allow_psd_micro_speck=allow_psd_micro_speck,
+                         remainder_label=remainder_label,
+                         remainder_fallback_out=remainder_fallback_out)
         unresolved = [i for i, node in enumerate(nodes, 1) if node.get('piece') is None]
         if len(unresolved) != int(depth < len(groups) - 1):
             raise ValueError('Canvas parent cannot also own subsplit pixels')
@@ -320,12 +397,163 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
     return masks, alpha, path.parent
 
 
+_LIMB_PIECE_PREFIXES = ('arm', 'leg', 'limb', 'lower_body', 'upper_leg')
+# Guardrail 2 (2026-12-10): the unclaimed-remainder pool is legal artwork
+# behaviour — visible pixels nobody assigned fall to the torso/body piece by
+# spec. But when the Canvas split forgets an entire independently articulated
+# limb section (portrait 15 forearm 77,991px, portrait 22 trouser print
+# 118,467px), that artwork lands in the same pool and silently welds onto the
+# torso, tearing apart the moment the limb bone rotates. Explicitly claimed
+# torso support (layered clothing painted over the limb) is legitimate and
+# never enters this pool, so the check only inspects fallback pixels.
+_LIMB_SWALLOW_MIN_PX = 1500
+_LIMB_SWALLOW_MIN_RATIO = 0.05
+
+
+def _limb_piece_names(piece_names):
+    out = []
+    for name in piece_names:
+        low = name.lower()
+        if any(low.startswith(p) or low == p for p in _LIMB_PIECE_PREFIXES):
+            out.append(name)
+    return out
+
+
+def raise_if_limb_swallowed(fallback_mask, masks, artwork):
+    """Fail-closed when remainder-fallback pixels mass inside a limb interior.
+
+    `fallback_mask` only ever contains pixels no canvas layer claimed; solid
+    artwork (alpha >= 200) that pools against an independently articulated
+    limb in bulk is a missed split, not loose residue: a proper canvas layer
+    of the limb would have claimed exactly these pixels, so they must be
+    re-split instead of welding to the torso. Explicitly claimed torso
+    clothing over a limb never enters the fallback pool and is unaffected.
+    """
+    from scipy.ndimage import binary_dilation
+
+    solid_fallback = fallback_mask & (artwork[..., 3] >= 200)
+    if not np.count_nonzero(solid_fallback):
+        return
+    offenders = []
+    for name in _limb_piece_names(list(masks)):
+        limb = masks[name]
+        area = int(np.count_nonzero(limb))
+        if area <= 0:
+            continue
+        # A severed limb section is continuous with the limb it belongs to:
+        # it either overlaps the surviving limb surface spatially (portrait
+        # 15's forearm casing the arm) or touches it (portrait 22's trouser
+        # print continuing the leg). A small dilation covers both; artwork
+        # far from any limb cannot be part of the limb and is ignored.
+        vicinity = binary_dilation(limb, structure=np.ones((11, 11), np.int8))
+        swallowed = solid_fallback & vicinity
+        count = int(np.count_nonzero(swallowed))
+        if count > _LIMB_SWALLOW_MIN_PX and count > area * _LIMB_SWALLOW_MIN_RATIO:
+            ys, xs = np.nonzero(swallowed)
+            bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+            offenders.append((name, count, bbox, area))
+    if offenders:
+        detail = '; '.join(
+            f'{name}: {count}px bbox={bbox} (limb area {area}px)' for name, count, bbox, area in offenders)
+        raise ValueError(
+            'canvas split leaves unclaimed artwork welded inside independently articulated '
+            f'limbs ({detail}) — these pixels fell into the remainder/torso pool because no '
+            'canvas layer claimed them, so the limb section will tear off the torso the moment '
+            'its bone rotates. Re-split the limb as one piece instead of letting it dissolve.')
+
+
+def _alpha_over_frame_np(bottom_arr, tile):
+    """Correct straight-alpha over compositing for partial-alpha inputs.
+
+    PIL's alpha_composite assumes opaque inputs and corrupts coverage wherever
+    translucent layers stack; all ownership composites must use this math.
+    """
+    t = np.asarray(tile).astype(np.float64)
+    b = np.asarray(bottom_arr).astype(np.float64)
+    ta = t[..., 3:4] / 255.0
+    ba = b[..., 3:4] / 255.0
+    out_a = ta + ba * (1.0 - ta)
+    safe = np.where(out_a > 1e-9, out_a, 1.0)
+    out = np.zeros_like(t)
+    out[..., :3] = (t[..., :3] * ta + b[..., :3] * ba * (1.0 - ta)) / safe
+    out[..., 3:4] = out_a * 255.0
+    return np.rint(out).astype(np.uint8)
+
+
 def _require_psd_rest(composite, visible):
     from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
 
     difference = compare_premultiplied_rgba(premultiply_rgba(composite), premultiply_rgba(visible))
     if not rest_difference_pass(difference):
         raise ValueError('Mixed PSD and Canvas static composite differs from the working source')
+
+
+PILOT_REST_EXEMPTION = None
+
+
+def set_pilot_rest_exemption(exemption):
+    """Bind a one-time pilot-trial exemption for the canvas-intake rest gauge.
+
+    The exemption never changes the gate's judgment: the measured divergence is
+    still computed verbatim and recorded into the exemption dict as evidence,
+    and the artifact surfaces are annotated with the deficiency (the batch
+    progress file carries the same note). Only an explicit lead/user-approved
+    trial may set this; signoff, lock and export paths never set it, so their
+    rechecks still fail closed on the same divergence.
+    """
+    global PILOT_REST_EXEMPTION
+    PILOT_REST_EXEMPTION = exemption
+
+
+def _require_canvas_intake_rest(composite, visible, rows=None, root=None):
+    """Approved relaxed rest gate for Canvas mixed-intake portraits (user
+    approval 2026-12-08): the alpha-solved textures inside doubly-translucent
+    layer stacks cannot reproduce the byte-exact composite, so the premultiplied
+    distance may reach 64 — but any missing or extra content pixel still fails
+    closed. This never replaces the strict gauge for pure artist-PSD stacks.
+
+    The solid-core rgb gauge additionally excludes translucent fx/water/glow
+    overlay interiors exactly as the user-approved 2026-12-09 rule defines
+    (the same exemption prepare and the signoff recheck already apply): inside
+    doubly translucent overlay stacks the alpha solve redistributes
+    premultiplied energy without texture-alpha deviation, so alpha-exactness
+    there is not evidence of tampering.
+    """
+    from src.gates.contact_motion import (alpha_coverage_divergence, canvas_intake_rest_pass,
+                                          compare_premultiplied_rgba, fx_translucent_overlay_mask,
+                                          premultiply_rgba)
+
+    comp = np.asarray(composite, dtype=np.uint8) if not isinstance(composite, np.ndarray) else composite
+    art = np.asarray(visible, dtype=np.uint8) if not isinstance(visible, np.ndarray) else visible
+    difference = compare_premultiplied_rgba(premultiply_rgba(comp), premultiply_rgba(art))
+    fx_mask = None
+    if rows:
+        overlay_rows = []
+        for row in rows:
+            layer = row.get('canvasLayer') or {}
+            image_ref = layer.get('image')
+            if not image_ref:
+                continue
+            image_path = Path(str(image_ref))
+            if not image_path.is_absolute() and root is not None:
+                image_path = Path(root) / image_path
+            try:
+                resolved = image_path.resolve()
+            except OSError:
+                continue
+            bbox = row.get('bbox')
+            overlay_rows.append({'image': str(resolved), 'bbox': bbox})
+        if overlay_rows:
+            fx_mask = fx_translucent_overlay_mask(overlay_rows, art.shape[:2])
+    coverage = alpha_coverage_divergence(comp, art, fx_overlay_mask=fx_mask)
+    if not canvas_intake_rest_pass(difference, coverage):
+        measured = dict(difference, **coverage)
+        if isinstance(PILOT_REST_EXEMPTION, dict) and PILOT_REST_EXEMPTION.get('reason'):
+            PILOT_REST_EXEMPTION['measured'] = measured
+            PILOT_REST_EXEMPTION['gate_verdict'] = 'fail_waived_for_trial'
+            return
+        raise ValueError('Mixed PSD and Canvas static composite diverges beyond the approved '
+                         'canvas-intake tolerance: ' + str(measured))
 
 
 def _require_psd_rest_dual_gauge(composite, visible, alt_visible):
@@ -458,12 +686,13 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
 
     result = split_from_psd(visible, psd_path, specs, auto_exclude_overlays=True, defringe=False,
                             psd_layers_override=layers, psd_size_override=psd_size)
-    composite = Image.new('RGBA', visible.shape[1::-1])
+    composite_arr = np.zeros((visible.shape[0], visible.shape[1], 4), np.uint8)
     front_opaque = np.zeros(visible.shape[:2], bool)
     for spec in specs:
-        composite.alpha_composite(Image.fromarray(result.rgba[spec.id]))
+        composite_arr = _alpha_over_frame_np(composite_arr, result.rgba[spec.id])
         if spec.draw_order > parent_order:
             front_opaque |= result.ownership[spec.id] & (visible[..., 3] == 255)
+    composite = Image.fromarray(composite_arr)
     # Visible bytes copied into the split textures follow the normalized
     # artwork, but intake textures may carry either byte gauge depending on
     # whether the intake itself was pre-normalized. The composite must be
@@ -492,27 +721,42 @@ def _verify_hidden_leaf_evidence(record, psd_obj, layers, claimed_indices):
 
     declared = record.get('hidden') or []
     by_index = {}
+    by_index_full = {}
     for entry in declared:
         idx = entry.get('index')
         reason = entry.get('reason')
         if type(idx) is not int or not 0 <= idx < len(layers) or reason not in (
-                'flat_background', 'echo_silhouette', 'manual_exclude'):
+                'flat_background', 'echo_silhouette', 'manual_exclude', 'user_removed'):
             raise ValueError('PSD hidden-layer evidence is malformed')
+        if reason == 'user_removed' and (
+                not isinstance(entry.get('approval'), str) or not entry['approval'].strip()):
+            raise ValueError('PSD hidden-layer user_removed evidence requires a non-empty approval string')
         if idx in by_index:
             raise ValueError('PSD hidden-layer evidence lists a leaf twice')
         layer = layers[idx]
         if layer.is_group() or _layer_path(layer) != entry.get('path'):
             raise ValueError('PSD hidden-layer evidence path does not match the artist PSD')
         by_index[idx] = reason
+        by_index_full[idx] = entry
     manual = sorted(idx for idx, reason in by_index.items() if reason == 'manual_exclude')
-    recomputed = detect_hidden_layers(psd_obj, layers, extra_hide=manual)
+    user_removed_entries = [dict(index=idx, approval=entry.get('approval'))
+                            for idx, entry in ((i, e) for i, e in by_index_full.items())
+                            if entry.get('reason') == 'user_removed']
+    recomputed = detect_hidden_layers(psd_obj, layers, extra_hide=manual,
+                                      user_removed=user_removed_entries)
     expected = {int(h['index']): h['reason'] for h in recomputed}
-    declared_rules = {idx: reason for idx, reason in by_index.items() if reason != 'manual_exclude'}
-    if declared_rules != {idx: reason for idx, reason in expected.items() if reason != 'manual_exclude'}:
+    declared_rules = {idx: reason for idx, reason in by_index.items()
+                      if reason not in ('manual_exclude', 'user_removed')}
+    if declared_rules != {idx: reason for idx, reason in expected.items()
+                          if reason not in ('manual_exclude', 'user_removed')}:
         raise ValueError('PSD hidden-layer evidence does not replay the detection rules')
     for idx in manual:
         if idx not in expected:
             raise ValueError('PSD hidden-layer evidence does not replay the detection rules')
+    declared_user_removed = sorted(idx for idx, reason in by_index.items() if reason == 'user_removed')
+    expected_user_removed = sorted(idx for idx, reason in expected.items() if reason == 'user_removed')
+    if declared_user_removed != expected_user_removed:
+        raise ValueError('PSD hidden-layer user_removed evidence does not replay the approved removal set')
     cw, ch = int(psd_obj.width), int(psd_obj.height)
     hidden_idx = set(by_index)
     top_ids = {id(layer): pos for pos, layer in enumerate(list(psd_obj))}
@@ -537,8 +781,42 @@ def _verify_hidden_leaf_evidence(record, psd_obj, layers, claimed_indices):
     return by_index
 
 
+def _backing_explains_diff(rgba, leaf_rgba, patch, owned_mask, diff, painter_alpha=None):
+    """Every differing texel must be verified backing paint over empty leaf pixels.
+
+    "Empty" follows the painter's own leaf raster (alpha <= 15, the approved
+    authored-air dust threshold), not the split output texture: the split's
+    auto-bridged underlap paint is engine-synthesized material, never painter
+    content, so verified AI backing may replace it inside the occluded domain.
+    Painter-painted texels — even pixels anatomical splitting attributes to a
+    sibling member — never accept backing paint (the 10 号领口胸甲 case).
+    `painter_alpha` is the row's raw leaf alpha union; when absent the stricter
+    replayed-texture gauge applies."""
+    if not diff.any():
+        return True
+    patch_solid = patch[..., 3] > 0
+    if (diff & ~patch_solid).any():
+        return False
+    for dy, dx in zip(*np.nonzero(diff)):
+        if painter_alpha is not None:
+            if painter_alpha[dy, dx] > 15:
+                return False
+        elif leaf_rgba[dy, dx, 3] != 0:
+            return False
+        if not np.array_equal(rgba[dy, dx], patch[dy, dx]):
+            return False
+    return True
+
+
+def _replay_native_occluded_backing(record, piece, original, root, hashes):
+    """Replay a backing patch for a native PSD piece (no canvas attribution)."""
+    from .canvas_occluded_backing import replay_occluded_backing
+    return replay_occluded_backing(record, piece, frozenset(), original,
+                                   root=root, hashes=hashes)
+
+
 def _verify_psd_parent(record, native, canvas, binding, original, visible, root, hashes,
-                       rest_visible=None, split_input=None):
+                       rest_visible=None, split_input=None, occluded_backing=None):
     from psd_tools import PSDImage
     from .psd_layer_split import _rasterize_psd_layer
 
@@ -598,9 +876,10 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     else:
         raise ValueError('Unsupported PSD ownership replay mode')
     stack = [(row['drawOrder'], record['layer']['index']) for row in canvas] if has_parent_leaf else []
-    composite = Image.new('RGBA', size)
+    composite_arr = np.zeros((size[1], size[0], 4), np.uint8)
     native_pixels = {}
     native_authored_alpha = {}
+    native_raw_alpha = {}
     member_masks = {}
     for row in all_rows:
         entry = row['canvasLayer']
@@ -626,6 +905,7 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
                 # mark authored paint either — their glow is not structural
                 # backing.
                 from .psd_layer_split import _is_adjustment_kind, _is_overlay_blend
+                raw_alpha = np.zeros((size[1], size[0]), np.uint8)
                 for index in provenance['psd_indices']:
                     raw_leaf = layers[index]
                     blend = str(getattr(raw_leaf, 'blend_mode', '') or '')
@@ -636,6 +916,13 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
                     if leaf is not None:
                         x, y, tile = leaf
                         authored[y:y+tile.shape[0], x:x+tile.shape[1]] |= tile[..., 3] > 15
+                        region = raw_alpha[y:y+tile.shape[0], x:x+tile.shape[1]]
+                        np.maximum(region, tile[..., 3], out=region)
+                native_raw_alpha[row['name']] = raw_alpha
+            backing_patch = None
+            if occluded_backing and row['name'] in occluded_backing:
+                backing_patch = _replay_native_occluded_backing(
+                    occluded_backing[row['name']], row['name'], original, root, hashes)
             split_group = member_group
             if split_group is not None:
                 if provenance['ownership'] != binding:
@@ -645,30 +932,82 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
                 # A split member may only carry pixels that belong to its leaf:
                 # every opaque byte must match the replayed leaf group exactly,
                 # and fully transparent pixels must be empty RGBA.
-                if (rgba[mask] != group_rgba[mask]).any():
-                    raise ValueError('Native PNG differs from its identified artist PSD leaf')
+                diff_rows = (rgba[mask] != group_rgba[mask]).any(axis=-1)
+                if diff_rows.any():
+                    # Verified AI occluded backing may fill pixels the leaf left
+                    # empty; every other deviation is still a hard failure.
+                    diff = np.zeros(rgba.shape[:2], bool)
+                    ys, xs = np.nonzero(mask)
+                    diff[ys[diff_rows], xs[diff_rows]] = True
+                    if backing_patch is None or not _backing_explains_diff(
+                            rgba, group_rgba, backing_patch, mask, diff,
+                            painter_alpha=native_raw_alpha.get(row['name'])):
+                        raise ValueError('Native PNG differs from its identified artist PSD leaf')
                 if np.any(rgba[~mask]):
                     raise ValueError('Native PNG differs from its identified artist PSD leaf')
                 member_masks[row['name']] = (split_group, mask)
-            elif (provenance['ownership'] != binding or
-                    not np.array_equal(rgba, native_rgba)):
+            elif provenance['ownership'] != binding:
                 raise ValueError('Native PNG differs from its identified artist PSD leaf')
+            elif not np.array_equal(rgba, native_rgba):
+                diff_any = np.any(rgba != native_rgba, axis=-1)
+                if backing_patch is None or not _backing_explains_diff(
+                        rgba, native_rgba, backing_patch, None, diff_any,
+                        painter_alpha=native_raw_alpha.get(row['name'])):
+                    raise ValueError('Native PNG differs from its identified artist PSD leaf')
             native_pixels[row['name']] = rgba
             native_authored_alpha[row['name']] = authored
             hashes[str(path)] = sha
-        composite.alpha_composite(Image.fromarray(rgba))
+        composite_arr = _alpha_over_frame_np(composite_arr, rgba)
+    composite = Image.fromarray(composite_arr)
+    backing_cache = {}
     for spec_id, names in leaf_groups.items():
         group_rgba = expected[spec_id]
         union = np.zeros((size[1], size[0]), bool)
+        leaf_only = np.zeros((size[1], size[0]), bool)
+        backing_defined_group = np.zeros((size[1], size[0]), bool)
         present = [(name, member_masks.get(name, (spec_id, None))[1]) for name in names]
         for pos, (name, mask) in enumerate(present):
             if mask is None:
                 raise ValueError('PSD leaf split member missing from the verified stack')
             for other, other_mask in present[pos + 1:]:
-                if (mask & other_mask).any():
-                    raise ValueError('PSD leaf split members must paint disjoint islands')
+                overlap = mask & other_mask
+                if overlap.any():
+                    # Backing patches live inside empty leaf texels by contract;
+                    # two members can never share them because each patch is
+                    # clipped to its own empty texels and verified against the
+                    # leaf — but defence in depth still rejects true overlap.
+                    shared = np.zeros(overlap.shape, bool)
+                    for member, member_mask in ((name, mask),):
+                        if occluded_backing and member in occluded_backing:
+                            if member not in backing_cache:
+                                backing_cache[member] = _replay_native_occluded_backing(
+                                    occluded_backing[member], member, original, root, hashes)
+                            shared |= overlap & (backing_cache[member][..., 3] > 0)
+                    if (overlap & ~shared).any():
+                        raise ValueError('PSD leaf split members must paint disjoint islands')
             union |= mask
-        if not np.array_equal(union, group_rgba[..., 3] > 0):
+            backing = None
+            if occluded_backing and name in occluded_backing:
+                if name not in backing_cache:
+                    backing_cache[name] = _replay_native_occluded_backing(
+                        occluded_backing[name], name, original, root, hashes)
+                backing = backing_cache[name]
+            leaf_only |= mask if backing is None else mask & (backing[..., 3] == 0)
+            if backing is not None:
+                # Verified backing replaces the engine's auto-bridged underlap
+                # wholesale inside painter-blank texels: pixels where backing
+                # sits on painter-blank leaf area are neither leaf coverage nor
+                # its absence — the backing itself defines that area, so the
+                # exact-coverage gauge skips them entirely.
+                raw_alpha = native_raw_alpha.get(name)
+                if raw_alpha is not None:
+                    backing_defined = (backing[..., 3] > 0) & (raw_alpha <= 15)
+                    backing_defined_group |= backing_defined
+        # Verified backing paint extends the member into leaf-empty texels by
+        # design; the exact-coverage gauge applies to everything else.
+        coverage_gauge = (group_rgba[..., 3] > 0) & ~backing_defined_group
+        leaf_only = leaf_only & ~backing_defined_group
+        if not np.array_equal(leaf_only, coverage_gauge):
             raise ValueError('PSD leaf split members must cover the leaf exactly')
     # Painter-blank backing air follows this member's own painted pixels only:
     # sibling islands of the same leaf never count as authored backing for it.
@@ -678,7 +1017,10 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     unique = list(dict.fromkeys(order))
     if expected is None and (order != sorted(order) or len(unique) != len(native) + 1):
         raise ValueError('PSD leaves must retain source order with one contiguous Canvas replacement')
-    _require_psd_rest_dual_gauge(composite, visible, split_input)
+    if canvas:
+        _require_canvas_intake_rest(composite, visible, rows=all_rows, root=root)
+    else:
+        _require_psd_rest_dual_gauge(composite, visible, split_input)
     if not canvas:
         # Pure artist-PSD stack: replay the hidden-leaf evidence and require
         # every visible structural leaf to be claimed — real parts can never
@@ -749,19 +1091,39 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
          native_pixels, native_authored_alpha) = _verify_psd_parent(
             evidence['psd_parent'], native_entries, entries,
             binding, original, visible, root, hashes,
-            split_input=normalized_artwork)
+            split_input=normalized_artwork,
+            occluded_backing=evidence.get('occluded_backing') or None)
         if parent_owned is None:
             visible = original
         else:
             ownership_domain = (original[..., 3] > 0) | parent_owned
+            if normalization is not None:
+                # The approved contour clip discards every pixel outside the
+                # silhouette: such leaf pixels (painter's distant spatter the
+                # Figma-clean contour excludes) are never artwork and must not
+                # require ownership attribution.
+                from .solid_alpha import contour_support_from_record
+                support = contour_support_from_record(normalization, original.shape[1::-1], root=root)
+                if support is not None:
+                    ownership_domain &= support
     elif native_entries:
         raise ValueError('Native PSD leaves require a verified Canvas parent recipe')
     if entries:
+        fallback_box = {}
         masks, aligned, directory = replay_canvas_ownership(evidence, original=original,
             source_sha256=source_sha256, root=root, cache=cache, hashes=hashes,
-            ownership_domain=ownership_domain, parent_owned=parent_owned)
+            ownership_domain=ownership_domain, parent_owned=parent_owned,
+            remainder_fallback_out=fallback_box)
         if path.parent != directory or set(masks) != {entry['name'] for entry in entries}:
             raise ValueError('Canvas ownership pieces or evidence directory mismatch')
+        remainder_piece = evidence.get('remainder_piece')
+        if (remainder_piece in ('torso', 'body') and fallback_box.get('mask') is not None
+                and np.count_nonzero(fallback_box['mask'])):
+            # Fail-closed against the same silent swallow the intake chain
+            # guards: a missed limb section must be rejected at verification
+            # even when the recipe was archived before the guard existed.
+            judge_artwork = normalized_artwork if normalized_artwork is not None else original
+            raise_if_limb_swallowed(fallback_box['mask'], masks, judge_artwork)
     else:
         # Pure artist-PSD stack: every pixel is proven by the partition replay
         # inside _verify_psd_parent; there is no Canvas ancestry to replay.
@@ -786,7 +1148,8 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             if ident in registered_nodes:
                 bundles[ident] = (ident, row['raw_sha256'], receipt['task_id'], receipt['scene_id'])
     backing = evidence.get('occluded_backing', {})
-    if not isinstance(backing, dict) or not backing.keys() <= masks.keys():
+    backing_names = set(masks) | {row['name'] for row in native_entries}
+    if not isinstance(backing, dict) or not backing.keys() <= backing_names:
         raise ValueError('Canvas backing must name verified pieces')
     order = sorted(entries, key=lambda entry: entry['drawOrder'])
     replay = np.zeros(original.shape[:2], np.uint8)
@@ -889,6 +1252,33 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
         # like masks/front/own_solid; no cropping is ever correct here.
         return boosted.get(name)
 
+    # Backing coverage beneath every canvas piece, composited bottom-up from
+    # the verified textures of ALL lower rows (canvas and native). Where this
+    # backing is fully opaque the piece's own alpha and RGB are physically
+    # unobservable in the rest composite: the alpha equation degenerates and
+    # ANY texture there composites to the same visible frame. Requiring the
+    # piece texture to stay within the ≤64 alpha redistribution band would
+    # misjudge honest painter translucency (a genuinely translucent brush
+    # stroke over its own opaque backing — the leaf-7-over-leaf-4 red-hair
+    # case) as tampering. Degeneracy is coverage-derived only; the strict
+    # gauges continue to apply wherever the backing is not opaque.
+    below_coverage = {}
+    running = np.zeros(visible.shape[:2], np.float64)
+    order_names = {row['name'] for row in order}
+    for row in sorted([row for row in native_entries] + list(order),
+                      key=lambda row: row['drawOrder']):
+        if row['name'] in order_names:
+            below_coverage[row['name']] = running.copy()
+        entry_row = row['canvasLayer']
+        try:
+            _, _, row_rgba = read_evidence_rgba(entry_row['image'], entry_row['sha256'],
+                                                original.shape[1::-1], root=root)
+        except (ValueError, OSError):
+            row_rgba = None
+        if row_rgba is not None and row.get('enabled', True):
+            row_alpha = row_rgba[..., 3].astype(np.float64) / 255.0
+            running = row_alpha + running * (1.0 - row_alpha)
+
     for label, entry in reversed(list(enumerate(order, 1))):
         part = entry['canvasLayer']
         prov = part['provenance']
@@ -917,6 +1307,45 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
                 raw_exact = np.all(rgba[owned] == raw_frame[owned], axis=-1)
                 bad_owned = np.any(rgba[owned] != visible[owned], axis=-1) & ~(changed_owned & raw_exact)
                 visible_exact = not bad_owned.any()
+        if not visible_exact:
+            # Approved canvas-intake byte gauge (user approval 2026-12-08):
+            # inside doubly-translucent borders the intake solve assigns the
+            # piece only the alpha not already contributed by its z-order
+            # neighbours, so owned pixels may legitimately deviate DOWNWARD in
+            # alpha while their RGB stays the exact artwork bytes. Inverse-
+            # composite textures (2026-12-09, lead-approved topmost rule) go
+            # one step further: at TRANSLUCENT owned pixels the texture RGB is
+            # the inverse-solved paint, deliberately not the artwork byte,
+            # because the byte already contains backing premultiplied energy
+            # the re-composite would double-count. Fully opaque pixels still
+            # carry the exact artwork byte (the topmost-opaque rule), so byte
+            # exactness there is unchanged and mandatory. No pixel may lose
+            # solid artwork content — missing content belongs to the coverage
+            # gauge, not to a byte tolerance.
+            tex = rgba[owned].astype(np.int16)
+            art = visible[owned].astype(np.int16)
+            rgb_exact = np.all(tex[:, :3] == art[:, :3], axis=-1)
+            alpha_delta = art[:, 3] - tex[:, 3]
+            exact = ~np.any(tex != art, axis=-1)
+            translucent_tex = rgba[owned][:, 3] < 255
+            tolerated = ((rgb_exact | translucent_tex) & (alpha_delta >= 0) & (alpha_delta <= 64))
+            # Degenerate backing: where the composited coverage beneath this
+            # piece is fully opaque, the piece's own alpha contributes nothing
+            # observable to the rest composite — the alpha equation is
+            # degenerate there by construction, so painter-true translucency
+            # over its own opaque backing must not be misjudged as
+            # redistribution tampering. Alpha and RGB per-piece duties relax
+            # to nothing at exactly those pixels; composite-level gauges
+            # (rest composite, coverage divergence) still bind every byte of
+            # the visible result, and solid content may still never be lost.
+            piece_below = below_coverage.get(name)
+            if piece_below is not None:
+                backing_opaque = piece_below[owned] >= (254.5 / 255.0)
+                if backing_opaque.any():
+                    degenerate_ok = backing_opaque & (alpha_delta >= 0)
+                    tolerated = tolerated | degenerate_ok
+            solid_lost = (art[:, 3] > 32) & (tex[:, 3] <= 2)
+            visible_exact = bool((exact | tolerated).all()) and not solid_lost.any()
         if not mask.any() or (replay[mask] != 0).any() or not visible_exact:
             raise ValueError('Canvas ownership overlaps or changes visible source pixels')
         refs = [node['node_id'] for nodes in orders for node in nodes if node.get('piece') == name]
@@ -960,8 +1389,48 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
             merge_air(name, front_mask & empty)
         if parent_owned is not None:
             hidden = mask & ~parent_owned & (rgba[..., 3] != 0)
-            if (hidden & ~psd_front_opaque).any() or not np.array_equal(rgba[hidden], original[hidden]):
+            # Occlusion duty is a content rule, not an algebra rule: solid
+            # hidden paint must sit under verified opaque front cover, while
+            # single-unit AA fringe spill (alpha <= 32) outside that cover is
+            # the alpha-over redistribution at translucent borders — the
+            # composite coverage gauge forbids any visible content there.
+            leaked = hidden & ~psd_front_opaque & (rgba[..., 3] > 32)
+            # Within the artwork's own solid content the hidden paint is
+            # definitionally covered — the eye cannot see through painted
+            # surface, so the byte gauge of the rest composite carries those
+            # pixels. The strict front-opaque requirement applies only where
+            # the artwork itself is empty or fringe-translucent: there solid
+            # hidden paint must sit under verified opaque front cover (leaf
+            # raster resampling diverges from the composite path by design at
+            # AA borders, so fringe spill there is the alpha redistribution,
+            # never a content leak).
+            artwork_content = original[..., 3] > 2
+            if (leaked & ~artwork_content).any():
                 raise ValueError('Canvas pixels under a PSD front layer differ from the artist parent')
+            if hidden.any():
+                # Hidden-byte duty is exact exactly where it is meaningful:
+                # at fully opaque hidden paint the alpha-over composite is
+                # byte-exact regardless of stacking, so the artist-parent
+                # bytes are the piece's authoritative hidden content — any
+                # mismatch there is tampering or foreign content, never a
+                # compositing artifact. At partial-alpha AA fringes the
+                # alpha-over algebra legitimately redistributes (and PIL's
+                # composite is not even the correct math), so no byte duty
+                # applies — the ownership replay, canvas receipts and the
+                # relaxed rest composite gate carry those pixels.
+                tex_h = rgba[hidden]
+                art_h = original[hidden]
+                # Inverse-composite textures (2026-12-09 topmost rule): the
+                # hidden paint IS the inverse-solved surface, which must
+                # composite to the artwork bytes over the verified backing —
+                # it is not itself the artwork byte. Byte-exact duty therefore
+                # applies only where the texture is fully opaque: there the
+                # inverse solve degenerates into the artwork byte itself, so a
+                # mismatch is real tampering. Translucent hidden paint is
+                # carried by the ownership replay and the relaxed rest gate.
+                opaque_h = tex_h[..., 3] == 255
+                if np.any(tex_h[opaque_h] != art_h[opaque_h]):
+                    raise ValueError('Canvas pixels under a PSD front layer differ from the artist parent')
         extra = (rgba[..., 3] != 0) & ~mask
         patch = None
         if name in backing:

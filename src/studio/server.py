@@ -1616,7 +1616,7 @@ class StudioJobManager:
                 self._verify_tweak_binding(job, tweak_binding)
                 if self._motion_floor_required(job_id) != motion_floor_required:
                     raise InvalidJobStateError('任务的动作验收范围已变化，请重新生成。', 409)
-                from src.pipeline.character_motion_defaults import store_character_motion_defaults
+                from src.studio.character_motion_defaults import store_character_motion_defaults
                 parts_json = Path(diagnostics['parts_dir']) / 'parts.json'
                 if parts_json.is_file():
                     store_character_motion_defaults(

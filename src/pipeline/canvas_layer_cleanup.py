@@ -832,7 +832,8 @@ def read_preview_material(parts_dir, *, evidence_root):
         raise InvalidMaterialSourceError('分层来源清单无效，或原图、贴图摘要缺失。') from exc
 
 
-def check_material_source_policy(parts_entries, source_sha256, *, original=None, visible_source=None, evidence_root=None):
+def check_material_source_policy(parts_entries, source_sha256, *, original=None, visible_source=None,
+                                 evidence_root=None, normalization=None):
     from .canvas_layer_parts import validate_material_provenance, verify_canvas_intake
 
     canvas_layers, psd_layers, sibling_transfer_layers, local_layers, invalid = [], [], [], [], []
@@ -901,7 +902,8 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
                 raise ValueError('Canvas attribution must verify the complete material')
             verify_canvas_ownership(attributed, source_sha256=source_sha256, original=original,
                                     visible_source=visible_source,
-                                    root=evidence_root, cache=cache, hashes=evidence, native_entries=native)
+                                    root=evidence_root, cache=cache, hashes=evidence, native_entries=native,
+                                    normalization=normalization)
         except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError,
                 Image.DecompressionBombError, np.linalg.LinAlgError):
             invalid.extend(part['name'] for part in attributed + native)
@@ -920,7 +922,8 @@ def check_material_source_policy(parts_entries, source_sha256, *, original=None,
 def _checked_material_source(parts, original, root):
     raw = read_canvas_source(parts, root, raw=True) if 'solidAlphaNormalization' in parts else original
     policy = check_material_source_policy(parts['parts'], parts['originalSourceSHA256'],
-                                         original=raw, visible_source=original, evidence_root=root)
+                                         original=raw, visible_source=original, evidence_root=root,
+                                         normalization=parts.get('solidAlphaNormalization'))
     if not policy['passed']:
         raise InvalidMaterialSourceError('分层来源或原图、贴图摘要不符：' + '、'.join(policy['invalid_layers']))
     return policy

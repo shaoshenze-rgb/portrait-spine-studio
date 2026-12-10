@@ -304,3 +304,157 @@ class ProducerValidationTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AirborneHipPivotTest(unittest.TestCase):
+    """Airborne rigid lower-body pivot snaps inside the mask's upper hip band —
+    never the feet (22nd portrait regression: ankle pivot flung the hips)."""
+
+    def _workspace(self, pose_type, leg_rows):
+        from PIL import Image
+        import numpy as np
+        tmp = tempfile.TemporaryDirectory(dir=ROOT / '.studio-work')
+        run = Path(tmp.name)
+        frame = np.zeros((64, 64, 4), np.uint8)
+        # torso block top rows, legs column hip y=8..14 down to foot y=56
+        frame[2:8, 20:44] = (200, 120, 90, 255)
+        Image.fromarray(frame).save(run / 'psd-foreground.png')
+        legs_img = np.zeros((64, 64, 4), np.uint8)
+        for y0, y1 in leg_rows:
+            legs_img[y0:y1, 28:36] = (90, 120, 200, 255)
+        Image.fromarray(legs_img).save(run / 'legs.png')
+        rows = [
+            {'name': 'body', 'drawOrder': 0,
+             'canvasLayer': {'image': str((run / 'psd-foreground.png').resolve()),
+                             'sha256': 'x' * 64, 'provenance': {'operation': 'test'}}},
+            {'name': 'legs', 'drawOrder': 1,
+             'canvasLayer': {'image': str((run / 'legs.png').resolve()),
+                             'sha256': 'y' * 64, 'provenance': {'operation': 'test'}}},
+        ]
+        (run / 'candidate-parts.json').write_text(json.dumps(rows))
+        bind = {'pose_type': pose_type,
+                'modules': [
+                    {'id': 'torso', 'role': 'torso', 'kind': 'rigid', 'parent': None,
+                     'motion': 'breath', 'anchors': [[32, 5]], 'pieces': ['body']},
+                    {'id': 'legs', 'role': 'lower_body', 'kind': 'rigid', 'parent': 'torso',
+                     'motion': 'sway', 'anchors': [[32, 50]], 'pieces': ['legs']},
+                ]}
+        (run / 'bind.json').write_text(json.dumps(bind))
+        return tmp, run
+
+    def _run_bind(self, run):
+        from unittest import mock
+        sys.path.insert(0, str(ROOT))
+        import scripts.zero_canvas_bind as binder
+
+        def patched(manifest, dest, **kwargs):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            (Path(dest) / 'parts.json').write_text('{}')
+            return {'source': manifest['source_image']}
+        with mock.patch.object(binder, 'materialize_canvas_layer_parts', patched):
+            argv = sys.argv
+            try:
+                sys.argv = ['zero_canvas_bind.py', str(run), str(run / 'bind.json')]
+                binder.main()
+            finally:
+                sys.argv = argv
+        return json.loads((run / 'joint-intake' / 'plan.json').read_text())
+
+    def test_airborne_pivot_snaps_into_hip_band(self):
+        tmp, run = self._workspace('airborne', [(8, 58)])
+        with tmp:
+            plan = self._run_bind(run)
+            legs = next(m for m in plan['modules'] if m['id'] == 'legs')
+            # mask vertical extent is y 8..57; upper-45% hip band ends at y=30.
+            pivot_y = legs['pivot'][1] * 64
+            self.assertLessEqual(pivot_y, 30.5,
+                                 'airborne legs pivot must stay in the hip band, got y=%.1f' % pivot_y)
+
+    def test_grounded_pivot_may_snap_near_feet(self):
+        tmp, run = self._workspace('grounded', [(8, 58)])
+        with tmp:
+            plan = self._run_bind(run)
+            legs = next(m for m in plan['modules'] if m['id'] == 'legs')
+            pivot_y = legs['pivot'][1] * 64
+            self.assertGreater(pivot_y, 30.5,
+                               'grounded legs keep the nearest-anchor snap, got y=%.1f' % pivot_y)
+
+    def test_airborne_pivot_crosses_mask_gap_to_hip_cluster(self):
+        # Legs mask has a hip cluster (y 8..19) and a separate foot cluster
+        # (y 40..57); the anchor sits next to the foot cluster. The airborne
+        # snap must still reach across the gap into the hip band.
+        tmp, run = self._workspace('airborne', [(8, 20), (40, 58)])
+        with tmp:
+            plan = self._run_bind(run)
+            legs = next(m for m in plan['modules'] if m['id'] == 'legs')
+            pivot_y = legs['pivot'][1] * 64
+            self.assertLessEqual(pivot_y, 19.5,
+                                 'pivot must snap to the hip cluster, got y=%.1f' % pivot_y)
+import unittest
+
+import numpy as np
+
+from scripts.zero_canvas_bind import validate_effect_piece_attachments
+
+
+class EffectAttachmentGuardTests(unittest.TestCase):
+    """Guardrail 3 (2026-12-10): limb-attached effects must ride limb bones."""
+
+    def _specs(self):
+        # (role, kind, parent, motion, anchors, scale, pieces)
+        return {
+            'torso': ('torso', 'rigid', None, 'breath', [(0, 0)], 1.0, ['torso']),
+            'arm_r': ('arm', 'rigid', 'torso', 'sway', [(0, 0)], 1.0, ['arm_r']),
+            'fx_fire': ('effect_group', 'static', 'torso', 'static', [(0, 0)], 1.0, ['fx_flame']),
+        }
+
+    def _frame(self, h=200, w=200):
+        types = {k: np.zeros((h, w), np.uint8) for k in ('torso', 'arm_r', 'fx_fire')}
+        types['torso'][40:140, 60:120] = 1
+        types['arm_r'][20:80, 120:170] = 1
+        return types
+
+    def test_whole_piece_on_limb_under_torso_rejected(self):
+        types = self._frame()
+        alpha = np.zeros((200, 200), np.uint8)
+        alpha[25:75, 125:165] = 1  # glow wrapped around the arm only
+        with self.assertRaises(ValueError) as ctx:
+            validate_effect_piece_attachments({'fx_flame': alpha}, types, self._specs())
+        self.assertIn('fx_flame', str(ctx.exception))
+
+    def test_same_piece_riding_limb_passes(self):
+        types = self._frame()
+        alpha = np.zeros((200, 200), np.uint8)
+        alpha[25:75, 125:165] = 1
+        specs = self._specs()
+        specs['fx_fire'] = ('effect_group', 'rigid', 'arm_r', 'sway', [(0, 0)], 1.0, ['fx_flame'])
+        validate_effect_piece_attachments({'fx_flame': alpha}, types, specs)
+
+    def test_cross_body_layer_with_limb_island_rejected(self):
+        types = self._frame()
+        alpha = np.zeros((200, 200), np.uint8)
+        alpha[20:80, 120:168] = 1        # limb island (~80% inside dilated arm)
+        alpha[50:110, 60:100] = 1        # torso island stays part of the layer
+        with self.assertRaises(ValueError) as ctx:
+            validate_effect_piece_attachments({'fx_flame': alpha}, types, self._specs())
+        self.assertIn('连通域', str(ctx.exception))
+
+    def test_ambient_scatter_passes(self):
+        types = self._frame()
+        alpha = np.zeros((200, 200), np.uint8)
+        # sparse embers over the whole frame: no host reaches 70%
+        rng = np.random.default_rng(7)
+        xs = rng.integers(0, 200, 4000)
+        ys = rng.integers(0, 200, 4000)
+        alpha[ys, xs] = 1
+        validate_effect_piece_attachments({'fx_flame': alpha}, types, self._specs())
+
+    def test_non_fx_piece_never_checked(self):
+        types = self._frame()
+        alpha = np.zeros((200, 200), np.uint8)
+        alpha[25:75, 125:165] = 1
+        specs = self._specs()
+        specs['torso'] = ('torso', 'rigid', None, 'breath', [(0, 0)], 1.0, ['torso', 'cape_sash'])
+        validate_effect_piece_attachments({'cape_sash': alpha}, types, specs)
+
+

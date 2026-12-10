@@ -178,6 +178,45 @@ class FrameSequence:
 
 def _motion_default_root(explicit):
     return Path(explicit) if explicit else None
+def _refresh_published_preview_evidence(out, diagnostics):
+    """Recompute evidence digests after publish-time path rewrites.
+
+    Four evidence files are JSON payloads that may contain absolute paths:
+    the plan, the final parts manifest, the rig spec and the rig build report.
+    Rewriting those paths necessarily changes their bytes, so a publish that
+    only rewrote paths would leave motion_evidence_sha256 pointing at the
+    pre-rename staging bytes. This helper re-digests exactly the files the
+    renderer bound at generation time and atomically rewrites diagnostics in
+    the final output. Binary evidence (frames, contact sheets, previews) is
+    path-independent and is not rehashed or rewritten.
+    """
+    from src.pipeline.safe_fs import atomic_write_json
+    import hashlib
+
+    out = Path(out).resolve()
+    diagnostics_path = out / 'preview-diagnostics.json'
+    if not diagnostics_path.is_file():
+        return {}
+    stored = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+    evidence = dict(stored.get('motion_evidence_sha256') or {})
+    if not stored.get('parts_dir'):
+        return evidence
+    parts_dir = Path(stored['parts_dir']).resolve()
+    try:
+        parts_dir.relative_to(out)
+    except ValueError as exc:
+        raise RuntimeError('published parts_dir escapes the preview output: {}'.format(parts_dir)) from exc
+    rig_dir = out / 'rig'
+    candidates = {'plan': out / 'motion-plan.json', 'parts': parts_dir / 'parts.json',
+                  'spec': out / 'rig-spec/rig-spec.json', 'build': rig_dir / 'rig-build-report.json'}
+    for name, file in candidates.items():
+        if file.is_file():
+            evidence[name] = hashlib.sha256(file.read_bytes()).hexdigest()
+    stored['motion_evidence_sha256'] = evidence
+    atomic_write_json(diagnostics_path, stored, within=out)
+    if isinstance(diagnostics, dict):
+        diagnostics['motion_evidence_sha256'] = dict(evidence)
+    return evidence
 
 
 def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
@@ -190,7 +229,7 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     rename. A failed attempt is quarantined and never reaches the output path;
     direct API callers and both CLIs share exactly this guarantee."""
     if review_policy == P4_REVIEW_POLICY and not _staged:
-        from src.pipeline.safe_fs import atomic_write_json, make_staging_dir
+        from src.pipeline.safe_fs import atomic_write_json, make_staging_dir, rewrite_absolute_path_prefixes
         from src.gates.p4_batch import is_p4_review_character, p4_hard_gates_pass, verify_p4_material
 
         parts_dir_check = Path(parts_dir).resolve()
@@ -232,7 +271,29 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                               within=staging)
             quarantine()
             raise failure
+        # Publish in one rename; the target was verified absent above, so a
+        # pre-planted dangling symlink can never be followed. The rename is
+        # atomic for the directory itself, but every JSON payload rendered
+        # inside staging still records the pre-rename absolute location. A
+        # published preview must be self-locating: rewrite those exact path
+        # prefixes atomically before exposing the artifact as production, so
+        # signoff re-checks can find the layered material instead of a
+        # vanished .preview-staging-* directory.
         os.replace(staging, out)
+        rewrite_report = rewrite_absolute_path_prefixes(out, staging, out, within=out.parent)
+        if rewrite_report['remaining']:
+            raise RuntimeError('published preview still references staging paths: {}'.format(
+                rewrite_report['remaining']))
+        serialized = json.dumps(diagnostics)
+        path_spellings = []
+        for pair in ((str(staging), str(out)),
+                     (os.path.realpath(str(staging)), os.path.realpath(str(out)))):
+            if pair[0] != pair[1] and pair not in path_spellings:
+                path_spellings.append(pair)
+        for old_path, new_path in path_spellings:
+            serialized = serialized.replace(old_path, new_path)
+        diagnostics = json.loads(serialized)
+        _refresh_published_preview_evidence(out, diagnostics)
         return diagnostics
     return _run_preview_impl(parts_dir, plan_path, out_dir, evidence_root=evidence_root,
                              character=character, preset=preset, fps=fps, gain=gain, cleanup=cleanup,
@@ -278,7 +339,7 @@ def _run_preview_impl(parts_dir, plan_path, out_dir, *, evidence_root=None,
         raise ValueError('Use a new output directory; existing previews are preserved')
     plan = json.loads(plan_path.read_text(encoding='utf-8'))
     source_parts_dir = parts_dir
-    from src.pipeline.character_motion_defaults import merge_saved_motion_tweaks
+    from src.studio.character_motion_defaults import merge_saved_motion_tweaks
     from src.pipeline.module_rig import canvas_motion_policy
     tweaks = merge_saved_motion_tweaks(parts_dir, plan, tweaks, _motion_default_root(motion_defaults_dir),
                                        character=character)
@@ -356,11 +417,14 @@ def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, s
     renderer = SpineRenderer(rig)
     travel = measure_slot_travel(renderer.sk, spec['duration'], spec['fps'])
     folder = out / 'contour-backing'
+    contract_modules = (spec.get('moduleContract') or {}).get('modules')
     contacts = measure_contact_travel(renderer.sk, (renderer.origin_x, renderer.origin_y),
                                       spec['duration'], spec['fps'], parts_dir, travel,
-                                      evidence_root=root, source_parts_dir=source_parts_dir)
+                                      evidence_root=root, source_parts_dir=source_parts_dir,
+                                      contract_modules=contract_modules)
     parts, report = prepare_contour_backing(parts_dir, travel, folder, evidence_root=root,
-                                           contact_travel=contacts, source_parts_dir=source_parts_dir)
+                                           contact_travel=contacts, source_parts_dir=source_parts_dir,
+                                           contract_modules=contract_modules)
     report['slot_travel_px'] = travel
     if report['needs_review']:
         folder.mkdir(parents=True, exist_ok=True)
@@ -517,6 +581,13 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     if 'solidAlphaNormalization' in material:
         from src.pipeline.canvas_layer_cleanup import read_canvas_source
         source = Image.fromarray(read_canvas_source(material, evidence_root))
+    elif any(((part.get('canvasLayer') or {}).get('provenance') or {}).get('operation')
+             == 'canvas-source-attribution' for part in material.get('parts') or []):
+        # Canvas mixed intakes are owned and validated against the normalized
+        # artwork bytes; the raw PSD composite holds pre-normalization alpha
+        # the solve deliberately redistributes, so it is not a valid gauge here.
+        from src.pipeline.canvas_layer_cleanup import read_canvas_source
+        source = Image.fromarray(read_canvas_source(material, evidence_root))
     else:
         source = Image.open(material.get('originalSource', material['source'])).convert('RGBA')
     panels = [('Original', over_bg(_pm(source), (130, 130, 130)))]
@@ -533,6 +604,22 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     with Image.open(material['source']) as setup:
         reference = _pm(setup.convert('RGBA'))
     original_pm = _pm(source)
+    # Canvas mixed-intake materials carry alpha-solved textures whose rest
+    # composite cannot reproduce the artwork byte-exactly inside translucent
+    # layer stacks. The approved relaxed gate (user approval 2026-12-08)
+    # forgives premultiplied residuals up to 64 while any missing or extra
+    # content pixel still fails; pure artist-PSD materials keep byte-exactness.
+    pieces_for_provenance = material.get('pieces') or []
+    canvas_intake_material = any(
+        (piece.get('provenance') or {}).get('operation') == 'canvas-source-attribution'
+        for piece in pieces_for_provenance)
+    if not canvas_intake_material:
+        canvas_intake_material = any(
+            ((part.get('canvasLayer') or {}).get('provenance') or {}).get('operation')
+            == 'canvas-source-attribution'
+            for part in material.get('parts') or [])
+    source_arr = np.asarray(source)
+    reference_arr = np.asarray(Image.open(material['source']).convert('RGBA'))
     paths = [out/'rig'/'rig-build-report.json', out/'rig'/f'{character}.spine.json', html,
              out/f'{character}-preview-dark.mp4', out/f'{character}-preview-light.mp4']
     paths += list((out/'rig'/'images').glob('*.png'))
@@ -561,6 +648,7 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         'rest_composite_diff': _diff(frame_zero, reference),
         'original_material_composite_diff': _diff(reference, original_pm),
         'original_rest_composite_diff': _diff(frame_zero, original_pm),
+        'canvas_intake_material': canvas_intake_material,
         'setup_pose_composite_diff': _diff(renderer.frame(None), reference),
         'placement_warnings': rig_spec.get('placementWarnings', []),
         'advisory_notes': rig_spec.get('moduleContract', {}).get('advisoryNotes', {}),

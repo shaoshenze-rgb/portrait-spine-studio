@@ -213,6 +213,7 @@ def _validate_rig_mask_placement(
     body_h: float,
     hidden_joint_support: Optional[dict] = None,
     hidden_attachment_support: Optional[dict] = None,
+    pose_type: Optional[str] = None,
 ) -> None:
     tol = _placement_tol(body_h)
     soft_tol = 2
@@ -233,6 +234,27 @@ def _validate_rig_mask_placement(
                 "模块 %s 的 pivot 落在可见掩码外 %.4fpx（像素坐标 [%.2f, %.2f]），容差 %dpx。"
                 % (mid, true_d, x, y, tol)
             )
+        # Airborne lower-body pivot guardrail (22nd portrait regression
+        # 2026-12-10): legs that hang free rotate around the hip junction —
+        # never around the feet. A pivot snapped into the bottom half of the
+        # leg mask pins the ankles in mid-air and flings the hips with growing
+        # amplitude. Grounded legs are anchored at the feet on purpose and are
+        # not affected by this check.
+        if (pose_type == 'airborne'
+                and module.get("role") in ("lower_body", "leg", "upper_leg")
+                and module.get("motion_type") != "static"
+                and module.get("parent") in ("torso", "body", "pelvis")):
+            ys_mask = np.nonzero(mask.any(axis=1))[0]
+            if ys_mask.size:
+                y_span_min, y_span_max = float(ys_mask.min()), float(ys_mask.max())
+                y_midline = y_span_min + (y_span_max - y_span_min) * 0.5
+                if y > y_midline:
+                    raise VisionReviewRequired(
+                        "凌空姿态的下肢模块 %s 的 pivot（像素 y=%.1f）落在腿部可见掩码下半段"
+                        "（掩码纵向 [%.0f..%.0f]，中线 %.1f）——旋转轴必须在胯部交界侧，"
+                        "不能落在脚踝区，否则放大摆幅会变成脚钉在空中、胯部甩动。"
+                        % (mid, y, y_span_min, y_span_max, y_midline)
+                    )
         if module.get("motion_type") == "soft":
             for idx, pt in enumerate(module.get("centerline") or []):
                 cx, cy = px_point(pt, "模块 %s 的 centerline[%s]" % (mid, idx))
@@ -485,7 +507,8 @@ def build_module_specs(image_path: Union[str, Path], *, character: str,
         hidden_joint_support[conn['id']]=validate_hidden_joint_region(
             mod_masks[conn['a']],targets,point(conn['point']),source_alpha)
     _validate_rig_mask_placement(modules, contract.get("connections") or [], mod_masks, w, h, body_h,
-                                 hidden_joint_support=hidden_joint_support)
+                                 hidden_joint_support=hidden_joint_support,
+                                 pose_type=contract.get("pose_type"))
     bones = [{"name":"root", "parent":None, "pos":[w/2.0,float(h)], "role":"root"}]
     chains, skin, parts, projection_modules, ik, centerline_warnings = {}, {}, [], [], [], []
     chain_pts_px = {}
@@ -931,13 +954,13 @@ def canvas_motion_policy(plan, tweaks=None):
                 raise ValueError('部件摆幅必须在 0%–150% 之间。')
         elif 'motion_scale' in change:
             value = change['motion_scale']
-            if type(value) not in (float, int) or not 0 <= value <= 1.5:
-                raise ValueError('motion_scale必须在0..1.5。')
-            value = min(1.5, value / defaults[module_id]) if defaults[module_id] else 0.
+            if type(value) not in (float, int) or not 0 <= value <= 2.0:
+                raise ValueError('motion_scale必须在0..2.0。')
+            value = min(2.0, value / defaults[module_id]) if defaults[module_id] else 0.
         else:
             continue
         requested[module_id] = value
-    return requested, {mid: min(1.5, ratio * overall) for mid, ratio in requested.items()}
+    return requested, {mid: min(2.0, ratio * overall) for mid, ratio in requested.items()}
 
 
 def articulated_grounded_hosts(contract, *, pose_type):
@@ -1130,12 +1153,26 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
                 chain_k2, chain_k4 = 0.24, 0.10
                 chain_delay = 0.26
             links = list(m.get("softBones") or [])
-            if locked:
+            if links and not locked:
+                # Chain-rigged soft cloth: the whole-body sway must originate
+                # from the bend chain, not from a rigid rotation of the module
+                # bone. A rigid frame rotation shears the cloth against the body
+                # at contact/overlap zones and tears transparent cracks along
+                # seams (the contact strip is friction-locked to the body in
+                # reality). The module bone stays still; its sway amplitude is
+                # folded into the root chain link instead so total liveliness
+                # is preserved.
+                pass
+            elif locked:
                 motion[bn] = {"rotate": terms((sign * amp, 3, lag))}
             else:
                 motion[bn] = {"rotate": terms((sign * k3, 3, lag), (k2_sign * k2amp, 2, lag + 0.16))}
             for i, soft_bone in enumerate(links):
                 link_amp = soft_bend_deg_for_link(i, locked_root=locked, scale=scale)
+                if i == 0 and not locked:
+                    # Fold the suppressed module-level sway into the root link so
+                    # the cloth keeps its overall swing without rigid shear.
+                    link_amp = min(link_amp + amp * 0.45, 6.0)
                 delay = chain_delay + 0.02 * (i % 2)
                 link_lag = lag + delay * (i + 1)
                 if locked and i == 0:
@@ -1154,11 +1191,11 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
     canvas_ratios = rig.get('canvas_motion_ratios', {})
     for m in modules:
         factor = float(m.get('motion_scale', 1.0))
-        if not math.isfinite(factor) or not 0 <= factor <= 1.5:
-            raise VisionReviewRequired('motion_scale必须在0..1.5。')
+        if not math.isfinite(factor) or not 0 <= factor <= 2.0:
+            raise VisionReviewRequired('motion_scale必须在0..2.0。')
         final = canvas_ratios.get(m['id'], 1.)
-        if not math.isfinite(final) or not 0 <= final <= 1.5:
-            raise VisionReviewRequired('Canvas生效摆幅必须在0..1.5倍默认动作。')
+        if not math.isfinite(final) or not 0 <= final <= 2.0:
+            raise VisionReviewRequired('Canvas生效摆幅必须在0..2.0倍默认动作。')
         for bone in [m['bone']] + list(m.get('softBones') or []):
             for key, values in motion.get(bone, {}).items():
                 motion[bone][key] = [(a*factor*final, harmonic, phase) for a,harmonic,phase in values]

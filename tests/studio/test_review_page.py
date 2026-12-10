@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.canvas_to_spine import run_preview
-from src.pipeline.character_motion_defaults import merge_saved_motion_tweaks
+from src.studio.character_motion_defaults import merge_saved_motion_tweaks
 from src.studio.review_job import register_review_production
 from src.studio.server import StudioJobManager
 from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures

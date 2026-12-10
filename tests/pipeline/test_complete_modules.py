@@ -616,7 +616,10 @@ class TestCompleteModules(unittest.TestCase):
             return next(a for a,k,_ in motion[name]['rotate'] if k==harmonic)
         self.assertLess(amp('module_larm',3)*amp('module_rarm',3),0)
         self.assertLess(amp('module_lleg',3)*amp('module_rleg',3),0)
-        self.assertLess(amp('module_lrib',3)*amp('module_rrib',3),0)
+        # chain-rigged soft cloth carries whole-body sway in the root chain
+        # link instead of a rigid module-bone rotation (rigid shear tears
+        # transparent cracks at body-contact seams); left/right oppose at the link
+        self.assertLess(amp('bend_lrib1',3)*amp('bend_rrib1',3),0)
         self.assertLess(amp('module_head',2)*amp('module_torso',2),0)
         self.assertEqual({k for a,k,_ in motion['module_torso']['ty']},{2,3})
         self.assertEqual({k for a,k,_ in motion['bend_lrib1']['rotate']},{2,3,4})
@@ -628,6 +631,86 @@ class TestCompleteModules(unittest.TestCase):
                 if not spec: continue
                 self.assertAlmostEqual(harmonic(spec,0.0,8.0),0.0,places=9,msg=name+' '+key)
                 self.assertAlmostEqual(harmonic(spec,8.0,8.0),0.0,places=9,msg=name+' '+key)
+
+    def test_disabled_rear_never_pins_cloth_weights(self):
+        """Disabled rigid rear pieces render no slot; their stale masks must
+        not pin the overlap-pinning weight field of live soft cloth (the
+        review-time cleanup disables pieces but keeps their pixels). Compares
+        vertex weights against a no-rear baseline: an enabled rear must shift
+        mid-band cloth vertices onto the parent driver bone, a disabled rear
+        must leave them bit-identical to baseline."""
+        import json as _json
+        def mod(mid, role, profile, shape, parent, pivot, extra=None):
+            item={'id':mid,'bone':'module_'+mid,'role':role,'motionProfile':profile,'motion':'required',
+                  'shape':shape,'parent':parent,'pivot':pivot,'pieces':['piece_'+mid]}
+            if extra: item.update(extra)
+            return item
+
+        def cloth_weights_for(rear_pixels, rear_enabled, tag):
+            w,h=200,200
+            d=self.d/f'pin-{tag}'
+            parts_dir=d/'parts';parts_dir.mkdir(parents=True)
+            # long 2-link chain along x: 20..180 at y=100. Cloth covers
+            # rows 60..140 across x 20..180; rear band covers rows 80..120,
+            # x 110..170 — deep inside the cloth, far from the chain root,
+            # so baseline anchor weight there is low and pinning is measurable.
+            cloth=np.zeros((h,w,4),np.uint8);cloth[60:140,20:180]=[120,80,200,255]
+            rear=np.zeros((h,w,4),np.uint8)
+            if rear_pixels:
+                rear[80:120,110:170]=[40,40,50,255]
+            Image.fromarray(cloth,"RGBA").save(parts_dir/'piece_cape.png')
+            Image.fromarray(rear,"RGBA").save(parts_dir/'piece_torso.png')
+            parts=[
+                {'name':'piece_torso','image':'piece_torso.png','bbox':[0,0,w,h],'drawOrder':0,'enabled':rear_enabled,
+                 'moduleId':'torso','kind':'rigid','pivot':[100.0,140.0]},
+                {'name':'piece_cape','image':'piece_cape.png','bbox':[0,0,w,h],'drawOrder':1,'enabled':True,
+                 'moduleId':'cape','kind':'soft','pivot':[20.0,100.0]},
+            ]
+            (parts_dir/'parts.json').write_text(_json.dumps({'canvas':[w,h],'parts':parts}))
+            modules=[
+                mod('torso','torso','breath','rigid',None,[100.0,140.0]),
+                mod('cape','cape','soft_bend','soft','torso',[20.0,100.0],
+                    {'centerline':[[20.0,100.0],[180.0,100.0]],'softBones':['bend_cape1']}),
+            ]
+            bones=[{'name':'root','parent':None,'pos':[100.0,180.0],'role':'root'},
+                   {'name':'module_torso','parent':'root','pos':[100.0,140.0],'role':'torso'},
+                   {'name':'module_cape','parent':'module_torso','pos':[20.0,100.0],'role':'cape'},
+                   {'name':'bend_cape1','parent':'module_cape','pos':[100.0,100.0],'role':'bend'}]
+            chains={'bend_cape':{'parent':'module_cape','count':1,'pts':[[20.0,100.0],[180.0,100.0]]}}
+            skin={'piece_torso':{'type':'region','bone':'module_torso','module_id':'torso'},
+                  'piece_cape':{'type':'mesh','recipe':'chain','chain':'bend_cape','module_id':'cape'}}
+            rs={'duration':8.0,'fps':30,'body_height_px':160.0,'bones':bones,'ik':[],
+                'skin':skin,'chains':chains,'origin':[w/2,h],
+                'moduleContract':{'sourceVersion':2,'modules':modules}}
+            build_rig(parts_dir, rs, d/'rig')
+            spine=_json.loads(list((d/'rig').glob('*.spine.json'))[0].read_text())
+            att=spine['skins'][0]['attachments']['piece_cape']['piece_cape']
+            verts=att['vertices']
+            bone_names=[b['name'] for b in spine['bones']]
+            pos=0; anchor=[]; uvs=att['uvs']
+            vi=0
+            while pos < len(verts):
+                nb=int(verts[pos]);pos+=1
+                aw=0.0
+                for k in range(nb):
+                    bi=int(verts[pos]);wt=verts[pos+3];pos+=4
+                    if bone_names[bi]=='module_cape': aw=wt
+                anchor.append((round(float(uvs[vi*2]),3), round(float(uvs[vi*2+1]),3), aw))
+                vi+=1
+            return anchor
+
+        # Baseline: no rear pixels at all (rear disabled and empty).
+        base = cloth_weights_for(False, False, 'base')
+        # Rear painted but disabled: must be identical to baseline.
+        disabled = cloth_weights_for(True, False, 'off')
+        self.assertEqual(disabled, base,
+                         'disabled rear must leave cloth weights identical to the no-rear baseline')
+        # Rear painted and enabled: mid-band vertices must move onto the
+        # parent driver bone (pinning active).
+        enabled = cloth_weights_for(True, True, 'on')
+        diffs = [abs(e[2]-b[2]) for e,b in zip(enabled, base)]
+        self.assertGreater(max(diffs), 0.3,
+                           'enabled rear overlapping the cloth must pin mid-band vertices')
 
     def test_auto_seam_underlap_requires_topological_link(self):
         """Unconnected layer crossings (e.g. weapon over cloth) must not get

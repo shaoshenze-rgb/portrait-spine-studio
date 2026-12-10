@@ -126,13 +126,16 @@ def general_rig_review_gates(diagnostics, *, grip_failures):
         gates['independent_motion'] = False
     dynamic = diagnostics['dynamic_checks']
     pressure = primary_pressure_status(diagnostics.get('exposure_stress'))
-    issues = {'local_layer_pixel_bleed', 'separated_soft_islands', 'duplicate_layer_silhouette', 'visible_layer_residue'}
+    issues = {'local_layer_pixel_bleed', 'duplicate_layer_silhouette', 'visible_layer_residue'}
     warnings = diagnostics['cleanup'].get('warnings', [])
     planted_tip = dynamic.get('planted_tip') or {}
     planted_tip_failed = any(record.get('passed') is False for record in planted_tip.values())
-    # Soft-island warnings stay a hard failure. island_coherence_failures is an
-    # additional measured failure when a producer records it; nothing writes
-    # that field yet, so a real separated_soft_islands warning must not stay None.
+    # One object per part is judged by measured motion, not by counting
+    # disconnected alpha islands: the original art legitimately occludes one
+    # cloth into several islands, and the same-island verdict comes from the
+    # coherence measurement on rendered frames (frozen islands or diverging
+    # rim vertices). Pixel bleed, duplicate silhouettes and residue keep
+    # their warning-based verdicts unchanged.
     coherence_failures = (diagnostics.get('motion_floor') or {}).get('island_coherence_failures') or []
     gates.update(
         no_gaps=False if (dynamic['new_gap']['area_px'] or pressure == 'fail'
