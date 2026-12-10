@@ -34,7 +34,11 @@ def replay_occluded_backing(record, piece, references, original, *, root, hashes
             or receipt['input_node_id'] == receipt['node_id']):
         raise ValueError('Invalid Canvas backing receipt')
     parents = receipt['parents']
-    if not parents or any(len(parent) != 3 or (*parent, receipt['canvas_scene']) not in references for parent in parents):
+    if not isinstance(parents, list):
+        raise ValueError('Canvas backing parent does not match verified attribution')
+    if parents and any(len(parent) != 3 or (*parent, receipt['canvas_scene']) not in references for parent in parents):
+        raise ValueError('Canvas backing parent does not match verified attribution')
+    if not parents and references:
         raise ValueError('Canvas backing parent does not match verified attribution')
     if any(parent[0] in (receipt['input_node_id'], receipt['node_id']) for parent in parents):
         raise ValueError('Canvas backing receipt reuses a parent node')

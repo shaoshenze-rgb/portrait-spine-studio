@@ -6,7 +6,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from src.pipeline.safe_fs import atomic_write_bytes, atomic_write_json, make_staging_dir, open_lock_file
+from src.pipeline.safe_fs import (atomic_write_bytes, atomic_write_json, make_staging_dir,
+                                    open_lock_file, rewrite_absolute_path_prefixes)
 
 
 class SafeFsTest(unittest.TestCase):
@@ -101,6 +102,40 @@ class SafeFsTest(unittest.TestCase):
             else:
                 active -= 1
         self.assertEqual(len(order), 8)
+
+
+    def test_publish_path_rewrite_preserves_everything_except_exact_prefix(self):
+        staging = self.root / '.preview-staging-abc123'
+        nested = staging / 'rig-spec'
+        nested.mkdir(parents=True)
+        target = nested / 'rig-spec.json'
+        original = ('{"partsDir":"%s/contour-backing/material",\n'
+                    ' "visibleMasks":["%s/contour-backing/rig-spec/a.png"],\n'
+                    ' "note":"do not touch relative .preview-staging-abc123 text"}\n') % (staging, staging)
+        target.write_text(original)
+        (staging / 'unrelated.bin').write_bytes(b'\x00binary')
+        final = self.root / 'production'
+        staging.rename(final)
+        report = rewrite_absolute_path_prefixes(final, staging, final, within=self.root)
+        self.assertEqual(report['rewritten'], 1)
+        self.assertEqual(report['remaining'], 0)
+        rewritten = (final / 'rig-spec' / 'rig-spec.json').read_text()
+        self.assertNotIn(str(staging), rewritten)
+        self.assertIn(str(final / 'contour-backing' / 'material'), rewritten)
+        # The exact byte-level guarantee: replacing the old prefix with the
+        # new prefix in the original bytes yields the final file byte-for-byte.
+        expected = original.replace(str(staging), str(final))
+        self.assertEqual(rewritten, expected)
+        self.assertEqual((final / 'unrelated.bin').read_bytes(), b'\x00binary')
+
+    def test_publish_path_rewrite_refuses_symlink_json(self):
+        final = self.root / 'production'
+        final.mkdir()
+        outside = self.tmp / 'outside.json'
+        outside.write_text('{}')
+        (final / 'parts.json').symlink_to(outside)
+        with self.assertRaises(ValueError):
+            rewrite_absolute_path_prefixes(final, self.root / '.preview-staging-x', final, within=self.root)
 
     def test_atomic_write_bytes_content(self):
         target = self.root / 'blob.bin'

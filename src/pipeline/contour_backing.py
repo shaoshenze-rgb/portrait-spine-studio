@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
+from scipy.ndimage import distance_transform_edt
 
 from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
 from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
@@ -240,9 +241,12 @@ def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *
         for name, slot in slots.items():
             tracks[name].append(skeleton.attachment_vertices(slot)[0] - rest[name][0])
     alphas = {}
+    textures = {}
     for part in parts:
         with Image.open(part['canvasLayer']['image']) as image:
-            alphas[part['name']] = np.array(image.getchannel('A'))
+            rgba = np.asarray(image.convert('RGBA'), dtype=np.uint8)
+            textures[part['name']] = rgba
+            alphas[part['name']] = rgba[..., 3]
     pairs = {}
     for i, rear in enumerate(parts):
         name = rear['name']
@@ -264,6 +268,14 @@ def measure_contact_travel(skeleton, origin, duration, fps, parts_dir, travel, *
             donors = alphas[name][box] == 255
             front_alpha = _exclude_reviewed_air(alphas[other][box], reviewed_air.get(name), box)
             targets = (front_alpha == 255) & (alphas[name][box] == 0)
+            if not targets.any() and rear.get('kind') == 'rigid' and front.get('kind') == 'soft':
+                rear_tex = textures[name][box]
+                front_tex = textures[other][box].copy()
+                front_tex[..., 3] = front_alpha
+                flush_targets, flush_metrics = flush_seam_target(
+                    rear_tex, front_tex, reach, band_px=ANTIALIAS_PX + 4)
+                if flush_metrics is not None and flush_targets.any():
+                    targets = flush_targets
             if not donors.any() or not targets.any():
                 continue
             distance, indices = distance_transform_edt(~donors, return_indices=True)
@@ -317,6 +329,86 @@ def _pca_span(pixel_mask):
     major = float((centered @ eigenvectors[:, -1]).max() - (centered @ eigenvectors[:, -1]).min())
     minor = float((centered @ eigenvectors[:, 0]).max() - (centered @ eigenvectors[:, 0]).min())
     return major, minor
+
+
+def flush_seam_continuity(rear_rgba, front_rgba, *, band_px=6):
+    """Measure whether a rear/front flush boundary looks like continuous material.
+
+    Anatomy partitioning of one fused painted strand creates a mathematically
+    flush boundary: the front edge stops exactly where the rear begins. A
+    legitimate adjacent-object boundary can look the same geometrically, so
+    geometry alone is not enough. This metric samples opaque edge pixels on
+    both sides of the shared boundary and compares nearest paired colours.
+    Continuous hair/cloth keeps a small colour delta across the cut; separate
+    armour/cloth/object boundaries usually do not. Returns a dict with the
+    sampled boundary pixel count and mean/median colour delta, or None when
+    no measurable flush boundary exists."""
+    rear_a = rear_rgba[..., 3]
+    front_a = front_rgba[..., 3]
+    rear_opaque = rear_a >= 240
+    front_opaque = front_a >= 240
+    rear_edge = (rear_opaque
+                 & cv2.dilate(front_opaque.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1).astype(bool))
+    front_edge = (front_opaque
+                  & cv2.dilate(rear_opaque.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1).astype(bool))
+    if int(rear_edge.sum()) < 24 or int(front_edge.sum()) < 24:
+        return None
+    # Use true boundary-edge masks directly. Interior-depth bands would pull
+    # deep shading gradients into the metric and reject genuinely continuous
+    # strands; the continuity question is only about what touches the seam.
+    rear_band = rear_edge
+    front_band = front_edge
+    rear_pts = np.column_stack(np.nonzero(rear_band))  # y,x
+    front_distance, indices = distance_transform_edt(~front_band, return_indices=True)
+    fy = indices[0][rear_pts[:, 0], rear_pts[:, 1]]
+    fx = indices[1][rear_pts[:, 0], rear_pts[:, 1]]
+    nearest_distance = front_distance[rear_pts[:, 0], rear_pts[:, 1]]
+    valid = nearest_distance <= float(band_px + 2)
+    if int(valid.sum()) < 24:
+        return None
+    rp = rear_pts[valid]
+    ry, rx = rp[:, 0], rp[:, 1]
+    fy, fx = fy[valid], fx[valid]
+    rear_rgb = rear_rgba[ry, rx, :3].astype(np.float64)
+    front_rgb = front_rgba[fy, fx, :3].astype(np.float64)
+    delta = np.linalg.norm(rear_rgb - front_rgb, axis=1)
+    return {'boundary_px': int(valid.sum()),
+            'mean_delta': float(delta.mean()),
+            'median_delta': float(np.median(delta)),
+            'p90_delta': float(np.percentile(delta, 90))}
+
+
+def flush_seam_target(rear_rgba, front_rgba, width, *, band_px=6, max_delta=42.0, max_p90=72.0):
+    """Backing target for an anatomy-flush continuous seam.
+
+    Returns (target_mask, metrics). Unlike ordinary overlap backing, the
+    target is generated from cloth/front opaque pixels that currently cover
+    empty rear space even when that coverage area is small or nonexistent at
+    rest: the flush boundary is detected, then the target is grown from that
+    boundary into the front side. The continuity gate is deliberately strict:
+    separate object boundaries fail closed and receive no synthetic backing."""
+    if rear_rgba.ndim != 3 or front_rgba.ndim != 3 or rear_rgba.shape != front_rgba.shape:
+        raise ValueError('flush seam target requires same-shape RGBA arrays')
+    h, w = rear_rgba.shape[:2]
+    metrics = flush_seam_continuity(rear_rgba, front_rgba, band_px=band_px)
+    if metrics is None or metrics['median_delta'] > max_delta or metrics['p90_delta'] > max_p90:
+        return np.zeros((h, w), dtype=bool), metrics
+    rear_empty = rear_rgba[..., 3] == 0
+    front_opaque = front_rgba[..., 3] == 255
+    rear_opaque = rear_rgba[..., 3] >= 240
+    boundary = rear_opaque & cv2.dilate(front_opaque.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1).astype(bool)
+    if not boundary.any():
+        return np.zeros((h, w), dtype=bool), metrics
+    dilate_iterations = max(1, int(math.ceil(width)))
+    contact_air = rear_empty & front_opaque & cv2.dilate(
+        boundary.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=dilate_iterations).astype(bool)
+    if not contact_air.any():
+        return np.zeros((h, w), dtype=bool), metrics
+    # Bound the fill to the measured relative-travel band from the rear edge,
+    # not to the whole cloth silhouette.
+    distance = cv2.distanceTransform((~rear_opaque).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    target = contact_air & (distance <= float(width))
+    return target, metrics
 
 
 def extend_under_contour(rear, front_alpha, width, *, outline_inset_px=2):
@@ -714,7 +806,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
         manifest['per_character_override'] = material['per_character_override']
     parts = sorted(material['parts'], key=lambda part: part['drawOrder'])
     parents = module_parent_map(parts, contract_modules)
-    patches, needs_review = [], []
+    patches, needs_review, backing_todo = [], [], []
     for i, rear in enumerate(parts):
         name = rear['name']
         layer = rear['canvasLayer']
@@ -748,9 +840,20 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                     continue
                 box = x0, y0, x1, y1
                 with Image.open(front['canvasLayer']['image']) as front_image:
-                    alpha = np.asarray(front_image.crop(box).convert('RGBA'))[..., 3]
+                    front_rgba = np.asarray(front_image.crop(box).convert('RGBA'), dtype=np.uint8).copy()
+                alpha = front_rgba[..., 3]
                 alpha = _exclude_reviewed_air(alpha, reviewed_air.get(name), np.s_[y0:y1, x0:x1])
+                front_rgba[..., 3] = alpha
                 region = np.array(original.crop(box))
+                flush_metrics = None
+                flush_targets = None
+                if front.get('kind') == 'soft' and rear.get('kind') == 'rigid':
+                    # Anatomy-flush continuous seams produce little or no
+                    # rest overlap. Validate them by colour continuity across
+                    # the boundary; this adds backing only where the cut runs
+                    # through one continuous strand, never between separate objects.
+                    flush_targets, flush_metrics = flush_seam_target(
+                        region, front_rgba, width, band_px=ANTIALIAS_PX + 4)
                 if width > limit:
                     donors = region[..., 3] == 255
                     target = (region[..., 3] == 0) & (alpha == 255)
@@ -774,18 +877,59 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                         # needs_review either way.
                         pass
                     else:
+                        backing_todo.append({'rear': name, 'front': front_name,
+                                             'travel_px': float(relative), 'width_px': int(width),
+                                             'reason': 'seam_width_exceeds_local_flushing_limit',
+                                             'contact_bbox': [int(v) for v in box], **contact})
                         continue
-                patch = extend_under_contour(region, alpha, width)
+                patch_kind = 'overlap'
+                patch_metrics = None
+                if flush_targets is not None and flush_targets.any():
+                    # Flush anatomy seams have no rest air mouth, so the
+                    # overlap-oriented donor qualification rejects them even
+                    # when the continuity test has already proved that the cut
+                    # crosses one continuous painted strand. Fill them directly
+                    # from the nearest source-only opaque rear donor; rest-visible
+                    # and existing rear pixels remain immutable below. When the
+                    # continuity gate fires it replaces the geometric overlap
+                    # target outright: otherwise a mathematically flush cut
+                    # would back the entire cloth silhouette instead of just
+                    # the measured seam band.
+                    donors = region[..., 3] >= 240
+                    if donors.any():
+                        donor_distance, indices = distance_transform_edt(~donors, return_indices=True)
+                        patch = flush_targets & (donor_distance <= float(width))
+                        patch_kind = 'flush_continuous_seam'
+                        patch_metrics = flush_metrics
+                    else:
+                        patch = np.zeros(region.shape[:2], dtype=bool)
+                else:
+                    patch = extend_under_contour(region, alpha, width)
                 if not patch.any():
                     continue
                 updated = np.array(texture.crop(box))
+                wanted = patch
                 patch &= updated[..., 3] == 0
                 if patch.any():
-                    updated[patch] = region[patch]
+                    donors = region[..., 3] >= 240
+                    donor_distance, indices = distance_transform_edt(~donors, return_indices=True)
+                    py, px = np.nonzero(patch)
+                    dy = indices[0][py, px]
+                    dx = indices[1][py, px]
+                    fill = region[dy, dx].copy()
+                    updated[patch] = fill
                     texture.paste(Image.fromarray(updated), box[:2])
                     changed = True
-                    patches.append({'front': front_name, 'rear': name, 'width_px': width,
-                                    'pixels': int(patch.sum()), **contact})
+                    row = {'front': front_name, 'rear': name, 'width_px': width,
+                           'pixels': int(patch.sum()), 'backing_kind': patch_kind, **contact}
+                    if patch_metrics is not None:
+                        row['continuity'] = patch_metrics
+                    patches.append(row)
+                elif wanted.any() and not (region[..., 3] >= 240).any():
+                    backing_todo.append({'rear': name, 'front': front_name,
+                                         'travel_px': float(relative), 'width_px': int(width),
+                                         'reason': 'no_opaque_donor_pixels_for_local_flushing',
+                                         'contact_bbox': [int(v) for v in box], **contact})
             if changed:
                 assets = out / 'layers'
                 assets.mkdir(parents=True, exist_ok=True)
@@ -801,7 +945,8 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
             'effect_mode': rear.get('effect_mode', 'keep'),
             'enabled': rear.get('enabled', True), 'image': path, 'sha256': digest, 'provenance': provenance,
         })
-    report = {'patches': patches, 'needs_review': needs_review, 'limit_px': limit}
+    report = {'patches': patches, 'needs_review': needs_review, 'limit_px': limit,
+              'backing_todo': backing_todo}
     if not patches:
         return parts_dir, report
     destination = out / 'material'

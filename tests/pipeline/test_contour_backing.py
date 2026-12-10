@@ -104,6 +104,71 @@ class AdaptiveBackingLimitTests(unittest.TestCase):
         self.assertEqual(wide['needs_review'][0]['required_width_px'], 51)
 
 
+
+
+class FlushContinuousSeamBackingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT / '.studio-work', prefix='flush-backing-test-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def materialize(self, rear_rgb=(120, 32, 28), front_rgb=(124, 35, 30), tag='continuous'):
+        size = (180, 120)
+        width, height = size
+        source = self.root / f'source-{tag}.png'
+        rgba = np.zeros((height, width, 4), np.uint8)
+        rgba[:, :] = [0, 0, 0, 0]
+        rgba[:, 10:90] = [*rear_rgb, 255]
+        rgba[:, 90:170] = [*front_rgb, 255]
+        Image.fromarray(rgba).save(source)
+        manifest = {'version': 1, 'material_mode': 'canvas_layers', 'source_image': str(source),
+                    'source_sha256': sha(source), 'image_size': list(size), 'pieces': []}
+        rear = np.zeros((height, width, 4), np.uint8)
+        rear[:, 10:90] = [*rear_rgb, 255]
+        front = np.zeros((height, width, 4), np.uint8)
+        front[:, 90:170] = [*front_rgb, 255]
+        rows = [
+            ('body_core', rear, 'rigid', 0, None),
+            ('hair_mass', front, 'soft', 1, 'body_core'),
+        ]
+        for name, arr, kind, order, parent in rows:
+            path = self.root / f'{name}-{tag}.png'
+            Image.fromarray(arr).save(path)
+            manifest['pieces'].append({'id': name, 'module_id': name, 'kind': kind,
+                'parent': parent, 'pivot': [90, 60], 'draw_order': order,
+                'image': str(path), 'sha256': sha(path),
+                'provenance': {'operation': 'local-direct-split',
+                    'local_derivation': {'method': 'test_fixture', 'source_sha256': sha(source)},
+                    'source_asset_sha256': sha(source), 'result_asset_sha256': sha(path),
+                    'transform': [[1, 0, 0], [0, 1, 0]]}})
+        parts = self.root / f'parts-{tag}'
+        materialize_canvas_layer_parts(manifest, parts, evidence_root=self.root)
+        return parts
+
+    def test_continuous_flush_seam_generates_hidden_backing_without_rest_delta(self):
+        parts = self.materialize()
+        revised, report = prepare_contour_backing(
+            parts, {'hair_mass': 18.0, 'body_core': 0.0}, self.root / 'contoured',
+            evidence_root=self.root)
+        flush = [row for row in report['patches'] if row.get('backing_kind') == 'flush_continuous_seam']
+        self.assertTrue(flush, report)
+        self.assertEqual(flush[0]['front'], 'hair_mass')
+        self.assertEqual(flush[0]['rear'], 'body_core')
+        self.assertLess(flush[0]['continuity']['median_delta'], 42.0)
+        self.assertEqual(report['material_delta']['maxRGBA'], 0)
+        material = json.loads((revised / 'parts.json').read_text())
+        body = next(row for row in material['parts'] if row['name'] == 'body_core')
+        img = np.asarray(Image.open(body['canvasLayer']['image']).convert('RGBA'))
+        self.assertGreater(int(((img[..., 3] > 0) & (np.indices(img.shape[:2])[1] >= 90)).sum()), 0)
+
+    def test_discontinuous_object_boundary_never_generates_flush_backing(self):
+        parts = self.materialize(rear_rgb=(20, 30, 120), front_rgb=(210, 200, 190), tag='discrete')
+        _, report = prepare_contour_backing(
+            parts, {'hair_mass': 18.0, 'body_core': 0.0}, self.root / 'contoured-discrete',
+            evidence_root=self.root)
+        self.assertFalse([row for row in report['patches'] if row.get('backing_kind') == 'flush_continuous_seam'])
+
+
 if __name__ == '__main__':
     unittest.main()
 

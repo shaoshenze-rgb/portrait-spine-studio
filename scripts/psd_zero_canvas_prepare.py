@@ -53,12 +53,19 @@ def main():
                         help='optional explicit output working-frame scale (rarely needed; the default '
                              'even frame cap is correct in almost every case). Does NOT describe anatomy '
                              'polygon coordinates — those follow the spec top-level polygon_scale')
+    parser.add_argument('--canvas-leaf', type=int, default=None,
+                        help='PSD leaf index of the fused leaf to split with the Canvas AI; '
+                             'the spec part owning exactly this leaf becomes the canvas intake')
+    parser.add_argument('--canvas-import', type=Path, default=None,
+                        help='canvas_handoff import-layers output directory for the verified '
+                             'Canvas split of --canvas-leaf; omit to prepare the intake crop only')
     args = parser.parse_args()
     if args.long_edge > MAX_EDGE_PX:
         parser.error(f'--long-edge must be <= {MAX_EDGE_PX}px (SKILL hard limit)')
 
     report = prepare_zero_canvas(args.psd, args.spec, args.out_dir,
-                                 long_edge=args.long_edge, extra_hide=args.hide, scale=args.scale)
+                                 long_edge=args.long_edge, extra_hide=args.hide, scale=args.scale,
+                                 canvas_leaf=args.canvas_leaf, canvas_import=args.canvas_import)
     summary = {
         'work_size': report['work_size'],
         'hidden_layers': report['hidden_layers'],

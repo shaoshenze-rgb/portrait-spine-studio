@@ -63,7 +63,17 @@ def main(argv=None) -> int:
     review.add_argument('--observations-file', required=True, type=Path, help='五项视觉观察状态与具体依据的 JSON')
     review.add_argument('--full-loop-observed', action='store_true')
     review.add_argument('--original-and-modules-viewed', action='store_true')
+    refresh = sub.add_parser('refresh-diagnostics',
+                             help='只重算已发布预览的诊断，不重新渲染或生成新输出')
+    refresh.add_argument('--job', action='append', default=[], help='Studio job id；可重复传入多个')
+    refresh.add_argument('--production', action='append', type=Path, default=[],
+                         help='直接刷新一个已发布 production 目录；可重复传入多个')
+    refresh.add_argument('--work-dir', type=Path, default=Path('.studio-work'),
+                         help='Studio job 根目录；默认 .studio-work')
+    refresh.add_argument('--check', action='store_true', help='只计算不落盘')
     args = parser.parse_args(argv)
+    if args.command == 'refresh-diagnostics':
+        return refresh_diagnostics_command(args)
     url = urllib.parse.urlsplit(args.base_url)
     if (url.scheme != 'http' or url.hostname not in ('127.0.0.1', 'localhost')
             or url.username or url.password or url.path not in ('', '/') or url.query or url.fragment):
@@ -136,6 +146,88 @@ def main(argv=None) -> int:
     except (OSError, ValueError, urllib.error.URLError) as exc:
         print(json.dumps({'ok': False, 'message': str(exc), 'submitted_again': False}, ensure_ascii=False, indent=2))
         return 1
+
+
+def _refresh_targets(args):
+    work_dir = args.work_dir.resolve()
+    targets = []
+    for job in args.job:
+        job_dir = (work_dir / job).resolve()
+        try:
+            job_dir.relative_to(work_dir)
+        except ValueError as exc:
+            raise ValueError('--job 越过 Studio 工作目录') from exc
+        meta_path = job_dir / 'job-state.json'
+        if not meta_path.is_file():
+            raise ValueError('找不到任务元数据：' + str(meta_path))
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        canvas_output = Path(str(meta.get('canvas_output') or ''))
+        if not canvas_output.is_dir():
+            raise ValueError('任务没有已发布预览目录：' + job)
+        targets.append({'kind': 'job', 'id': job, 'job_dir': job_dir, 'canvas_output': canvas_output})
+    for production in args.production:
+        out = production.resolve()
+        if not out.is_dir():
+            raise ValueError('找不到 production 目录：' + str(production))
+        targets.append({'kind': 'production', 'id': out.name, 'canvas_output': out})
+    if not targets:
+        raise ValueError('refresh-diagnostics 需要至少一个 --job 或 --production')
+    return targets
+
+
+def refresh_diagnostics_command(args) -> int:
+    """Refresh published preview diagnostics without creating new output."""
+    from src.pipeline.safe_fs import atomic_write_json
+    from src.studio.signoff_recheck import refresh_preview_diagnostics
+
+    rows = []
+    failed = False
+    try:
+        targets = _refresh_targets(args)
+    except ValueError as exc:
+        print(json.dumps({'ok': False, 'message': str(exc), 'submitted_again': False}, ensure_ascii=False, indent=2))
+        return 1
+    for target in targets:
+        out = target['canvas_output']
+        before_path = out / 'preview-diagnostics.json'
+        before = json.loads(before_path.read_text(encoding='utf-8')) if before_path.is_file() else {}
+        before_gates = before.get('review_gates')
+        before_general = before.get('general_rig_gates')
+        before_files = sorted(child.name for child in out.iterdir()) if out.is_dir() else []
+        try:
+            result = refresh_preview_diagnostics(out, write=not args.check)
+            diagnostics = result['diagnostics']
+            if not args.check:
+                if target['kind'] == 'job':
+                    meta_path = target['job_dir'] / 'job-state.json'
+                    meta = json.loads(meta_path.read_text(encoding='utf-8'))
+                    meta['canvas_diagnostics'] = diagnostics
+                    atomic_write_json(meta_path, meta, within=target['job_dir'])
+            after_files = sorted(child.name for child in out.iterdir()) if out.is_dir() else []
+            rows.append({
+                'target': target['id'],
+                'kind': target['kind'],
+                'canvas_output': str(out),
+                'ok': True,
+                'check': bool(args.check),
+                'canvas_intake_material': diagnostics.get('canvas_intake_material'),
+                'original_rest_gate': diagnostics.get('original_rest_gate'),
+                'before': {'review_gates': before_gates, 'general_rig_gates': before_general},
+                'after': {'review_gates': diagnostics.get('review_gates'),
+                          'general_rig_gates': diagnostics.get('general_rig_gates')},
+                'original_material_composite_diff': diagnostics.get('original_material_composite_diff'),
+                'original_rest_composite_diff': diagnostics.get('original_rest_composite_diff'),
+                'original_rest_coverage': diagnostics.get('original_rest_coverage'),
+                'rewritten_files': result.get('rewritten_files'),
+                'new_output_created': after_files != before_files,
+            })
+        except Exception as exc:
+            failed = True
+            rows.append({'target': target['id'], 'kind': target['kind'],
+                         'canvas_output': str(out), 'ok': False, 'error': str(exc),
+                         'before': {'review_gates': before_gates, 'general_rig_gates': before_general}})
+    print(json.dumps({'ok': not failed, 'results': rows}, ensure_ascii=False, indent=2))
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':

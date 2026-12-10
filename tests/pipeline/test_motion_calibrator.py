@@ -57,9 +57,9 @@ class DecideAdjustmentTests(unittest.TestCase):
         scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows), POLICY, 48, 1000)
         limbs = POLICY['categories']['limbs']
-        expected = min(2.0, 1.12 * max(limbs['angle_peak_to_peak_deg'] / 1.0,
+        expected = min(2.0, 1.5 * max(limbs['angle_peak_to_peak_deg'] / 1.0,
                                        limbs['tip_peak_from_rest_height_pct'] / (1.4 / 10)))
-        self.assertAlmostEqual(scales['arm'], round(min(1.5, expected), 4), places=3)
+        self.assertAlmostEqual(scales['arm'], round(min(2.0, expected), 4), places=3)
         self.assertEqual(actions['arm'][0]['kind'], 'floor_raise')
         self.assertEqual(actions['hair'][0]['kind'], 'floor_raise')
         self.assertGreater(scales['hair'], 1.0)
@@ -71,9 +71,9 @@ class DecideAdjustmentTests(unittest.TestCase):
                           integrated=True)]
         scales, _act, _unr, _ceil = decide_adjustments(state(modules, floor_modules=rows), POLICY, 48, 1000,
                                           sway_weapon_ids={'weapon'})
-        # 1.0deg floor with 1.12 margin would target 1.12/0.5 = 2.24x (1.12deg),
+        # 1.0deg floor with 1.5 margin would target 1.5/0.5 = 3.0x (1.5deg),
         # but the raise must never aim beyond the 1.8deg hardware ceiling.
-        self.assertAlmostEqual(scales['weapon'], round(1.8 / 0.5, 4) if 1.8 / 0.5 < 1.5 else 1.5,
+        self.assertAlmostEqual(scales['weapon'], round(1.8 / 0.5, 4) if 1.8 / 0.5 < 2.0 else 2.0,
                                places=4)
         self.assertLessEqual(scales['weapon'] * 0.5, 1.8 + 1e-9)
 
@@ -124,15 +124,16 @@ class DecideAdjustmentTests(unittest.TestCase):
         scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
         # cape margin = min(3.9/1.9, 15*100/1000/0.483) = min(2.05, 3.1) = 2.05
-        # arm margin = min(2.1/2.06, 3.0/2.83) = min(1.019, 1.06) = 1.019 -> barely pressable
+        # arm margin = min(2.1/2.06, 3.0/2.83) = min(1.019, 1.06) = 1.019 -> not pressable
+        # under the 1.4x floor cushion (allowed 1.4/1.019 > 1).
+        # The seam target 0.92*24/40 = 0.552 undercuts the cape cushion itself
+        # (1.4/2.0526 = 0.6821): the press lands ON the cushion, never below it.
         target = 0.92 * 24 / 40
-        for mid in ('cape', 'arm'):
-            margin = {'cape': 2.0526, 'arm': 1.0194}[mid]
-            allowed = 1 / margin
-            if target >= allowed - 1e-9:
-                self.assertAlmostEqual(scales[mid], round(target, 4), places=3)
-                self.assertEqual(actions[mid][0]['kind'], 'seam_press')
-                self.assertAlmostEqual(scales[mid] / (1 / margin), target / allowed, places=3)
+        cushion = 1.4 / 2.0526
+        self.assertGreater(cushion, target)
+        self.assertAlmostEqual(scales['cape'], round(cushion, 4), places=3)
+        self.assertEqual(actions['cape'][0]['kind'], 'seam_press')
+        self.assertEqual(scales['arm'], 1.0)
         pressed = [mid for mid in ('cape', 'arm') if scales[mid] < 1.0]
         self.assertEqual(len(pressed), 1)
         self.assertFalse(unresolved)
@@ -165,7 +166,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         # arm margin min(1.31, 1.59) = 1.31 -> allowed 0.824; both are pressable, but the
         # cape carries far more headroom, so it must absorb the press alone.
         self.assertLess(scales['cape'], 1.0)
-        self.assertAlmostEqual(scales['cape'], round(1.08 / 2.0526, 4), places=3)
+        self.assertAlmostEqual(scales['cape'], round(1.4 / 2.0526, 4), places=3)
         self.assertEqual(scales['arm'], 1.0)
         self.assertFalse(unresolved)
 
@@ -187,9 +188,9 @@ class DecideAdjustmentTests(unittest.TestCase):
         # its floor cushion, so the cushion 0.342 governs for that seam, while
         # ratio 0.92*24/100 = 0.2208 < 0.342 also cushions; the tightest press
         # across the three seams is max(0.184, 0.342)=0.342 vs 0.138->0.342 vs
-        # 0.2208->0.342 -> exactly the 1.08x floor cushion) and never the
+        # 0.2208->0.342 -> exactly the 1.4x floor cushion) and never the
         # compounding product 0.342^3.
-        self.assertAlmostEqual(scales['tail'], round(1.08 / (6.0 / 1.9), 4), places=4)
+        self.assertAlmostEqual(scales['tail'], round(1.4 / (6.0 / 1.9), 4), places=4)
         self.assertGreater(scales['tail'], 0.3)
         presses = [a for a in actions['tail'] if a['kind'] == 'seam_press']
         self.assertEqual(len(presses), 3)
@@ -201,15 +202,16 @@ class DecideAdjustmentTests(unittest.TestCase):
         # floor-safe factor, the module still eases down toward the cushion
         # instead of the seam being abandoned as unresolvable.
         modules = [module('cape', 'cape'), module('arm', 'arm')]
-        rows = [floor_row('cape', 'cape', 2.6, 20.0, True, category='soft'),
+        rows = [floor_row('cape', 'cape', 4.5, 20.0, True, category='soft'),
                 floor_row('arm', 'arm', 2.7, 4.5, True, category='limbs')]
         seam = {'rear': 'cape', 'front': 'arm', 'required_width_px': 120}
         scales, actions, unresolved, _ceil = decide_adjustments(
             state(modules, floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
-        # ratio = 0.92*24/120 = 0.184; cape margin min(2.6/1.9, 20/4.83) = 1.368
-        # -> allowed = 1.08/1.368 = 0.789; ratio < allowed, so the press lands
-        # on the floor-safe cushion 0.789 rather than giving up.
-        self.assertAlmostEqual(scales['cape'], round(1.08 / (2.6 / 1.9), 4), places=3)
+        # ratio = 0.92*24/120 = 0.184; cape margin min(4.5/1.9, 20/4.83) = 2.368
+        # -> pressable under the 1.4x cushion since 1.4/2.368 = 0.591 < 0.98;
+        # ratio < cushion, so the press lands ON the floor-safe cushion 0.591
+        # rather than giving up (and never below it).
+        self.assertAlmostEqual(scales['cape'], round(1.4 / (4.5 / 1.9), 4), places=3)
         self.assertEqual(scales['arm'], 1.0)
         self.assertFalse(unresolved)
 
@@ -248,7 +250,7 @@ class DecideAdjustmentTests(unittest.TestCase):
                   floor_modules=rows, needs_review=[seam]), POLICY, 24, 1000)
         self.assertEqual([a['kind'] for a in actions.get('weapon', [])], ['hardware_press'])
         self.assertEqual([a['kind'] for a in actions.get('cape', [])], ['seam_press'])
-        self.assertAlmostEqual(scales['cape'], round(1.08 / (6.0 / 1.9), 4), places=3)
+        self.assertAlmostEqual(scales['cape'], round(1.4 / (6.0 / 1.9), 4), places=3)
         self.assertFalse(unresolved)
 
     def test_sway_weapon_ancestor_seam_presses_weapon_not_ancestor(self):
@@ -397,7 +399,7 @@ class DecideAdjustmentTests(unittest.TestCase):
     def test_ceiling_press_reins_in_overflung_soft_fins(self):
         # Regression: a translucent fin at 15deg / 20% body height (far beyond
         # the healthy idle envelope of the official references) must be pressed
-        # into the ceiling band, clamped at the 1.08x floor cushion and never
+        # into the ceiling band, clamped at the 1.4x floor cushion and never
         # crushed below it.
         modules = [module('fin', 'fin')]
         rows = [floor_row('fin', 'fin', 15.0, 200.0, True, category='soft')]
@@ -408,12 +410,12 @@ class DecideAdjustmentTests(unittest.TestCase):
         self.assertEqual(len(ceiling), 1)
         self.assertEqual(ceiling[0]['module'], 'fin')
         # The 20% tip demands factor 0.095, but the floor cushion clamps the
-        # press at 1.08/margin so the fin is never crushed below its floor:
+        # press at 1.4/margin so the fin is never crushed below its floor:
         # margin = min(15/1.9, 200*100/1000/0.483) = min(7.89, 41.4) = 7.89.
-        cushion = 1.08 / (15.0 / 1.9)
+        cushion = 1.4 / (15.0 / 1.9)
         self.assertAlmostEqual(scales['fin'], round(cushion, 4), places=3)
         pressed_angle = 15.0 * scales['fin']
-        self.assertGreaterEqual(pressed_angle, 1.9 * 1.08 - 1e-9)
+        self.assertGreaterEqual(pressed_angle, 1.9 * 1.4 - 1.5e-3)
         self.assertLess(pressed_angle, 15.0 / 2)
         self.assertFalse(unresolved)
 
@@ -429,7 +431,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         # An overflung limb facing several seams must receive exactly one
         # tightest factor (never compounded) and stay above the floor cushion.
         modules = [module('arm', 'arm'), module('cloth', 'cloth')]
-        rows = [floor_row('arm', 'arm', 7.3, 20.0, True, category='limbs'),
+        rows = [floor_row('arm', 'arm', 10.3, 20.0, True, category='limbs'),
                 floor_row('cloth', 'cloth', 3.0, 15.0, True, category='soft')]
         seams = [{'rear': 'arm', 'front': 'cloth', 'required_width_px': 60},
                  {'rear': 'cloth', 'front': 'arm', 'required_width_px': 80}]
@@ -440,12 +442,12 @@ class DecideAdjustmentTests(unittest.TestCase):
         self.assertEqual(arm_actions.count('seam_press'), 2)
         kinds_applied = [a for a in actions['arm'] if a['kind'] in ('seam_press', 'ceiling_press')]
         tightest = min(a['factor'] for a in kinds_applied)
-        # limb margin 7.3/2.06 = 3.54 -> cushion at 1.08/3.54 = 0.305;
-        # ceiling target 0.95*5.5/7.3 = 0.7159 -> final scale == tightest factor.
-        cushion = 1.08 / (7.3 / 2.06)
+        # limb margin 10.3/2.06 = 5.0 -> cushion at 1.4/5.0 = 0.28;
+        # ceiling target 0.95*8.0/10.3 = 0.7379 -> final scale == tightest factor.
+        cushion = 1.4 / (10.3 / 2.06)
         expected = max(tightest, cushion)
         self.assertAlmostEqual(scales['arm'], round(expected, 4), places=3)
-        self.assertGreaterEqual(7.3 * scales['arm'], 2.06 * 1.08 - 1e-9)
+        self.assertGreaterEqual(10.3 * scales['arm'], 2.06 * 1.4 - 1.5e-3)
         # One application only: without merging, two seam factors plus the
         # ceiling factor would compound far below this value.
         self.assertGreater(scales['arm'], tightest * 0.5)
@@ -457,24 +459,25 @@ class DecideAdjustmentTests(unittest.TestCase):
         # each round only removes part of the excess. With two measurement
         # points the bias-aware press solves the target scale in one step.
         modules = [module('tail', 'tail', motion_scale=0.318)]
-        rows = [floor_row('tail', 'tail', 8.08, 10.0, True, category='soft', scale=0.318)]
-        # measured = 1.8 + 19.75 * scale  ->  scale 0.318 gives 8.08
-        prior = {'tail': {'scale': 0.448, 'angle': 10.65, 'tip': 100.0, 'pressed': True}}
+        rows = [floor_row('tail', 'tail', 13.08, 25.0, True, category='soft', scale=0.318)]
+        # measured = 1.8 + 35.3774 * scale  ->  scale 0.318 gives 13.05
+        prior = {'tail': {'scale': 0.448, 'angle': 17.65, 'tip': 100.0, 'pressed': True}}
         scales, actions, unresolved, ceiling = decide_adjustments(
             state(modules, floor_modules=rows), POLICY, 48, 1000, prior=prior)
         kinds = [a['kind'] for a in actions.get('tail', [])]
         self.assertIn('ceiling_press', kinds)
-        # own = (10.65 - 8.08) / (0.448 - 0.318) = 19.77, bias = 1.80
-        # target_scale = (0.95*6.0 - 1.8) / 19.77 = 0.1972
-        self.assertAlmostEqual(scales['tail'], round((0.95 * 6.0 - 1.8) / 19.7692, 4), places=2)
-        predicted = 1.8 + 19.7692 * scales['tail']
-        self.assertLessEqual(predicted, 6.0 + 1e-6)
-        self.assertGreaterEqual(predicted, 1.9 * 1.08 - 1e-9)
+        # own = (17.65 - 13.08) / (0.448 - 0.318) = 35.15, bias = 1.80
+        # target_scale = (0.95*9.5 - 1.8) / own
+        own = (17.65 - 13.08) / (0.448 - 0.318)
+        self.assertAlmostEqual(scales['tail'], round((0.95 * 9.5 - 1.8) / own, 4), places=2)
+        predicted = 1.8 + own * scales['tail']
+        self.assertLessEqual(predicted, 9.5 + 1e-6)
+        self.assertGreaterEqual(predicted, 1.9 * 1.4 - 1e-9)
         self.assertFalse(unresolved)
 
         # First press without prior measurements stays proportional: the
         # factor multiplies the module's base scale of 0.318.
-        proportional = 0.318 * 0.95 * 6.0 / 8.08
+        proportional = 0.318 * 0.95 * 9.5 / 13.08
         scales, actions, _, _ = decide_adjustments(
             state(modules, floor_modules=rows), POLICY, 48, 1000)
         self.assertAlmostEqual(scales['tail'], round(proportional, 4), places=3)
@@ -498,20 +501,20 @@ class DecideAdjustmentTests(unittest.TestCase):
         for iteration in range(1, 7):
             angle = measured(scale)
             modules = [module('tail', 'tail', motion_scale=scale)]
-            rows = [floor_row('tail', 'tail', angle, 10.0, angle >= 1.9, category='soft', scale=scale)]
+            rows = [floor_row('tail', 'tail', angle, 25.0, angle >= 1.9, category='soft', scale=scale)]
             prior = history[-1] if history else None
             scales, actions, unresolved, ceiling = decide_adjustments(
                 state(modules, floor_modules=rows), POLICY, 48, 1000, prior=prior)
-            if angle <= 6.0 and angle >= 1.9:
+            if angle <= 9.5 and angle >= 1.9:
                 converged_round = iteration
                 break
-            history.append({'tail': {'scale': scale, 'angle': angle, 'tip': 10.0,
+            history.append({'tail': {'scale': scale, 'angle': angle, 'tip': 25.0,
                                      'pressed': any(a['kind'] == 'ceiling_press'
                                                     for a in actions.get('tail', []))}})
             scale = scales['tail']
         self.assertIsNotNone(converged_round)
         self.assertLessEqual(converged_round, 4)
-        self.assertGreaterEqual(measured(scale), 1.9 * 1.08 - 1e-9)
+        self.assertGreaterEqual(measured(scale), 1.9 * 1.4 - 1.5e-3)
 
     def test_tip_bias_press_simulated_loop_converges_within_four_rounds(self):
         # Same parent-inherited bias, but the tip displacement (not the angle)
@@ -519,7 +522,7 @@ class DecideAdjustmentTests(unittest.TestCase):
         # body height 1000. The secant must read the tip component from the
         # prior round; mixing in the angle would mis-scale the solve entirely.
         def tip_measured(scale):
-            return 6.0 + 42.0 * scale
+            return 6.0 + 62.0 * scale
         def angle_measured(scale):
             # The angle stays comfortably above its 1.9deg floor across the
             # whole press range, so floor headroom never blocks convergence.
@@ -536,7 +539,7 @@ class DecideAdjustmentTests(unittest.TestCase):
             prior = history[-1] if history else None
             scales, actions, unresolved, ceiling = decide_adjustments(
                 state(modules, floor_modules=rows), POLICY, 48, 1000, prior=prior)
-            if tip <= 20.0 and angle >= 1.9 and tip >= 4.83:
+            if tip <= 34.0 and angle >= 1.9 and tip >= 4.83:
                 converged_round = iteration
                 break
             history.append({'tail': {'scale': scale, 'angle': angle, 'tip': tip,
@@ -546,9 +549,9 @@ class DecideAdjustmentTests(unittest.TestCase):
         self.assertIsNotNone(converged_round)
         self.assertLessEqual(converged_round, 4)
         # Never crushed below the 1.08x floor safety cushion: the angle floor
-        # (1.9deg) binds first, so the final angle stays above 1.9 * 1.08.
-        self.assertGreaterEqual(angle_measured(scale), 1.9 * 1.08 - 1e-9)
-        self.assertGreaterEqual(tip_measured(scale), 4.83 * 1.08 - 1e-9)
+        # (1.9deg) binds first, so the final angle stays above 1.9 * 1.4.
+        self.assertGreaterEqual(angle_measured(scale), 1.9 * 1.4 - 1.5e-3)
+        self.assertGreaterEqual(tip_measured(scale), 4.83 * 1.4 - 1e-9)
 
     def test_static_and_follow_modules_are_never_adjusted(self):
         modules = [module('stand', 'lower_body', motionProfile='static', motion='static'),

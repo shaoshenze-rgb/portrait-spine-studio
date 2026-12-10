@@ -9,10 +9,67 @@
       "foreground_sha256": "83ba408dbd85d5942a50a89fd5dce179c77097bce3d0e492d2e9f9c805900d92"
     },
     "12": {
-      "foreground_sha256": "99b055fe3d5ebac3273a75275f159557fee48d8eed18802024b58189ced1857e"
+      "foreground_sha256": "4724dbee4e7722daeabaa45e4ca18bac35434db414d1fae7b34ffa1064e3c150",
+      "replaced_sha256": "99b055fe3d5ebac3273a75275f159557fee48d8eed18802024b58189ced1857e",
+      "reason": "user_removed purple_splashes 叶4-7（用户2026-12-08批准）"
     },
     "13": {
-      "foreground_sha256": "3919cee1a4100b8f1ba96aec41b0b382dd459a7b19b969588f27decd59bbcdf6"
+      "foreground_sha256": "90def16576de4fe856bb033d73ad83588abe74d3fc544247dc04277fef7efa5c",
+      "replaced_sha256": "3919cee1a4100b8f1ba96aec41b0b382dd459a7b19b969588f27decd59bbcdf6",
+      "reason": "user_removed 叶4 图层196 黑硬切投影（用户2026-12-08授权）"
+    },
+    "16": {
+      "foreground_sha256": "b8db69afb33ee4a6a25a927d9671710074e191f36c4609bef9fce3d17e7e19de"
+    },
+    "14": {
+      "foreground_sha256": "c37a1d1491c07829f49413c36ceff930114a7c1dc90ff6942c071ec27454dd2e"
+    },
+    "23": {
+      "foreground_sha256": "a3fbaa51fa693b0c1f71396b8c86130c39ac838046982c44afa1fe5028d30642"
+    },
+    "27": {
+      "foreground_sha256": "08d733a80f82a58466ef9e28654e8703954f098ec0f19ba69a42bf8b5d0dd202",
+      "replaced_sha256": "9fdc16500e1a0825d3c967d5875484900b06fc797591608ca51d6565861d8101",
+      "reason": "user_removed 墨框/刀光（用户2026-12-08授权）"
+    },
+    "21": {
+      "foreground_sha256": "141b6a00503a6501b8ca14996b733fae597e22c32e664d40ccb666966a515bf9",
+      "reason": "user_removed 彩色投影 fx_wall/fx_flame_ring/fx_white_smoke 叶3,4,6,7,8（用户2026-12-09复核明确要求「去掉彩色投影」），叠加既有 bg_dark 叶2",
+      "replaced_sha256": "759f24f650b3558d522b92c7b564eab1c6b1e51911e1d0e07df9f0dc9e74b982"
+    },
+    "22": {
+      "foreground_sha256": "fba2da9120ed8afa5c1d3794d4e886aa393f89d1f94972cea700655bd7760b22"
+    },
+    "28": {
+      "foreground_sha256": "986abc108078aebaec9d2e69bb357190ce1a1bbbd21dea9f1ab13a55e5ab6ebc"
+    },
+    "30": {
+      "foreground_sha256": "786bcfe07bfacd984c79f4eac775c389dd3c914c5942337e0430b1f506635b6f"
+    },
+    "31": {
+      "foreground_sha256": "b73f633bfa3a8423fb7d3576acd6fa1483fa8ccd0fb22976fc27fea2c37d320a"
+    },
+    "20": {
+      "foreground_sha256": "76b5bb4211eca9b5e31f55ca4d68cac4954d21cee1c1db604fcf210b088c2f18"
+    },
+    "29": {
+      "foreground_sha256": "50d98a4136a9b81616eabc413719ef5751f08f37acb6b8c52bc0768b8072f25e",
+      "reason": "画布混合入库拆层 leaf12（用户2026-12-08一次性画布授权）+ rest gate 放宽口径（用户批准方案1）"
+    },
+    "18": {
+      "foreground_sha256": "2aff9aa4a79e0fd2956e553df17c29158b37378278b43b5abedc0aaedaea4660"
+    },
+    "24": {
+      "foreground_sha256": "d1ecff687f6e1cfbd464881a3f21d6f189cef13f452348d69714b95ca1cc5e82"
+    },
+    "15": {
+      "foreground_sha256": "61348c822b954317541b54729641eb53792647f7198fe5154556192c86a64aa4"
+    },
+    "17": {
+      "foreground_sha256": "3d4ebc2463c74c03a13ff274475092588621e2ddfd56832e759c5a3f0c84db07"
+    },
+    "25": {
+      "foreground_sha256": "6077006c593cee84e2881382fbb27d6bc51579ceaddfc4cafe7e0c62ebf6ad6c"
     }
   }
 }

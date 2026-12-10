@@ -176,6 +176,47 @@ class FrameSequence:
     def __iter__(self): return iter(self.frames)
 
 
+def _refresh_published_preview_evidence(out, diagnostics):
+    """Recompute evidence digests after publish-time path rewrites.
+
+    Four evidence files are JSON payloads that may contain absolute paths:
+    the plan, the final parts manifest, the rig spec and the rig build report.
+    Rewriting those paths necessarily changes their bytes, so a publish that
+    only rewrote paths would leave motion_evidence_sha256 pointing at the
+    pre-rename staging bytes. This helper re-digests exactly the files the
+    renderer bound at generation time and atomically rewrites diagnostics in
+    the final output. Binary evidence (frames, contact sheets, previews) is
+    path-independent and is not rehashed or rewritten.
+    """
+    from src.pipeline.safe_fs import atomic_write_json
+    import hashlib
+
+    out = Path(out).resolve()
+    diagnostics_path = out / 'preview-diagnostics.json'
+    if not diagnostics_path.is_file():
+        return {}
+    stored = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+    evidence = dict(stored.get('motion_evidence_sha256') or {})
+    if not stored.get('parts_dir'):
+        return evidence
+    parts_dir = Path(stored['parts_dir']).resolve()
+    try:
+        parts_dir.relative_to(out)
+    except ValueError as exc:
+        raise RuntimeError('published parts_dir escapes the preview output: {}'.format(parts_dir)) from exc
+    rig_dir = out / 'rig'
+    candidates = {'plan': out / 'motion-plan.json', 'parts': parts_dir / 'parts.json',
+                  'spec': out / 'rig-spec/rig-spec.json', 'build': rig_dir / 'rig-build-report.json'}
+    for name, file in candidates.items():
+        if file.is_file():
+            evidence[name] = hashlib.sha256(file.read_bytes()).hexdigest()
+    stored['motion_evidence_sha256'] = evidence
+    atomic_write_json(diagnostics_path, stored, within=out)
+    if isinstance(diagnostics, dict):
+        diagnostics['motion_evidence_sha256'] = dict(evidence)
+    return evidence
+
+
 def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                 character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
                 cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False,
@@ -186,7 +227,7 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
     rename. A failed attempt is quarantined and never reaches the output path;
     direct API callers and both CLIs share exactly this guarantee."""
     if review_policy == P4_REVIEW_POLICY and not _staged:
-        from src.pipeline.safe_fs import atomic_write_json, make_staging_dir
+        from src.pipeline.safe_fs import atomic_write_json, make_staging_dir, rewrite_absolute_path_prefixes
         from src.gates.p4_batch import is_p4_review_character, p4_hard_gates_pass, verify_p4_material
 
         # Verify eligibility and material identity before allocating anything:
@@ -230,8 +271,28 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
             quarantine()
             raise failure
         # Publish in one rename; the target was verified absent above, so a
-        # pre-planted dangling symlink can never be followed.
+        # pre-planted dangling symlink can never be followed. The rename is
+        # atomic for the directory itself, but every JSON payload rendered
+        # inside staging still records the pre-rename absolute location. A
+        # published preview must be self-locating: rewrite those exact path
+        # prefixes atomically before exposing the artifact as production, so
+        # signoff re-checks can find the layered material instead of a
+        # vanished .preview-staging-* directory.
         os.replace(staging, out)
+        rewrite_report = rewrite_absolute_path_prefixes(out, staging, out, within=out.parent)
+        if rewrite_report['remaining']:
+            raise RuntimeError('published preview still references staging paths: {}'.format(
+                rewrite_report['remaining']))
+        serialized = json.dumps(diagnostics)
+        path_spellings = []
+        for pair in ((str(staging), str(out)),
+                     (os.path.realpath(str(staging)), os.path.realpath(str(out)))):
+            if pair[0] != pair[1] and pair not in path_spellings:
+                path_spellings.append(pair)
+        for old_path, new_path in path_spellings:
+            serialized = serialized.replace(old_path, new_path)
+        diagnostics = json.loads(serialized)
+        _refresh_published_preview_evidence(out, diagnostics)
         return diagnostics
     return _run_preview_impl(parts_dir, plan_path, out_dir, evidence_root=evidence_root,
                              character=character, preset=preset, fps=fps, gain=gain, cleanup=cleanup,
@@ -515,6 +576,13 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     if 'solidAlphaNormalization' in material:
         from src.pipeline.canvas_layer_cleanup import read_canvas_source
         source = Image.fromarray(read_canvas_source(material, evidence_root))
+    elif any(((part.get('canvasLayer') or {}).get('provenance') or {}).get('operation')
+             == 'canvas-source-attribution' for part in material.get('parts') or []):
+        # Canvas mixed intakes are owned and validated against the normalized
+        # artwork bytes; the raw PSD composite holds pre-normalization alpha
+        # the solve deliberately redistributes, so it is not a valid gauge here.
+        from src.pipeline.canvas_layer_cleanup import read_canvas_source
+        source = Image.fromarray(read_canvas_source(material, evidence_root))
     else:
         source = Image.open(material.get('originalSource', material['source'])).convert('RGBA')
     panels = [('Original', over_bg(_pm(source), (130, 130, 130)))]
@@ -531,6 +599,22 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     with Image.open(material['source']) as setup:
         reference = _pm(setup.convert('RGBA'))
     original_pm = _pm(source)
+    # Canvas mixed-intake materials carry alpha-solved textures whose rest
+    # composite cannot reproduce the artwork byte-exactly inside translucent
+    # layer stacks. The approved relaxed gate (user approval 2026-12-08)
+    # forgives premultiplied residuals up to 64 while any missing or extra
+    # content pixel still fails; pure artist-PSD materials keep byte-exactness.
+    pieces_for_provenance = material.get('pieces') or []
+    canvas_intake_material = any(
+        (piece.get('provenance') or {}).get('operation') == 'canvas-source-attribution'
+        for piece in pieces_for_provenance)
+    if not canvas_intake_material:
+        canvas_intake_material = any(
+            ((part.get('canvasLayer') or {}).get('provenance') or {}).get('operation')
+            == 'canvas-source-attribution'
+            for part in material.get('parts') or [])
+    source_arr = np.asarray(source)
+    reference_arr = np.asarray(Image.open(material['source']).convert('RGBA'))
     paths = [out/'rig'/'rig-build-report.json', out/'rig'/f'{character}.spine.json', html,
              out/f'{character}-preview-dark.mp4', out/f'{character}-preview-light.mp4']
     paths += list((out/'rig'/'images').glob('*.png'))
@@ -559,6 +643,7 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         'rest_composite_diff': _diff(frame_zero, reference),
         'original_material_composite_diff': _diff(reference, original_pm),
         'original_rest_composite_diff': _diff(frame_zero, original_pm),
+        'canvas_intake_material': canvas_intake_material,
         'setup_pose_composite_diff': _diff(renderer.frame(None), reference),
         'placement_warnings': rig_spec.get('placementWarnings', []),
         'advisory_notes': rig_spec.get('moduleContract', {}).get('advisoryNotes', {}),
@@ -571,11 +656,45 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         sync_path = out / 'contact-sync.json'
         if sync_path.is_file():
             diagnostics['contact_sync'] = json.loads(sync_path.read_text())
-        if not original_rest_pass(diagnostics):
+        if canvas_intake_material:
+            from src.gates.contact_motion import (alpha_coverage_divergence, canvas_intake_rest_pass,
+                                                  fx_translucent_overlay_mask)
+            frame_zero_arr = np.asarray(frame_zero)
+            ref_arr_straight = np.asarray(Image.open(material['source']).convert('RGBA'))
+            # Solid-core rgbOnly rule (user approval 2026-12-09, "按推荐"):
+            # overlay interiors of translucent fx/water/glow parts are exempt
+            # from the alpha-exact rgb gauge; the solid remainder is not.
+            overlay_rows = []
+            for part in material.get('parts') or []:
+                row = dict(part)
+                rel = part.get('image')
+                if rel and not Path(str(rel)).is_absolute():
+                    row['image'] = str(parts_dir / rel)
+                overlay_rows.append(row)
+            fx_mask = fx_translucent_overlay_mask(overlay_rows, source_arr.shape[:2])
+            coverage_pairs = {
+                'original_material_composite_diff': alpha_coverage_divergence(
+                    ref_arr_straight, source_arr, fx_overlay_mask=fx_mask),
+                'original_rest_composite_diff': alpha_coverage_divergence(
+                    frame_zero_arr, source_arr, fx_overlay_mask=fx_mask),
+            }
+            diagnostics['original_rest_coverage'] = coverage_pairs
+            diagnostics['original_rest_gate'] = 'canvas_intake_relaxed'
+            rest_ok = all(canvas_intake_rest_pass(diagnostics[key], coverage_pairs[key])
+                          for key in coverage_pairs)
+        else:
+            diagnostics['original_rest_gate'] = 'strict'
+            rest_ok = original_rest_pass(diagnostics)
+        if not rest_ok:
             motion_floor['status'] = 'fail'
             for key in ('original_material_composite_diff', 'original_rest_composite_diff'):
-                if not rest_difference_pass(diagnostics[key]):
-                    motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **diagnostics[key]})
+                gate_input = diagnostics[key]
+                coverage = (diagnostics.get('original_rest_coverage') or {}).get(key)
+                passed = (canvas_intake_rest_pass(gate_input, coverage) if canvas_intake_material
+                          else rest_difference_pass(gate_input))
+                if not passed:
+                    motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **gate_input,
+                                                   **(coverage or {})})
         diagnostics['source_sha256'] = material['originalSourceSHA256']
         diagnostics['motion_floor'] = motion_floor
         diagnostics['review_policy'] = review_policy or REVIEW_POLICY

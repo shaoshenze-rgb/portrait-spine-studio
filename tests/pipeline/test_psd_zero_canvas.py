@@ -100,6 +100,41 @@ class HiddenLayerDetectionTests(unittest.TestCase):
         self.assertNotIn(1, reasons)  # the ornament is not covered by others
         self.assertNotIn(2, reasons)  # the real figure itself is never an echo
 
+    def test_user_removed_visible_leaf_accepted(self):
+        # A visible contributing leaf (black ink frame) may be hidden only via
+        # an explicit user_removed entry carrying an approval string.
+        fig = self.make_figure()
+        frame = np.zeros((100, 100, 4), np.uint8)
+        frame[:6, :] = [10, 10, 10, 255]  # black bar across the top
+        frame_leaf = FakeLeaf('ink frame', frame)
+        fig_leaf = FakeLeaf('body', fig)
+        psd = FakePsd(100, 100, [fig_leaf, frame_leaf])
+        hidden = detect_hidden_layers(psd, [fig_leaf, frame_leaf],
+                                      user_removed=[dict(index=1, approval='user 2026-12-08 batch approval')])
+        reasons = {h['index']: h['reason'] for h in hidden}
+        self.assertEqual(reasons.get(1), 'user_removed')
+        self.assertNotIn(0, reasons)
+
+    def test_user_removed_rejects_empty_or_invisible_leaf(self):
+        fig = self.make_figure()
+        empty = np.zeros((100, 100, 4), np.uint8)
+        fig_leaf = FakeLeaf('body', fig)
+        empty_leaf = FakeLeaf('empty', empty)
+        psd = FakePsd(100, 100, [empty_leaf, fig_leaf])
+        with self.assertRaises(ValueError):
+            detect_hidden_layers(psd, [empty_leaf, fig_leaf],
+                                 user_removed=[dict(index=0, approval='user')])
+
+    def test_user_removed_rejects_already_hidden_leaf(self):
+        bg = canvas(100, 100, [30, 40, 50, 255])
+        fig = self.make_figure()
+        bg_leaf = FakeLeaf('background', bg)
+        fig_leaf = FakeLeaf('body', fig)
+        psd = FakePsd(100, 100, [bg_leaf, fig_leaf])
+        with self.assertRaises(ValueError):
+            detect_hidden_layers(psd, [bg_leaf, fig_leaf],
+                                 user_removed=[dict(index=0, approval='user')])
+
     def test_partly_visible_bottom_layer_is_not_echo(self):
         fig = self.make_figure()
         wing = np.zeros((100, 100, 4), np.uint8)
@@ -959,3 +994,36 @@ class PolygonScaleDeclarationTests(unittest.TestCase):
                 {'id': 'body', 'psd_indices': [1], 'draw_order': 1}]}))
             report = prepare_zero_canvas(psd_path, spec_path, directory / 'out')
             self.assertTrue(report['rest_difference_pass'])
+
+class RemovedLayersSpecTests(unittest.TestCase):
+    def _write_spec(self, tmp, extra):
+        spec = {'version': 1, 'parts': [{'id': 'body', 'psd_indices': [1]}]}
+        spec.update(extra)
+        p = Path(tmp) / 'spec.json'
+        p.write_text(json.dumps(spec))
+        return p
+
+    def test_removed_layers_requires_approval(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self._write_spec(tmp, {'removed_layers': [{'index': 2, 'reason': 'user_removed', 'approval': ''}]})
+            with self.assertRaises(ValueError):
+                load_spec(spec)
+
+    def test_removed_layers_valid(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self._write_spec(tmp, {'removed_layers': [{'index': 2, 'reason': 'user_removed', 'approval': 'user batch approval'}]})
+            data, parts = load_spec(spec)
+            self.assertEqual(data['removed_layers'][0]['index'], 2)
+
+    def test_removed_layers_wrong_reason_rejected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self._write_spec(tmp, {'removed_layers': [{'index': 2, 'reason': 'manual_exclude', 'approval': 'x'}]})
+            with self.assertRaises(ValueError):
+                load_spec(spec)
+
+
+if __name__ == '__main__':
+    unittest.main()

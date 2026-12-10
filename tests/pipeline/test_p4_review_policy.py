@@ -10,6 +10,7 @@ general_rig_gates.
 import unittest
 from unittest import mock
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -108,10 +109,17 @@ class PreviewPolicyValidationTest(unittest.TestCase):
         self.assertNotIn('no registered', message)
 
     def test_unregistered_member_fails_closed(self):
-        from scripts.canvas_to_spine import run_preview
-        parts = self._parts_with_sha('0' * 64)
-        with self.assertRaises(ValueError) as caught:
-            run_preview(parts, 'plan', 'out', character='15', review_policy=P4_REVIEW_POLICY)
+        # Member 15 is registered in the batch manifest now, so the missing-
+        # entry path is exercised against a manifest copy that lacks it: the
+        # gate must still fail closed rather than infer rights.
+        from src.gates.p4_batch import verify_p4_material
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = json.loads((Path('docs/contracts/p4-batch-manifest.json')).read_text())
+            manifest['characters'].pop('15', None)
+            path = Path(tmp) / 'manifest.json'
+            path.write_text(json.dumps(manifest))
+            with self.assertRaises(ValueError) as caught:
+                verify_p4_material('15', '0' * 64, path=path)
         self.assertIn('no registered foreground SHA-256', str(caught.exception))
 
     def test_p4_policy_rejects_ineligible_character(self):
@@ -169,6 +177,68 @@ class P4StagingPublishTest(unittest.TestCase):
             # The staging directory is the impl's output root: the publish
             # happened exactly once, through the wrapper's single rename.
             self.assertTrue(Path(patched.call_args.args[2]).name.startswith('.preview-staging-'))
+
+
+    def test_publish_rewrites_staging_absolute_paths_in_json_payloads(self):
+        import scripts.canvas_to_spine as c2s
+        with tempfile.TemporaryDirectory() as tmp:
+            work, parts = self._setup(tmp)
+            captured = {}
+
+            def impl(parts_dir, plan_path, out_dir, **kwargs):
+                out = Path(out_dir)
+                material = out / 'contour-backing' / 'material'
+                material.mkdir(parents=True)
+                (material / 'piece.png').write_bytes(b'png')
+                (material / 'parts.json').write_text(json.dumps({
+                    'source': str(material / 'setup_composite.png'),
+                    'parts': [{'canvasLayer': {'image': str(material / 'piece.png')}}]}))
+                (out / 'rig').mkdir()
+                (out / 'rig-spec').mkdir()
+                (out / 'rig' / 'rig-build-report.json').write_text(json.dumps({'partsDir': str(material)}))
+                (out / 'rig-spec' / 'rig-spec.json').write_text(json.dumps({'mask': str(out / 'rig-spec' / 'mask.png')}))
+                (out / 'motion-plan.json').write_text(json.dumps({'modules': []}))
+                diagnostics = {
+                    'parts_dir': str(material),
+                    'nested': [{'mask': str(out / 'rig-spec' / 'mask.png')}],
+                    'review_gates': {'original_rest': True, 'independent_motion': True}}
+                (out / 'preview-diagnostics.json').write_text(json.dumps(diagnostics))
+                captured['staging'] = out
+                captured['diagnostics'] = diagnostics
+                return diagnostics
+
+            result, error, patched = self._run(work, parts, impl)
+            self.assertIsNone(error)
+            production = work / 'production'
+            staging = captured['staging']
+            self.assertNotEqual(staging, production)
+            self.assertTrue(os.path.realpath(str(staging)).startswith(
+                os.path.realpath(str(work)) + os.sep + '.preview-staging-'))
+            stored = (production / 'preview-diagnostics.json').read_text()
+            self.assertNotIn(str(staging), stored)
+            self.assertNotIn('.preview-staging-', stored)
+            parsed = json.loads(stored)
+            expected_parts = production / 'contour-backing' / 'material'
+            self.assertEqual(os.path.realpath(parsed['parts_dir']), os.path.realpath(str(expected_parts)))
+            # The rewritten location is not just textual: signoff re-checks can
+            # find the layered material beneath it.
+            self.assertTrue((Path(parsed['parts_dir']) / 'piece.png').is_file())
+            material_manifest = json.loads((production / 'contour-backing' / 'material' / 'parts.json').read_text())
+            image = Path(material_manifest['parts'][0]['canvasLayer']['image'])
+            self.assertTrue(image.is_file())
+            self.assertEqual(os.path.realpath(str(image)), os.path.realpath(str(expected_parts / 'piece.png')))
+            self.assertTrue(os.path.realpath(str(image)).startswith(os.path.realpath(str(production))))
+            self.assertEqual(os.path.realpath(result['parts_dir']), os.path.realpath(str(expected_parts)))
+            import hashlib
+            evidence = parsed['motion_evidence_sha256']
+            actual = {
+                'plan': production / 'motion-plan.json',
+                'parts': production / 'contour-backing' / 'material' / 'parts.json',
+                'spec': production / 'rig-spec' / 'rig-spec.json',
+                'build': production / 'rig' / 'rig-build-report.json'}
+            for name, file in actual.items():
+                self.assertEqual(evidence.get(name), hashlib.sha256(file.read_bytes()).hexdigest(), name)
+            self.assertFalse(list(work.glob('.preview-staging-*')))
 
     def test_hard_gate_failure_quarantines_and_raises(self):
         import scripts.canvas_to_spine as c2s

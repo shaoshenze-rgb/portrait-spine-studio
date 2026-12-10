@@ -67,7 +67,17 @@ def review_gates(diagnostics):
     motion = diagnostics.get('motion_floor') or {}
     grouping = motion.get('independent_motion_groups') or {}
     count = grouping.get('review_moving_count')
-    return {'original_rest': original_rest_pass(diagnostics),
+    if diagnostics.get('canvas_intake_material'):
+        # Approved relaxed rest gate for Canvas mixed-intake portraits
+        # (user approval 2026-12-08): premultiplied maxRGBA <= 64 with zero
+        # missing/extra content pixels. Pure-PSD materials keep byte-exactness.
+        from src.gates.contact_motion import canvas_intake_rest_pass
+        coverage = diagnostics.get('original_rest_coverage') or {}
+        rest_ok = all(canvas_intake_rest_pass(diagnostics.get(key), coverage.get(key) or {})
+                      for key in ('original_material_composite_diff', 'original_rest_composite_diff'))
+    else:
+        rest_ok = original_rest_pass(diagnostics)
+    return {'original_rest': rest_ok,
             'independent_motion': type(count) is int and count >= MIN_REVIEW_MOTION_GROUPS}
 
 
