@@ -1,5 +1,5 @@
 import { PortraitSpinePlayer, effectiveCanvasMotionRatio } from '/player/player-widget.js';
-import { motionFloorLines } from './motion-floor.js';
+import { gateStatusLabel, motionFloorLines, signoffBlockReason, visibleReviewNotes } from './motion-floor.js';
 
 const stageChecks = {
   files_complete: '文件完整', loop_seam: '8 秒无缝循环',
@@ -56,6 +56,23 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     player.setLiveMotionScales(new Map([...scales].map(([id,value]) => [id,effectiveCanvasMotionRatio(value, overall)])), baked);
   }
 
+  function needsAgentReview(current) {
+    const diagnostics = current?.canvas_diagnostics || {};
+    return diagnostics.review_policy === 'p4-pending-review' || Boolean(diagnostics.general_rig_gates);
+  }
+
+  function agentReviewLabel(current) {
+    if (!needsAgentReview(current)) return '';
+    if (current.agent_review_status === 'reviewed') return '已复核';
+    if (current.agent_review_status === 'awaiting_lead') return '待 lead 复核';
+    return '待执行方复核';
+  }
+
+  function agentReviewGap(current) {
+    const label = agentReviewLabel(current);
+    return label === '已复核' ? '' : label;
+  }
+
   function drawActionState() {
     const dirty = isDirty();
     const locked = isLocked();
@@ -65,8 +82,16 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const motionFailed = job?.human_preview ? !job.human_preview.passed
       : job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
     const comparisonMissing = job?.motion_floor_required && (!job.reference_comparison_url || dirty);
-    get('btnCanvasSignoff').disabled = locked || dirty || motionFailed || comparisonMissing || !get('canvasWatched').checked ||
-      !get('canvasReviewer').value.trim() || (job?.motion_floor_required && !get('canvasReferenceWatched').checked);
+    const failedGates = Object.entries(job?.human_preview?.gates || {})
+      .filter(([, value]) => value === false).map(([key]) => generalChecks[key] || key);
+    const signoffReason = signoffBlockReason({
+      dirty, locked, watched: get('canvasWatched').checked,
+      needsComparison: Boolean(job?.motion_floor_required),
+      comparisonWatched: get('canvasReferenceWatched').checked,
+      failedGates,
+    });
+    get('btnCanvasSignoff').disabled = Boolean(signoffReason);
+    get('btnCanvasSignoff').title = signoffReason === '先保存烘焙' || signoffReason.startsWith('未通过') ? signoffReason : '';
     get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || motionFailed || comparisonMissing;
     get('canvasMakeComparison').disabled = locked || dirty;
     get('canvasGlobal').disabled = locked;
@@ -76,7 +101,13 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     }
     get('canvasLiveBadge').textContent = job?.locked ? '已锁定 🔒' : busy || job?.status === 'running' ? '保存烘焙中'
       : ready ? (job?.human_preview?.label || '实时预览') : '载入中';
-    if (job?.locked && !editingMessage) get('canvasWorkbenchMessage').textContent = '该角色已确认锁定防误改；如需继续调参请先点上方「解锁」。';
+    if (!editingMessage) {
+      const reviewLabel = agentReviewLabel(job);
+      get('canvasWorkbenchMessage').textContent = job?.locked
+        ? '该角色已确认锁定防误改；如需继续调参请先点上方「解锁」。'
+        : dirty ? '先保存烘焙，再确认锁定。'
+        : reviewLabel ? '自查提示：' + reviewLabel + '。不影响你直接签收。' : get('canvasWorkbenchMessage').textContent;
+    }
     onStatus({ busy: busy || job?.status === 'running', ready });
   }
 
@@ -226,17 +257,20 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     get('canvasMotionFloor').replaceChildren(...motionFloorLines(motion, job.human_preview)
       .map(line => element('li', '', line)));
     const general = job.canvas_diagnostics?.general_rig_gates;
-    const reviewChecks = general ? generalChecks
+    const pendingReview = job.canvas_diagnostics?.review_policy === 'p4-pending-review' && !general;
+    const reviewChecks = (general || pendingReview) ? generalChecks
       : job.human_preview ? { original_rest: '静帧保留原画', independent_motion: '至少两个独立运动组' } : stageChecks;
     const results = job.human_preview?.gates || general || job.canvas_checks;
     for (const listId of ['canvasHardChecks', 'canvasReviewChecks']) {
       get(listId).replaceChildren(...Object.entries(reviewChecks).map(([key, text]) => {
         const pass = results?.[key];
-        const prefix = pass === null ? '待复核 · ' : pass ? '✓ ' : '！';
+        const label = gateStatusLabel(key, pass, job.human_preview?.unmeasured_gates);
+        const prefix = pass === true ? '✓ ' : pass === false ? '！' : label + ' · ';
         return element('li', pass === false ? 'cw-check-fail' : '', prefix + text);
       }));
     }
     const warnings = [...(job.canvas_diagnostics?.cleanup?.warnings ?? []), ...(job.canvas_diagnostics?.exposure_stress?.warnings ?? [])];
+    const reviewNotes = visibleReviewNotes(job.human_preview, job.canvas_diagnostics);
     const pressure = job.canvas_diagnostics?.exposure_stress;
     const result = get('canvasStressResult');
     if (pressure?.levels?.['1.5x']) {
@@ -247,10 +281,11 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
         '；150% '+high+' px（仅提示）'+(ghost == null ? '' : '；150% 重影 '+ghost+' px（仅提示）');
     } else { result.textContent = '当前版本未生成压力体检，请重新保存预览。'; }
     const labels = new Map(rows.map(row => [row.name, row.label]));
-    const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length && motion?.status !== 'fail';
+    const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length && !reviewNotes.length && motion?.status !== 'fail';
     banner.textContent = [motion?.status === 'fail' ? (job.human_preview ? '动作提示 · 查看「检查与导出」' : '动作底线未过 · 查看「检查与导出」') : '',
+      reviewNotes.length ? '提示：' + reviewNotes.join('；') : '',
       warnings.length ? warnings.length + ' 条分层提醒 · 建议查看接缝特写' : ''].filter(Boolean).join('；');
-    get('canvasLayerWarnings').replaceChildren(...warnings.map(warning => {
+    get('canvasLayerWarnings').replaceChildren(...reviewNotes.map(line => element('li', '', '提示：' + line)), ...warnings.map(warning => {
       const name = labels.get(warning.layer) ?? '局部';
       const text = warning.code === 'max_slider_exposure'
         ? Math.round(warning.gain*100)+'% 动作压力下发现露底，最大单处 '+warning.largest_region_px+' px'
@@ -380,9 +415,12 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
 
   async function save(signAfter = false) {
     if (isLocked()) return;
-    if (signAfter && (isDirty() || !get('canvasWatched').checked || !get('canvasReviewer').value.trim()
-        || (job?.motion_floor_required && !get('canvasReferenceWatched').checked))) {
-      selectTab('Review'); message('请先保存、实际观看并完成验收声明。'); return;
+    if (signAfter && signoffBlockReason({
+      dirty: isDirty(), locked: false, watched: get('canvasWatched').checked,
+      needsComparison: Boolean(job?.motion_floor_required),
+      comparisonWatched: get('canvasReferenceWatched').checked,
+    })) {
+      selectTab('Review'); message(isDirty() ? '先保存烘焙' : '请先实际观看并完成验收声明。'); return;
     }
     const activate = requiresActivation();
     let target = job;
@@ -400,7 +438,7 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
       if (signAfter && activate) { selectTab('Review'); message('原本静止的部位已激活，请重新看完并确认这版。'); return; }
       if (signAfter) {
         message('正在保存验收记录…');
-        const signed = await post('user-signoff', {decision:'pass', reviewer:get('canvasReviewer').value.trim(),
+        const signed = await post('user-signoff', {decision:'pass',
           full_loop_observed:get('canvasWatched').checked, original_and_modules_viewed:get('canvasWatched').checked,
           reference_comparison_observed:get('canvasReferenceWatched').checked}, target, selection);
         if (!signed || !selection.isCurrent() || job !== signed) return;
@@ -470,7 +508,6 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
   };
   get('canvasWatched').onchange = drawActionState;
   get('canvasReferenceWatched').onchange = drawActionState;
-  get('canvasReviewer').oninput = drawActionState;
   get('canvasSeamButton').onclick = () => {
     selectTab('Review'); get('canvasSeamLink').focus({preventScroll:true});
     get('canvasSeamLink').scrollIntoView({block:'nearest'});

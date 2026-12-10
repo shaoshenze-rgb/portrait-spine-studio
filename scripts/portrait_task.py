@@ -23,6 +23,32 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_UNMEASURED_HUMAN_GATES = ('no_gaps', 'one_object_per_part', 'no_visible_effect_cut')
+
+
+def pending_selfcheck_view(job):
+    """List human gates. An unmeasured P4 preview must not look like an empty list."""
+    measured = (job.get('canvas_diagnostics') or {}).get('general_rig_gates')
+    if not isinstance(measured, dict) or not measured:
+        return {'job_id': job.get('job_id'), 'status': 'not_computed',
+                'pending_gates': list(_UNMEASURED_HUMAN_GATES)}
+    return {'job_id': job.get('job_id'), 'status': 'computed',
+            'pending_gates': [key for key, value in measured.items() if value is None]}
+
+
+def parse_selfcheck_gates(items):
+    """Each human gate is one --gate name=pass|fail. A repeated name is an error."""
+    gates = {}
+    for item in items or []:
+        name, separator, value = str(item).partition('=')
+        if not separator or not name or value not in ('pass', 'fail'):
+            raise ValueError('人工门结论只能是 pass 或 fail')
+        if name in gates:
+            raise ValueError(f'人工门 {name} 重复了，请只保留一个结论')
+        gates[name] = value == 'pass'
+    return gates
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='通过当前 Cindy 对话准备立绘、提交分析并查看本机任务。应用不直接调用模型。')
     parser.add_argument('--base-url', default='http://127.0.0.1:8765', help='本机 Studio 地址；默认 http://127.0.0.1:8765')
@@ -49,6 +75,16 @@ def main(argv=None) -> int:
     selfcheck = sub.add_parser('general-rig-selfcheck', help='保存当前通用拆绑预览的实际复核记录')
     selfcheck.add_argument('--job', required=True)
     selfcheck.add_argument('--evidence', required=True, type=Path)
+    record = sub.add_parser('selfcheck', help='执行方或 lead 记录当前版本的人工复核')
+    record.add_argument('--job', required=True)
+    record.add_argument('--list-pending', action='store_true', help='只列出当前待人工复核的门，不写入')
+    record.add_argument('--role', choices=('executor', 'lead'))
+    record.add_argument('--reviewer')
+    record.add_argument('--frames', help='逗号分隔的帧号，至少 8 个')
+    record.add_argument('--gate', action='append', default=[], help='每个人工门单独传一次，例如 --gate no_gaps=pass')
+    record.add_argument('--full-loop-observed', action='store_true')
+    record.add_argument('--seams-at-100', action='store_true')
+    record.add_argument('--fix-note', default='')
     generate = sub.add_parser('generate', help='确认已有绑定后生成动画；仅在本次任务已授权验收时使用')
     generate.add_argument('--job', required=True)
     generate.add_argument('--module-review', required=True, type=Path, help='实际查看当前原图及每个完整模块后的观察JSON，绑定确认与语义复核一次提交')
@@ -118,6 +154,19 @@ def main(argv=None) -> int:
         elif args.command == 'general-rig-selfcheck':
             output = request('/api/jobs/' + args.job + '/general-rig-selfcheck',
                              json.loads(args.evidence.read_text(encoding='utf-8')))
+        elif args.command == 'selfcheck' and args.list_pending:
+            output = pending_selfcheck_view(request('/api/jobs/' + args.job))
+        elif args.command == 'selfcheck':
+            if not args.role or not args.reviewer or not args.frames:
+                raise ValueError('记录复核需要 --role、--reviewer 和 --frames')
+            current = request('/api/jobs/' + args.job)
+            frames = [int(item) for item in args.frames.split(',') if item.strip()]
+            gates = parse_selfcheck_gates(args.gate)
+            output = request('/api/jobs/' + args.job + '/general-rig-selfcheck', {
+                'expected_rig_version': current['rig_version'], 'role': args.role,
+                'reviewer': args.reviewer, 'frames': frames, 'gates': gates,
+                'full_loop_observed': args.full_loop_observed, 'seams_at_100_percent': args.seams_at_100,
+                'fix_note': args.fix_note})
         elif args.command == 'generate':
             output = request('/api/jobs/' + args.job + '/confirm-rig',
                              {'module_review': json.loads(args.module_review.read_text(encoding='utf-8'))})
@@ -134,6 +183,8 @@ def main(argv=None) -> int:
         else:
             output = request('/api/jobs/' + args.job)
         output['page_url'] = args.base_url.rstrip('/') + '/?job=' + output['job_id']
+        from src.gates.human_preview import review_ready_label
+        output['review_label'] = review_ready_label(output['page_url'])
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 1 if output.get('status') == 'failed' else 0
     except urllib.error.HTTPError as exc:
@@ -149,24 +200,46 @@ def main(argv=None) -> int:
 
 
 def _refresh_targets(args):
-    work_dir = args.work_dir.resolve()
+    raw_work = Path(args.work_dir)
+    if raw_work.is_symlink():
+        raise ValueError('Studio 工作目录不能是符号链接')
+    work_dir = raw_work.resolve()
     targets = []
     for job in args.job:
-        job_dir = (work_dir / job).resolve()
+        if not isinstance(job, str) or Path(job).name != job or job in ('.', '..'):
+            raise ValueError('--job 必须是工作目录下的任务名')
+        raw_job = work_dir / job
+        if raw_job.is_symlink():
+            raise ValueError('--job 不能是符号链接')
+        job_dir = raw_job.resolve()
         try:
             job_dir.relative_to(work_dir)
         except ValueError as exc:
             raise ValueError('--job 越过 Studio 工作目录') from exc
         meta_path = job_dir / 'job-state.json'
-        if not meta_path.is_file():
+        if meta_path.is_symlink() or not meta_path.is_file():
             raise ValueError('找不到任务元数据：' + str(meta_path))
         meta = json.loads(meta_path.read_text(encoding='utf-8'))
-        canvas_output = Path(str(meta.get('canvas_output') or ''))
-        if not canvas_output.is_dir():
-            raise ValueError('任务没有已发布预览目录：' + job)
+        raw_output = meta.get('canvas_output')
+        revision = meta.get('canvas_revision')
+        if not isinstance(raw_output, str) or not raw_output or type(revision) is not int:
+            raise ValueError('验收目录与当前版本不一致：' + job)
+        raw_canvas = Path(raw_output)
+        if raw_canvas.is_symlink():
+            raise ValueError('预览目录不能是符号链接：' + job)
+        try:
+            canvas_output = raw_canvas.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError('任务没有已发布预览目录：' + job) from exc
+        expected = (job_dir / f'canvas-r{revision}').resolve()
+        if canvas_output != expected or not canvas_output.is_dir():
+            raise ValueError('验收目录与当前版本不一致：' + job)
         targets.append({'kind': 'job', 'id': job, 'job_dir': job_dir, 'canvas_output': canvas_output})
     for production in args.production:
-        out = production.resolve()
+        raw = Path(production)
+        if raw.is_symlink():
+            raise ValueError('production 目录不能是符号链接：' + str(production))
+        out = raw.resolve()
         if not out.is_dir():
             raise ValueError('找不到 production 目录：' + str(production))
         targets.append({'kind': 'production', 'id': out.name, 'canvas_output': out})
@@ -202,6 +275,10 @@ def refresh_diagnostics_command(args) -> int:
                     meta_path = target['job_dir'] / 'job-state.json'
                     meta = json.loads(meta_path.read_text(encoding='utf-8'))
                     meta['canvas_diagnostics'] = diagnostics
+                    from src.gates.human_preview import rest_fidelity_pass
+                    checks = dict(meta.get('canvas_checks') or {})
+                    checks['original_rest_fidelity'] = rest_fidelity_pass(diagnostics)
+                    meta['canvas_checks'] = checks
                     atomic_write_json(meta_path, meta, within=target['job_dir'])
             after_files = sorted(child.name for child in out.iterdir()) if out.is_dir() else []
             rows.append({

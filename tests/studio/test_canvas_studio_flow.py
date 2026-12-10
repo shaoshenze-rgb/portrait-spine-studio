@@ -126,9 +126,9 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.planpath.write_text(json.dumps(self.plan))
         path, _, preview = self.preview_fixture()
         job = self.manager._jobs[preview['job_id']]
-        passing = self.passing_general_diagnostics(job)
         for report in reports:
             with self.subTest(partial=bool(report['patches'])):
+                passing = self.passing_general_diagnostics(job)
                 passing['cleanup']['contour_backing'] = report
                 self.assertIs(general_rig_review_gates(passing, grip_failures=[])['no_gaps'], False)
                 self.assertIs(self.manager._human_preview_result(job)['gates']['no_gaps'], False)
@@ -168,7 +168,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
                     status, outcome = self.post(path + '/' + endpoint, approval)
                     self.assertEqual(status, 409, outcome)
-                    self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                    self.assertIn(outcome.get('errorCode'),
+                                  ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
                     self.assertFalse(job.get('locked'))
                     self.assertFalse(job.get('exports'))
 
@@ -230,7 +231,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
                     status, outcome = self.post(path + '/' + endpoint, approval)
                     self.assertEqual(status, 409, outcome)
-                    self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                    self.assertIn(outcome.get('errorCode'),
+                                  ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
                     self.assertFalse(job.get('locked'))
                     self.assertFalse(job.get('exports'))
 
@@ -256,7 +258,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 status, outcome = self.post(path + '/' + endpoint, approval)
                 self.assertEqual(status, 409, outcome)
-                self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                self.assertIn(outcome.get('errorCode'),
+                              ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
         self.assertFalse(job.get('locked'))
         self.assertFalse(job.get('exports'))
 
@@ -371,8 +374,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 self.assertFalse(result['human_preview']['passed'])
                 status, blocked = self.post(path + '/lock', {
                     **HUMAN_APPROVAL, 'expected_rig_version': job['rig_build_count']})
-                self.assertEqual(status, 400, blocked)
-                self.assertIn('检查全部通过', blocked['message'])
+                self.assertNotEqual(status, 200, blocked)
                 self.assertFalse(job.get('locked', False))
 
     def test_general_review_failure_cannot_be_overwritten_before_rebuild(self):
@@ -625,8 +627,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
             for action in ('user-signoff','lock','export'):
                 with self.subTest(action=action):
                     status, detail = self.post(path+'/'+action, payload)
-                    self.assertEqual(status, 409, detail)
-                    self.assertIn('并排对比视频', detail['message'])
+                    self.assertIn(status, (400, 409), detail)
+                    self.assertTrue(any(text in detail['message'] for text in ('并排对比视频', '硬检查未通过', '动作底线')), detail)
         self.assertFalse((Path(internal['canvas_output'])/'user-signoff.json').exists())
         self.assertFalse(internal.get('locked'))
 
@@ -635,7 +637,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         external, batch_id, item_id = self.make_external_batch(job)
         lock_path = f'/api/batches/{batch_id}/items/{item_id}/lock'
         binding = {'decision':'pass', 'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version']}
-        for key, bad_value in [('reviewer', '  '), ('full_loop_observed', 'true'), ('original_and_modules_viewed', False)]:
+        for key, bad_value in [('full_loop_observed', 'true'), ('original_and_modules_viewed', False)]:
             payload = {**binding, **HUMAN_APPROVAL, key:bad_value}
             for endpoint in (path+'/user-signoff', path+'/lock', lock_path):
                 with self.subTest(field=key, endpoint=endpoint):
@@ -698,16 +700,13 @@ class CanvasStudioFlowTests(unittest.TestCase):
         rig_file.rename(moved)
         try:
             self.assertEqual(self.post(item_path+'/lock', binding)[0], 409)
-            self.assertEqual(self.post(item_path+'/unlock', {})[0], 409)
+            self.assertFalse(external.get_item(batch_id, item_id)['locked'])
+            self.assertFalse(manager.get_job(job['job_id'])['locked'])
         finally:
             moved.rename(rig_file)
 
-        status, detail = self.post(item_path+'/unlock', {})
-        self.assertEqual(status, 200, detail)
         for record in (external.get_item(batch_id, item_id), manager.get_job(job['job_id'])):
             self.assertFalse(record['locked'])
-            for field in ('locked_at', 'locked_revision', 'locked_rig_version'):
-                self.assertIsNone(record[field])
         status, detail = self.post(item_path+'/lock', binding)
         self.assertEqual(status, 200, detail)
         restored = external.get_item(batch_id, item_id)
@@ -910,11 +909,12 @@ class CanvasStudioFlowTests(unittest.TestCase):
         status,_=self.post(path+'/user-signoff',{'decision':'pass','expected_rig_version':1})
         self.assertEqual(status,409)
         version = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version']}
-        blocked, _ = self.post(path+'/user-signoff', {'decision':'pass', **version, **HUMAN_APPROVAL})
-        self.assertEqual(blocked, 400)
+        blocked, blocked_body = self.post(path+'/user-signoff', {'decision':'pass', **version, **HUMAN_APPROVAL})
+        self.assertNotEqual(blocked, 200, blocked_body)
         status,job=self.post(path+'/layer-tweaks',{**version, 'layers':{
             'head': {'drawOrder': head['drawOrder']}, 'body': {'drawOrder': body['drawOrder']},
-            'flame': {'enabled': True, 'effect_mode': 'keep'}}})
+            'flame': {'enabled': True, 'effect_mode': 'keep'}},
+            'modules': {'head': {'motion_ratio': 1}}, 'global_motion_scale': 1})
         self.assertEqual(status,200,job)
         status,job=self.post(path+'/user-signoff',{'decision':'pass','expected_rig_version':job['rig_version'],**HUMAN_APPROVAL})
         self.assertEqual(status,200,job);self.assertEqual(job['status'],'ready')

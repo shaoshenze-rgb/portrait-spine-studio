@@ -32,6 +32,34 @@ export function motionFloorLines(report, humanPreview) {
   return lines;
 }
 
+export function signoffBlockReason({dirty, locked, watched, needsComparison, comparisonWatched, failedGates = []}) {
+  if (locked) return '已锁定';
+  if (dirty) return '先保存烘焙';
+  if (!watched) return '请先确认已观看完整循环';
+  if (needsComparison && !comparisonWatched) return '请先确认已观看官网并排视频';
+  if (failedGates.length) return '未通过：' + failedGates.join('、');
+  return '';
+}
+
+export function gateStatusLabel(key, value, unmeasuredGates) {
+  if (value === true) return '通过';
+  if (value === false) return '未通过';
+  return (unmeasuredGates || []).includes(key) ? '尚未测量，签收时复测' : '待人工复核';
+}
+
+export function visibleReviewNotes(humanPreview, diagnostics) {
+  const lines = [];
+  const add = (line) => {
+    const text = typeof line === 'string' ? line.trim() : '';
+    if (text && !lines.includes(text)) lines.push(text);
+  };
+  for (const line of humanPreview?.warnings || []) add(line);
+  if (diagnostics?.review_policy === 'p4-pending-review') {
+    for (const line of diagnostics.review_warnings || []) add(line);
+  }
+  return lines;
+}
+
 export function batchStopLabels(summary) {
   if (!summary) return { count: '', pause: '' };
   const { hard_gate_failure_count: count, hard_gate_failure_limit: limit } = summary;

@@ -52,21 +52,27 @@ class PreviewRefreshFixture:
         body[5:20, 5:35] = self.art[5:20, 5:35]
         body[20:30, 5:20] = self.art[20:30, 5:20]
         _write_png(self.parts_dir / 'parts' / 'body.png', body)
+        def _sha(path):
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        body_sha = _sha(self.parts_dir / 'parts' / 'body.png')
+        glow_sha = _sha(self.parts_dir / 'parts' / 'fx_glow.png')
+        setup_sha = _sha(setup_path)
         self.material = {
             'canvas': [40, 40],
             'materialMode': 'canvas_layers',
             'originalSource': str(raw_path),
             'originalSourceSHA256': raw_sha,
             'source': str(self.out / '.preview-staging-old' / 'contour-backing' / 'material' / 'setup_composite.png'),
+            'sourceSHA256': setup_sha,
             'solidAlphaNormalization': normalization,
             'parts': [
                 {'name': 'body', 'kind': 'hard', 'drawOrder': 0, 'enabled': True,
-                 'image': 'parts/body.png',
-                 'canvasLayer': {'image': 'parts/body.png', 'sha256': 'x',
+                 'image': 'parts/body.png', 'imageSHA256': body_sha,
+                 'canvasLayer': {'image': 'parts/body.png', 'sha256': body_sha,
                                   'provenance': {'operation': operation}}},
                 {'name': 'fx_glow', 'kind': 'effect', 'drawOrder': 1, 'enabled': True,
-                 'image': 'parts/fx_glow.png',
-                 'canvasLayer': {'image': 'parts/fx_glow.png', 'sha256': 'x',
+                 'image': 'parts/fx_glow.png', 'imageSHA256': glow_sha,
+                 'canvasLayer': {'image': 'parts/fx_glow.png', 'sha256': glow_sha,
                                   'provenance': {'operation': 'psd-native-layer'}}},
             ],
         }

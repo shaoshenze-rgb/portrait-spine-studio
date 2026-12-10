@@ -786,7 +786,7 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
                                'bbox':[v*4 for v in regions[0]['bbox']]}
     arms=[m for m in modules if m.get('role') in ('arm','upper_arm','forearm','hand')]
     anchors=[m for m in modules if m.get('role') in ('head','torso','body')]
-    rows=[];rigid_error=0.
+    rows=[];rigid_error=0.;rigid_where=None
     for arm in arms:
         for anchor in anchors:
             record={'pair':[anchor['id'],arm['id']],'max_relative_angle_degrees':0.,'time':0.}
@@ -808,8 +808,25 @@ def inspect_dynamic(renderer, frames, original, out_dir, *, parts_dir=None, mate
         for m in modules:
             if m.get('shape')=='rigid' and m.get('partClass') != 'effect':
                 matrix=renderer.sk.by_name[m['bone']].matrix()[:,:2]
-                rigid_error=max(rigid_error,float(np.abs(np.linalg.svd(matrix,compute_uv=False)-1).max()))
+                deviation=float(np.abs(np.linalg.svd(matrix,compute_uv=False)-1).max())
+                if deviation>=rigid_error:
+                    rigid_error=deviation
+                    boxes=[]
+                    for mask_path in m.get('visibleMasks') or []:
+                        try:
+                            with Image.open(mask_path) as mask_image:
+                                alpha=np.asarray(mask_image.convert('L'))
+                        except (OSError, ValueError):
+                            continue
+                        ys,xs=np.nonzero(alpha>8)
+                        if xs.size:
+                            boxes.append((int(xs.min()),int(ys.min()),int(xs.max())+1,int(ys.max())+1))
+                    bbox=([min(box[0] for box in boxes),min(box[1] for box in boxes),
+                           max(box[2] for box in boxes),max(box[3] for box in boxes)] if boxes else None)
+                    rigid_where={'part':m.get('id'),'time':t,'bbox':bbox}
     report['rigid_max_singular_deviation']=rigid_error
+    if rigid_where:
+        report['rigid_max_singular_where']=rigid_where
     # Planted weapon tips must stay within 0.5px of their rest ground contact
     # for the whole loop. Drift is measured on the actual skinned mesh
     # vertices nearest the rest contact point, so an open lift-off gap cannot

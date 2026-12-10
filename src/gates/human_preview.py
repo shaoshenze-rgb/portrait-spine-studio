@@ -1,15 +1,24 @@
 """P4 visual review: only original-art fidelity and real independent motion are quality gates."""
+import re
+
 from src.gates.contact_motion import MIN_REVIEW_MOTION_GROUPS, original_rest_pass
 from src.gates.motion_floor import LABELS
 from src.gates.p4_batch import P4_REVIEW_POLICY
 from src.gates.preview_diagnostics import primary_pressure_status
 
-
 REVIEW_POLICY = 'original-rest-independent-motion-v1'
 READY_LABEL = '已跑完，待用户审核'
+_STUDIO_PAGE = re.compile(r'^http://127\.0\.0\.1(?::\d{1,5})?/\?(?:job|batch)=[A-Za-z0-9_-]{1,80}$')
 GENERAL_RIG_GATE_KEYS = ('original_rest', 'independent_motion', 'no_gaps',
                          'no_deformation', 'one_object_per_part', 'no_visible_effect_cut')
 REVIEW_GATE_KEYS = ('original_rest', 'independent_motion')
+
+
+def review_ready_label(page_url):
+    """Return the handoff label only for an openable local Studio page."""
+    if isinstance(page_url, str) and _STUDIO_PAGE.fullmatch(page_url.strip()):
+        return READY_LABEL
+    return None
 
 
 def validate_signoff_gate_evidence(diagnostics, *, general_rig_contract=False):
@@ -31,16 +40,13 @@ def validate_signoff_gate_evidence(diagnostics, *, general_rig_contract=False):
     """
     diagnostics = diagnostics or {}
     policy = diagnostics.get('review_policy')
-    if policy == P4_REVIEW_POLICY:
+    # A P4 or unknown policy can continue only after the trusted general-rig
+    # contract has already produced the six gates. Otherwise it still refuses.
+    if not general_rig_contract and policy == P4_REVIEW_POLICY:
         return '诊断为 P4 待审核批次产物，不能直接签收、锁定或导出'
-    if policy not in (None, REVIEW_POLICY):
+    if not general_rig_contract and policy not in (None, REVIEW_POLICY):
         return '诊断带有未知审核策略，不能签收、锁定或导出'
     if not general_rig_contract:
-        # The six-gate vocabulary belongs to general rigs alone. A plain
-        # motion-floor job legitimately carries REVIEW_POLICY with only the
-        # two review gates; its contract is exact keys, boolean values, both
-        # true. Anything else under this policy rejects, but a legacy canvas
-        # job without any review evidence still walks the old path.
         if policy == REVIEW_POLICY:
             gates = diagnostics.get('review_gates')
             if not isinstance(gates, dict) or sorted(gates.keys()) != sorted(REVIEW_GATE_KEYS):
@@ -52,7 +58,6 @@ def validate_signoff_gate_evidence(diagnostics, *, general_rig_contract=False):
                     return '动作底线门 {} 未通过，不能签收、锁定或导出'.format(key)
         return None
     gates = diagnostics.get('general_rig_gates')
-    gates = diagnostics.get('general_rig_gates')
     if not isinstance(gates, dict):
         return '通用拆绑诊断缺少六项硬门证据，不能签收、锁定或导出'
     if sorted(gates.keys()) != sorted(GENERAL_RIG_GATE_KEYS):
@@ -63,21 +68,21 @@ def validate_signoff_gate_evidence(diagnostics, *, general_rig_contract=False):
     return None
 
 
+def rest_fidelity_pass(diagnostics):
+    """One rest verdict for generation, remeasure, sign-off and export."""
+    if diagnostics.get('canvas_intake_material'):
+        from src.gates.contact_motion import canvas_intake_rest_pass
+        coverage = diagnostics.get('original_rest_coverage') or {}
+        return all(canvas_intake_rest_pass(diagnostics.get(key), coverage.get(key) or {})
+                   for key in ('original_material_composite_diff', 'original_rest_composite_diff'))
+    return original_rest_pass(diagnostics)
+
+
 def review_gates(diagnostics):
     motion = diagnostics.get('motion_floor') or {}
     grouping = motion.get('independent_motion_groups') or {}
     count = grouping.get('review_moving_count')
-    if diagnostics.get('canvas_intake_material'):
-        # Approved relaxed rest gate for Canvas mixed-intake portraits
-        # (user approval 2026-12-08): premultiplied maxRGBA <= 64 with zero
-        # missing/extra content pixels. Pure-PSD materials keep byte-exactness.
-        from src.gates.contact_motion import canvas_intake_rest_pass
-        coverage = diagnostics.get('original_rest_coverage') or {}
-        rest_ok = all(canvas_intake_rest_pass(diagnostics.get(key), coverage.get(key) or {})
-                      for key in ('original_material_composite_diff', 'original_rest_composite_diff'))
-    else:
-        rest_ok = original_rest_pass(diagnostics)
-    return {'original_rest': rest_ok,
+    return {'original_rest': rest_fidelity_pass(diagnostics),
             'independent_motion': type(count) is int and count >= MIN_REVIEW_MOTION_GROUPS}
 
 
@@ -87,6 +92,8 @@ def has_contour_backing_limit(diagnostics):
     stored report here, so this function deliberately ignores any advisory
     marker in the diagnostics."""
     contour = (diagnostics.get('cleanup') or {}).get('contour_backing') or {}
+    if not isinstance(contour, dict):
+        return False
     return bool(contour.get('needs_review'))
 
 

@@ -26,7 +26,7 @@ from src.pipeline.canvas_layer_rig import compile_canvas_layer_bindings
 from src.pipeline.build_rig import build_rig
 from src.render.renderer import SpineRenderer, find_ffmpeg, write_preview_mp4, over_bg
 from src.export.exporter import export_standalone_html
-from src.gates.contact_motion import (compare_premultiplied_rgba as _diff, original_rest_pass,
+from src.gates.contact_motion import (compare_premultiplied_rgba as _diff,
                                      premultiply_rgba as _pm, rest_difference_pass)
 from src.gates.p4_batch import P4_REVIEW_POLICY
 
@@ -176,6 +176,8 @@ class FrameSequence:
     def __iter__(self): return iter(self.frames)
 
 
+def _motion_default_root(explicit):
+    return Path(explicit) if explicit else None
 def _refresh_published_preview_evidence(out, diagnostics):
     """Recompute evidence digests after publish-time path rewrites.
 
@@ -220,7 +222,7 @@ def _refresh_published_preview_evidence(out, diagnostics):
 def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                 character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
                 cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False,
-                auto_calibrate=False, review_policy=None, _staged=False):
+                auto_calibrate=False, motion_defaults_dir=None, review_policy=None, _staged=False):
     """Under the P4 pending-review policy the preview is always rendered into
     a fresh randomly-named staging directory next to the output, verified
     against the two hard gates, and only then published with a single atomic
@@ -230,8 +232,6 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
         from src.pipeline.safe_fs import atomic_write_json, make_staging_dir, rewrite_absolute_path_prefixes
         from src.gates.p4_batch import is_p4_review_character, p4_hard_gates_pass, verify_p4_material
 
-        # Verify eligibility and material identity before allocating anything:
-        # a rejected caller must never leave quarantined staging debris behind.
         parts_dir_check = Path(parts_dir).resolve()
         if not is_p4_review_character(character):
             raise ValueError('review policy {} is restricted to the approved P4 batch characters; '
@@ -255,7 +255,8 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                 parts_dir, plan_path, staging, evidence_root=evidence_root, character=character,
                 preset=preset, fps=fps, gain=gain, cleanup=cleanup, tweaks=tweaks,
                 recover_missing=recover_missing, motion_floor_required=motion_floor_required,
-                auto_calibrate=auto_calibrate, review_policy=review_policy, _staged=True)
+                auto_calibrate=auto_calibrate, motion_defaults_dir=motion_defaults_dir,
+                review_policy=review_policy, _staged=True)
         except BaseException as exc:
             atomic_write_json(staging / 'preview-failed.json',
                               {'status': 'failed', 'reason': type(exc).__name__, 'message': str(exc)[:2000]},
@@ -298,13 +299,14 @@ def run_preview(parts_dir, plan_path, out_dir, *, evidence_root=None,
                              character=character, preset=preset, fps=fps, gain=gain, cleanup=cleanup,
                              tweaks=tweaks, recover_missing=recover_missing,
                              motion_floor_required=motion_floor_required,
-                             auto_calibrate=auto_calibrate, review_policy=review_policy, _staged=_staged)
+                             auto_calibrate=auto_calibrate, motion_defaults_dir=motion_defaults_dir,
+                             review_policy=review_policy, _staged=_staged)
 
 
 def _run_preview_impl(parts_dir, plan_path, out_dir, *, evidence_root=None,
                       character='canvas_layers', preset='agile_full', fps=30, gain=1.0,
                       cleanup=False, tweaks=None, recover_missing=True, motion_floor_required=False,
-                      auto_calibrate=False, review_policy=None, _staged=False):
+                      auto_calibrate=False, motion_defaults_dir=None, review_policy=None, _staged=False):
     parts_dir, plan_path = Path(parts_dir).resolve(), Path(plan_path).resolve()
     out = Path(out_dir).resolve()
     if not isinstance(fps, int) or fps <= 0: raise ValueError('fps must be a positive integer')
@@ -337,7 +339,10 @@ def _run_preview_impl(parts_dir, plan_path, out_dir, *, evidence_root=None,
         raise ValueError('Use a new output directory; existing previews are preserved')
     plan = json.loads(plan_path.read_text(encoding='utf-8'))
     source_parts_dir = parts_dir
+    from src.studio.character_motion_defaults import merge_saved_motion_tweaks
     from src.pipeline.module_rig import canvas_motion_policy
+    tweaks = merge_saved_motion_tweaks(parts_dir, plan, tweaks, _motion_default_root(motion_defaults_dir),
+                                       character=character)
     requests, effective = canvas_motion_policy(plan, tweaks)
     material_tweaks = {'layers': (tweaks or {}).get('layers', {})}
     from src.pipeline.canvas_layer_cleanup import inspect_canvas_parts_warnings, prepare_canvas_parts
@@ -651,50 +656,27 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         'new_canvas_calls': 0, 'visual_review': 'pending', 'export_approved': False,
         'files': {str(p.relative_to(out)): p.stat().st_size for p in paths},
     }
+    from src.gates.human_preview import rest_fidelity_pass
+    from src.studio.signoff_recheck import canvas_intake_material, refresh_rest_gate_evidence
+    if canvas_intake_material(material):
+        diagnostics = refresh_rest_gate_evidence(
+            diagnostics, out=out, parts_dir=parts_dir, material=material,
+            frame_zero=np.asarray(frame_zero), evidence_root=evidence_root)
     if motion_floor is not None:
         from src.gates.human_preview import REVIEW_POLICY, review_gates, review_warnings
         sync_path = out / 'contact-sync.json'
         if sync_path.is_file():
             diagnostics['contact_sync'] = json.loads(sync_path.read_text())
-        if canvas_intake_material:
-            from src.gates.contact_motion import (alpha_coverage_divergence, canvas_intake_rest_pass,
-                                                  fx_translucent_overlay_mask)
-            frame_zero_arr = np.asarray(frame_zero)
-            ref_arr_straight = np.asarray(Image.open(material['source']).convert('RGBA'))
-            # Solid-core rgbOnly rule (user approval 2026-12-09, "按推荐"):
-            # overlay interiors of translucent fx/water/glow parts are exempt
-            # from the alpha-exact rgb gauge; the solid remainder is not.
-            overlay_rows = []
-            for part in material.get('parts') or []:
-                row = dict(part)
-                rel = part.get('image')
-                if rel and not Path(str(rel)).is_absolute():
-                    row['image'] = str(parts_dir / rel)
-                overlay_rows.append(row)
-            fx_mask = fx_translucent_overlay_mask(overlay_rows, source_arr.shape[:2])
-            coverage_pairs = {
-                'original_material_composite_diff': alpha_coverage_divergence(
-                    ref_arr_straight, source_arr, fx_overlay_mask=fx_mask),
-                'original_rest_composite_diff': alpha_coverage_divergence(
-                    frame_zero_arr, source_arr, fx_overlay_mask=fx_mask),
-            }
-            diagnostics['original_rest_coverage'] = coverage_pairs
-            diagnostics['original_rest_gate'] = 'canvas_intake_relaxed'
-            rest_ok = all(canvas_intake_rest_pass(diagnostics[key], coverage_pairs[key])
-                          for key in coverage_pairs)
-        else:
-            diagnostics['original_rest_gate'] = 'strict'
-            rest_ok = original_rest_pass(diagnostics)
-        if not rest_ok:
+        if not rest_fidelity_pass(diagnostics):
             motion_floor['status'] = 'fail'
+            from src.gates.contact_motion import canvas_intake_rest_pass, rest_difference_pass
+            coverage = diagnostics.get('original_rest_coverage') or {}
             for key in ('original_material_composite_diff', 'original_rest_composite_diff'):
-                gate_input = diagnostics[key]
-                coverage = (diagnostics.get('original_rest_coverage') or {}).get(key)
-                passed = (canvas_intake_rest_pass(gate_input, coverage) if canvas_intake_material
-                          else rest_difference_pass(gate_input))
-                if not passed:
-                    motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **gate_input,
-                                                   **(coverage or {})})
+                failed = (not canvas_intake_rest_pass(diagnostics.get(key), coverage.get(key) or {})
+                          if diagnostics.get('canvas_intake_material')
+                          else not rest_difference_pass(diagnostics.get(key)))
+                if failed:
+                    motion_floor['issues'].append({'code': 'original_rest_composite_changed', 'comparison': key, **(diagnostics.get(key) or {})})
         diagnostics['source_sha256'] = material['originalSourceSHA256']
         diagnostics['motion_floor'] = motion_floor
         diagnostics['review_policy'] = review_policy or REVIEW_POLICY

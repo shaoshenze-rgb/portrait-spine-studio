@@ -4,7 +4,7 @@
 
 通用预览计划写入 `"general_rig": true`。混层以同一真实画布图层声明多个物件，并在 `object_masks` 中按分件 ID 提供全幅 RGBA 二值掩码的 `image` 和 `sha256`。原层的非透明像素必须恰好被一个掩码覆盖。局部修补证据见清理报告，每次 Studio 重跑填写 `--repair-action local_repair|canvas_patch|resplit` 和 `--repair-note`。
 
-执行方与 lead 分别复核当前版本，各用 `scripts/portrait_task.py general-rig-selfcheck --job … --evidence …` 提交一份记录。两份 JSON 的 `role` 分别是 `executor`、`lead`，各填实际 `reviewer`，同一人名不能提交两个角色。每份还要提供 `expected_rig_version`、至少八个不同的 0 起始 `frames`、`full_loop_observed: true`、`seams_at_100_percent: true`，以及 `gates` 中待复核项的布尔结果。碰边特效的可见切口由两人各自看完整段后明确填写 `no_visible_effect_cut`。机器可以约束边缘锚点，但无法可靠区分原画硬边与移进画面内的切口。发现问题时可把机器通过项补记为失败，并在 `fix_note` 写明部件、帧号、放大图和处理建议。任一复核失败后，该版本持续被拦截，须重建并重新提交两份记录。两份同版记录齐全且六项均通过后，才进入用户审核。Studio 的分件下拉菜单记录分类修正，打回时附在备注里。
+执行方与 lead 的双人复核仍可记录，只作为交付前自查提示，不阻止用户本人签收。用户在页面勾选已看完整循环后点「确认验收」或「确认锁定」，即视为人工门通过；签收记录的验收人由服务端写成 `user`，来源为 `studio_user_signoff`。未保存的微调不能锁定。机器门在签收时重新测量，任一失败仍拒绝。Studio 的分件下拉菜单记录分类修正，打回时附在备注里。
 
 ## 启动和准备
 
@@ -116,7 +116,7 @@ python3 scripts/portrait_task.py apply-canvas --job <job_id> --parts-dir <parts�
 | `/api/jobs/<id>/apply-canvas-layers` | `parts_dir`、`plan` 为本机路径，`cleanup: true`，可带 tweaks | 新八秒预览；支持 grounded/airborne |
 | `/api/jobs/<id>/layer-tweaks` | layers/modules（`motion_ratio` 为默认动作的 0–1.5 倍）、`global_motion_scale`（0–1.8），可带当前 `expected_rig_version` | 相乘后每部件封顶 1.5 倍默认动作；实时和烘焙同口径，不累积放大 |
 | `/api/jobs/<id>/reference-comparison` | `{"reference":"carino","expected_rig_version":1}` | 用官网原片和当前版深底预览生成并排视频；更换版本、贴图、成片会使证据失效 |
-| `/api/jobs/<id>/user-signoff` | `decision: "pass"`、实际 `reviewer`、当前 `expected_rig_version`、人工声明（见下） | 人工确认后仅写签收记录，不导出 |
+| `/api/jobs/<id>/user-signoff` | `decision: "pass"`、当前 `expected_rig_version`、人工声明（见下）；不需要填写验收人 | 用户确认后写签收记录，验收人记为 user，不导出 |
 | `/api/jobs/<id>/export` | `{"kind":"spine_package","expected_rig_version":1}` | 明确导出当前已签收版的 ZIP/MP4/HTML |
 
 工作台左侧播放、右侧调节。动效滑块、显隐、层级实时改变舞台，不发保存请求；武器与持握手臂联动，避免脱手。只有点击“保存实时微调”才烘焙。如果旧动作幅度为零，先保存以激活，再看完整循环并勾选验收。骨骼线默认关闭，原始诊断移入“开发者与技术详情”。需要区分同类部位时，可在分件清单或规划的模块上写可选中文 `label`。
@@ -131,7 +131,7 @@ Studio 自动检查文件、循环、主体覆盖与刚体形变，露底与动�
 {"decision":"pass","user_quote":"用户对当前版本的实际确认原话","reviewer":"实际验收人"}
 ```
 
-新签收与工作台锁定都必须由验收人确认完整循环和原画／拆层对照：`full_loop_observed` 和 `original_and_modules_viewed` 均为布尔 `true`。P4 动作底线范围另声明 `reference_comparison_observed: true`；导出会校验签收绑定的当版并排视频摘要。批次锁必须从原批次条目解锁；独立 Job 锁不能被未锁的批次条目接管或清除。排队批导逐项复查原任务与锁定版本；解绑、重锁或重烘焙后的项须重新启动导出。
+新签收与工作台锁定都必须确认完整循环和原画／拆层对照：`full_loop_observed` 和 `original_and_modules_viewed` 均为布尔 `true`。页面不再要求填写验收人。P4 动作底线范围另声明 `reference_comparison_observed: true`；导出会校验签收绑定的当版并排视频摘要。批次锁必须从原批次条目解锁；独立 Job 锁不能被未锁的批次条目接管或清除。排队批导逐项复查原任务与锁定版本；解绑、重锁或重烘焙后的项须重新启动导出。
 
 ```python
 from src.export.exporter import export_default_package
