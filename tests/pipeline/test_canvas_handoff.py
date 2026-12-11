@@ -331,6 +331,44 @@ class CanvasHandoffTests(unittest.TestCase):
         candidate = dict(part, provenance=dict(provenance, import_report_sha256=handoff.sha(report_path)))
         self.assertFalse(check(candidate)['passed'])
 
+    def test_material_policy_accepts_multi_round_evidence_outside_import_dirs(self):
+        # Multi-round productions (repair originals, connected-owner textures,
+        # final intake assets) record digest-verified evidence files that do
+        # not live inside any import-report directory. Content digest is the
+        # tamper-evident anchor: such evidence must verify, and any byte change
+        # must still fail closed.
+        from src.gates.review_binding import ExportApprovalError, verify_preview_material_source
+        from src.pipeline.canvas_layer_cleanup import check_material_source_policy
+
+        left = np.zeros((100, 100, 4), np.uint8); left[10:90, 10:55] = [40, 90, 160, 255]
+        right = np.zeros_like(left); right[10:90, 50:90] = [200, 120, 50, 255]
+        report = self._run_multi_split([('left', left), ('right', right)])
+        report_path = self.out / 'import-report.json'
+        layer = report['layers'][0]
+        provenance = {'operation': 'split-layers', 'scene_id': report['canvas_scene_id'],
+                      'node_id': layer['node_id'], 'task_id': layer['task_id'],
+                      'source_asset_sha256': report['source_asset_sha256'], 'result_asset_sha256': layer['raw_sha256'],
+                      'transform': layer['transform'], 'import_report': str(report_path),
+                      'import_report_sha256': handoff.sha(report_path)}
+        part = {'name': 'left', 'image': layer['image'], 'sha256': layer['sha256'], 'provenance': provenance}
+        with Image.open(self.source) as image:
+            original = np.array(image)
+        accepted = check_material_source_policy([part], report['input_sha256'], original=original, evidence_root=self.d)
+        self.assertTrue(accepted['passed'], accepted)
+        evidence = dict(accepted['canvas_intake_evidence'])
+        # Simulate a second-round derived evidence file outside the import dir.
+        later_round = self.d / 'round-2' / 'connected-owner'
+        later_round.mkdir(parents=True)
+        texture = later_round / 'textures' / 'left.png'
+        texture.parent.mkdir(parents=True, exist_ok=True)
+        texture.write_bytes((self.out / 'canvas-originals' / 'left.png').read_bytes())
+        evidence[str(texture)] = handoff.sha(texture)
+        accepted['canvas_intake_evidence'] = evidence
+        verify_preview_material_source(accepted)
+        texture.write_bytes(texture.read_bytes() + b'tampered')
+        with self.assertRaises(ExportApprovalError):
+            verify_preview_material_source(accepted)
+
     def test_split_quality_gate_warns_missing_coverage_but_passes(self):
         # Under the mixed-intake contract a coverage hole is informational:
         # unclaimed pixels fall to the remainder piece, so the split passes

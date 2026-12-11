@@ -209,6 +209,14 @@ def _refresh_published_preview_evidence(out, diagnostics):
     rig_dir = out / 'rig'
     candidates = {'plan': out / 'motion-plan.json', 'parts': parts_dir / 'parts.json',
                   'spec': out / 'rig-spec/rig-spec.json', 'build': rig_dir / 'rig-build-report.json'}
+    build_report = rig_dir / 'rig-build-report.json'
+    if build_report.is_file():
+        try:
+            spine_file = json.loads(build_report.read_text(encoding='utf-8')).get('spineFile')
+        except ValueError:
+            spine_file = None
+        if isinstance(spine_file, str) and spine_file and Path(spine_file).name == spine_file:
+            candidates['spine'] = rig_dir / spine_file
     for name, file in candidates.items():
         if file.is_file():
             evidence[name] = hashlib.sha256(file.read_bytes()).hexdigest()
@@ -626,9 +634,11 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
     from src.gates.preview_diagnostics import inspect_dynamic
     stress_renderer = (renderer if Path(stress_rig_dir).resolve() == rig_dir else SpineRenderer(stress_rig_dir)) if stress_rig_dir else None
     motion_floor = None
+    # The baked motion plan is immutable evidence for every preview, not only
+    # floor-scoped ones: the recheck digest chain anchors its bytes.
+    (out/'motion-plan.json').write_text(json.dumps(plan or {}, ensure_ascii=False, indent=2), encoding='utf-8')
     if motion_floor_required and material.get('materialMode') == 'canvas_layers':
         from src.gates.motion_floor import inspect_motion_floor
-        (out/'motion-plan.json').write_text(json.dumps(plan or {}, ensure_ascii=False, indent=2), encoding='utf-8')
         motion_floor = inspect_motion_floor(renderer.spine_path, rig_spec, material, plan or {},
                                             evidence_root=evidence_root, parts_root=parts_dir)
     dynamic = inspect_dynamic(renderer, dynamic_frames, np.asarray(source), out,
@@ -682,16 +692,25 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         diagnostics['review_policy'] = review_policy or REVIEW_POLICY
         diagnostics['review_gates'] = review_gates(diagnostics)
         diagnostics['review_warnings'] = review_warnings(diagnostics)
-        evidence_files = {'plan': out/'motion-plan.json', 'parts': parts_dir/'parts.json',
-                          'spec': out/'rig-spec/rig-spec.json', 'build': rig_dir/'rig-build-report.json',
-                          'stress_150': out/'stress-150-frame.jpg', 'seam': out/'seam-worst-crops.jpg',
-                          'preview_dark': out/f'{character}-preview-dark.mp4'}
-        diagnostics['motion_evidence_sha256'] = {
-            name: hashlib.sha256(file.read_bytes()).hexdigest()
-            for name, file in evidence_files.items() if file.is_file()
-        }
         if unadjusted_stress is not None:
             diagnostics['unadjusted_exposure_stress'] = unadjusted_stress
+    # The evidence digest chain is recorded for every published preview,
+    # floor-scoped or not: signoff rechecks verify these exact bytes before
+    # anything may be re-derived. spine is anchored by the immutable build
+    # report's spineFile so a byte-level rig edit can never slip through.
+    spine_file = (json.loads((rig_dir/'rig-build-report.json').read_text(encoding='utf-8')).get('spineFile')
+                  if (rig_dir/'rig-build-report.json').is_file() else None)
+    evidence_files = {'plan': out/'motion-plan.json', 'parts': parts_dir/'parts.json',
+                      'spec': out/'rig-spec/rig-spec.json', 'build': rig_dir/'rig-build-report.json',
+                      'stress_150': out/'stress-150-frame.jpg', 'seam': out/'seam-worst-crops.jpg',
+                      'all_layers': out/'all-layers-sheet.jpg',
+                      'preview_dark': out/f'{character}-preview-dark.mp4'}
+    if isinstance(spine_file, str) and spine_file and Path(spine_file).name == spine_file:
+        evidence_files['spine'] = rig_dir / spine_file
+    diagnostics['motion_evidence_sha256'] = {
+        name: hashlib.sha256(file.read_bytes()).hexdigest()
+        for name, file in evidence_files.items() if file.is_file()
+    }
     # The full six-gate general-rig verdict is the signoff vocabulary. A P4
     # pending-review preview deliberately stores no general_rig_gates, so the
     # server-side signoff/lock/export paths can never consume lenient

@@ -1864,14 +1864,26 @@ class StudioJobManager:
             if payload.get('reference_comparison_observed') is not True:
                 raise InvalidJobStateError('请由验收人明确确认已观看当前版官网并排视频。')
             evidence['reference_comparison_observed'] = True
+        elif payload.get('reference_comparison_observed') is True:
+            # Jobs whose diagnostics carry a motion floor are reference-comparison
+            # gated at export regardless of batch scope; an explicit viewing
+            # declaration outside the scoped batch must still be recorded so
+            # the export gate can validate it against the bound comparison.
+            evidence['reference_comparison_observed'] = True
         return evidence
 
     def _record_canvas_signoff(self, job, evidence):
         signoff = self._bound_canvas_output(job)/'user-signoff.json'
         if evidence.get('reference_comparison_observed'):
-            from src.gates.review_binding import verify_reference_comparison
-            video = verify_reference_comparison(signoff.parent)
-            evidence = {**evidence, 'reference_comparison_sha256': hashlib.sha256(video.read_bytes()).hexdigest()}
+            # Floor-scoped jobs are video-gated before this point, so the
+            # comparison must exist and validate. Outside the scoped batch a
+            # comparison is optional: validate whenever a binding exists, but
+            # keep the declaration honest without inventing a new requirement.
+            receipt = signoff.parent/'reference-comparison.json'
+            if receipt.is_file() or self._motion_floor_required(job['job_id']):
+                from src.gates.review_binding import verify_reference_comparison
+                video = verify_reference_comparison(signoff.parent)
+                evidence = {**evidence, 'reference_comparison_sha256': hashlib.sha256(video.read_bytes()).hexdigest()}
         from src.studio.signoff_recheck import hard_check_digest
         pending = signoff.with_suffix('.tmp')
         pending.write_text(json.dumps({**evidence, 'decision': 'pass', 'revision': job['canvas_revision'],

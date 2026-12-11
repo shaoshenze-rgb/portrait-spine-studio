@@ -13,6 +13,7 @@ _COPY_FILES = (
     'preview-diagnostics.json', 'motion-plan.json', 'plan.json', 'plan-calibrated.json',
     'all-layers-sheet.jpg', 'seam-worst-crops.jpg', 'stress-150-frame.jpg',
     'contact-sheet-keyframes.jpg', 'produce-state.json',
+    'reference-comparison.json', 'reference-comparison.mp4',
 )
 
 
@@ -53,6 +54,12 @@ def _copy_production(source: Path, destination: Path, character: str) -> None:
     if not html.is_file() or html.is_symlink():
         raise ValueError('当前版本缺少可打开的独立预览页。')
     shutil.copy2(html, destination / html.name)
+    # motion_evidence_sha256 里记录的预览视频也属于证据文件，登记必须一并拷贝，
+    # 否则首次重测就会因 preview_dark 缺失而 fail-closed。
+    for suffix in ('preview-dark.mp4', 'preview-light.mp4'):
+        video = source / f'{character}-{suffix}'
+        if video.is_file() and not video.is_symlink():
+            shutil.copy2(video, destination / video.name)
 
 
 def register_review_production(manager, production_dir, *, character: Optional[str] = None) -> dict:
@@ -75,7 +82,19 @@ def register_review_production(manager, production_dir, *, character: Optional[s
     character = character or spec.get('character') or 'portrait'
     if not isinstance(character, str) or Path(character).name != character or character in ('.', '..'):
         raise ValueError('角色名必须是单个文件名。')
-    spine = source / 'rig' / f'{character}.spine.json'
+    # 骨骼文件名以不可变构建报告的 spineFile 为准，不能从角色名推导：
+    # 两者不一致时按角色名找的文件要么不存在、要么锚错对象，后续重测
+    # （同样以 spineFile 为准）永远无法对上证据链。
+    build_report_path = source / 'rig' / 'rig-build-report.json'
+    if not build_report_path.is_file() or build_report_path.is_symlink():
+        raise ValueError('当前版本缺少骨骼构建报告。')
+    try:
+        spine_name = json.loads(build_report_path.read_text(encoding='utf-8')).get('spineFile')
+    except ValueError:
+        spine_name = None
+    if not isinstance(spine_name, str) or not spine_name or Path(spine_name).name != spine_name or spine_name in ('.', '..'):
+        raise ValueError('骨骼构建报告缺少可信的骨架文件名。')
+    spine = source / 'rig' / spine_name
     if not spine.is_file() or spine.is_symlink():
         raise ValueError('当前版本缺少骨骼文件。')
     source_spine_sha = _sha256(spine)
@@ -89,6 +108,50 @@ def register_review_production(manager, production_dir, *, character: Optional[s
     copied_spine = destination / 'rig' / spine.name
     if _sha256(copied_spine) != source_spine_sha or _sha256(spine) != source_spine_sha:
         raise ValueError('登记后的骨骼与当前版本不一致。')
+    # 登记是证据链唯一可信的锚点补齐时刻：之后重测对缺失的不可变输入摘要
+    # 一律 fail-closed，所以这里必须把存在的不可变文件全部补齐（plan/parts/
+    # spec/build/spine/preview_dark），派生文件摘要照常在列。已登记的摘要一律
+    # 照搬——源与目标是逐字节拷贝且刚校验一致。不在这里做严格校验：来源诊断
+    # 本身可能处于跨版本待重测状态，重测链才负责裁决。
+    # parts 摘要必须锚定重测实际读取的那份清单：final_material_parts_dir 与
+    # 重测同一条优先级（轮廓补底材质优先于 prepared），否则带补底的合法产物
+    # 首次签收重测会因 parts 摘要不一致而 fail-closed。工作台配置仍按原逻辑
+    # 读 prepared，两者服务不同用途。
+    from src.studio.signoff_recheck import _motion_evidence_files, final_material_parts_dir
+    try:
+        parts_dir = final_material_parts_dir(destination)
+    except ValueError:
+        parts_dir = destination / 'prepared' / 'parts'
+        if not (parts_dir / 'parts.json').is_file():
+            parts_dir = destination / 'parts'
+    # 早期产物只在 motion-floor 预览里烘焙 motion-plan.json；重测摘要链以它
+    # 为 plan 锚点，缺失会让合法登记永久 fail-closed。登记这个唯一可信时刻
+    # 用现有计划文件补齐，使锚点正对重测实际读取的那份计划。
+    baked_plan = destination / 'motion-plan.json'
+    if not baked_plan.is_file():
+        for fallback in (destination / 'plan-calibrated.json', destination / 'plan.json',
+                         destination / 'prepared' / 'plan.json'):
+            if fallback.is_file() and not fallback.is_symlink():
+                shutil.copy2(fallback, baked_plan)
+                break
+    evidence = dict(diagnostics.get('motion_evidence_sha256') or {})
+    for key, candidate in _motion_evidence_files(destination, parts_dir, character=character).items():
+        if key not in evidence and candidate.is_file() and not candidate.is_symlink():
+            evidence[key] = _sha256(candidate)
+    diagnostics['motion_evidence_sha256'] = evidence
+    destination_diagnostics = destination / 'preview-diagnostics.json'
+    if destination_diagnostics.is_file():
+        persisted = json.loads(destination_diagnostics.read_text(encoding='utf-8'))
+        persisted['motion_evidence_sha256'] = dict((persisted.get('motion_evidence_sha256') or {}), **{
+            key: value for key, value in evidence.items() if key not in (persisted.get('motion_evidence_sha256') or {})})
+        destination_diagnostics.write_text(json.dumps(persisted, ensure_ascii=False, indent=2), encoding='utf-8')
+    # 并排视频 receipt 绑死了源 job/revision 目录身份（_comparison_binding 含
+    # job 与 revision 名），原样拷贝在登记后永远无法通过 verify_reference_comparison。
+    # 源 receipt 仍有效时按目标身份重绑同一内容摘要；源 receipt 已失效则丢弃
+    # 拷贝，登记后需重新生成并排视频——绝不携带一个必然失效的假 receipt。
+    if (destination / 'reference-comparison.json').is_file():
+        from src.gates.review_binding import rebind_reference_comparison
+        rebind_reference_comparison(source, destination)
     rows = _canvas_workbench_files(destination, material['parts'], spec, spine.name)
     for row in rows:
         row['thumb_url'] = manager._job_url(job_id, f'canvas-r1/rig/images/{row["name"]}.png')
@@ -139,7 +202,7 @@ def register_review_production(manager, production_dir, *, character: Optional[s
         'warnings': [],
         'preprocess': None,
         'health_report': health,
-        'rig_url': manager._job_url(job_id, f'canvas-r1/rig/{character}.spine.json'),
+        'rig_url': manager._job_url(job_id, f'canvas-r1/rig/{spine_name}'),
         'health_report_url': manager._job_url(job_id, 'canvas-r1/rig/health-report.json'),
         'part_map_url': None,
         'matted_url': manager._job_url(job_id, 'matted.png') if (job_dir / 'matted.png').is_file() else None,
