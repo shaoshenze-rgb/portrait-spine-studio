@@ -677,6 +677,11 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
         floor = policy['categories'][key]
         declaration = inventory.get('categories', {}).get(key, {})
         absent = declaration.get('status') == 'not_applicable' and bool(declaration.get('reason', '').strip())
+        # 武器存在声明独立于「不适用」声明判定：两者并存本身就是矛盾冲突，
+        # 不能让 not_applicable 声明吞掉 part_classes 里的武器归类。
+        declared_present = (declaration.get('status') not in (None, '', 'not_applicable')
+                            or any(cls in ROLES.get(key, set())
+                                   for cls in (inventory.get('part_classes') or {}).values()))
         necessary = floor['min_moving_modules']
         passing = sum(row['meets_reference'] for row in rows)
         row = {'label': LABELS[key], 'status': 'pass', 'moving_modules': sum(item['moving'] for item in rows),
@@ -693,6 +698,13 @@ def evaluate_motion_floor(modules, measurements, body_height, policy, inventory,
                 for part in ('arm_L', 'arm_R')):
             row.update(status='not_applicable',
                        reason='原画双臂为不可解剖拆分的融合护臂（已登记不适用），腿部为静态支撑，四肢类不存在任何可测动作部件')
+        elif key == 'weapon' and not rows and declared_present:
+            # 任何武器/道具存在声明都优先于缺模块反推：part_classes 归入武器类的
+            # 部件存在、或 categories.weapon 有非 not_applicable 的显式状态，却
+            # 没有任何可测模块，是缺漏或声明冲突，不是豁免。它与 not_applicable
+            # 声明并存时同样是冲突——声明互相矛盾不能当作不适用依据。
+            row.update(status='fail', reason='库存声明存在武器/道具类部件，但没有任何可测模块')
+            issues.append({'code': 'applicability_conflict', 'category': key})
         elif absent and not rows:
             row.update(status='not_applicable', reason=declaration['reason'])
         elif absent or passing < necessary:

@@ -6,7 +6,7 @@ Cindy 对话负责看图和规划图层；本机工具负责分层、净化、�
 
 ## 本机使用
 
-依赖现有 Python 3.9+、Pillow、numpy；视频需要 ffmpeg。前端无 Node 构建或公网 CDN。
+依赖现有 Python 3.9+、Pillow、numpy；视频需要 ffmpeg。前端无 Node 构建或公网 CDN。运行测试需要 Python 3.11 与 `opencv-python-headless`（`cv2`），完整清单见 `requirements.txt`（建议使用虚拟环境安装）。
 
 ```bash
 python3 bin/start-studio.py --port 8765 --no-open

@@ -43,6 +43,413 @@ class ReviewPageTests(unittest.TestCase):
         self.host.setUp()
         self.addCleanup(self.host.doCleanups)
 
+    def _record_evidence_digests(self, destination):
+        """Bind diagnostics digests to the current on-disk evidence files,
+        mirroring what a real production publish records."""
+        from src.studio.signoff_recheck import _motion_evidence_files, _sha256_file
+        diagnostics_path = destination / 'preview-diagnostics.json'
+        diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+        parts_dir = Path(diagnostics['parts_dir'])
+        evidence = {}
+        for name, file in _motion_evidence_files(destination, parts_dir, character='sample').items():
+            if file.is_file() and not file.is_symlink():
+                evidence[name] = _sha256_file(file)
+        diagnostics['motion_evidence_sha256'] = evidence
+        diagnostics_path.write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
+        return evidence
+
+    def test_remeasure_refreshes_derived_digests_when_all_hard_gates_pass(self):
+        """Cross-version registration: the recorded seam/stress digests belong
+        to bytes a newer render no longer reproduces exactly. A recheck whose
+        hard gates pass must republish the re-derived sheets atomically and
+        refresh their digests instead of locking the chain forever."""
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        recorded = self._record_evidence_digests(destination)
+        # Simulate cross-version drift: the recorded digests no longer match
+        # the files a fresh render produces.
+        diagnostics_path = destination / 'preview-diagnostics.json'
+        diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+        diagnostics['motion_evidence_sha256']['seam'] = '0' * 64
+        diagnostics['motion_evidence_sha256']['stress_150'] = '0' * 64
+        diagnostics_path.write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
+        result = remeasure_canvas_diagnostics(destination)
+        evidence = result.get('motion_evidence_sha256') or {}
+        for name, filename in (('seam', 'seam-worst-crops.jpg'), ('stress_150', 'stress-150-frame.jpg')):
+            current = hashlib.sha256((destination / filename).read_bytes()).hexdigest()
+            self.assertEqual(evidence.get(name), current, name)
+        self.assertEqual(evidence.get('spec'), recorded.get('spec'))
+        self.assertEqual(evidence.get('build'), recorded.get('build'))
+        self.assertFalse(list(destination.glob('.remeasure-staging-*')))
+
+    def test_failed_remeasure_never_pollutes_registered_evidence_files(self):
+        """A recheck with failing hard gates must leave the original evidence
+        bytes untouched and must not refresh the derived digests."""
+        from src.studio import signoff_recheck
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        recorded = self._record_evidence_digests(destination)
+        seam_before = (destination / 'seam-worst-crops.jpg').read_bytes()
+        stress_before = (destination / 'stress-150-frame.jpg').read_bytes()
+
+        def failing_floor(*args, **kwargs):
+            return {'status': 'fail', 'issues': [{'code': 'category_below_floor'}],
+                    'categories': {}, 'structure_checked': True}
+
+        diagnostics_path = destination / 'preview-diagnostics.json'
+        base_diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+        base_diagnostics['motion_floor'] = {'status': 'pass'}
+        diagnostics_path.write_text(json.dumps(base_diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
+        with patch('src.gates.motion_floor.inspect_motion_floor', side_effect=failing_floor):
+            result = signoff_recheck.remeasure_canvas_diagnostics(destination)
+        self.assertEqual((result.get('motion_floor') or {}).get('status'), 'fail')
+        self.assertEqual((destination / 'seam-worst-crops.jpg').read_bytes(), seam_before)
+        self.assertEqual((destination / 'stress-150-frame.jpg').read_bytes(), stress_before)
+        evidence = result.get('motion_evidence_sha256') or {}
+        self.assertEqual(evidence.get('seam'), recorded.get('seam'))
+        self.assertEqual(evidence.get('stress_150'), recorded.get('stress_150'))
+        self.assertFalse(list(destination.glob('.remeasure-staging-*')))
+
+    def test_tampered_spine_json_fails_closed_even_when_visually_identical(self):
+        """The spine json is what the renderer loads. A whitespace-only byte
+        edit produces identical renders, so without a digest anchor the
+        tampering would slip through the recheck entirely. The recorded spine
+        digest must fail closed before anything is re-derived or re-signed."""
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        recorded = self._record_evidence_digests(destination)
+        self.assertIn('spine', recorded, '首次发布必须锚定骨骼文件摘要')
+        seam_before = (destination / 'seam-worst-crops.jpg').read_bytes()
+        build = json.loads((destination / 'rig' / 'rig-build-report.json').read_text(encoding='utf-8'))
+        spine_path = destination / 'rig' / build['spineFile']
+        spine = json.loads(spine_path.read_text(encoding='utf-8'))
+        spine_path.write_text(json.dumps(spine, indent=2) + '\n', encoding='utf-8')
+        with self.assertRaises(ValueError) as raised:
+            remeasure_canvas_diagnostics(destination)
+        self.assertIn('spine', str(raised.exception))
+        self.assertEqual((destination / 'seam-worst-crops.jpg').read_bytes(), seam_before)
+        self.assertFalse(list(destination.glob('.remeasure-staging-*')))
+
+    def test_missing_spine_digest_fails_closed(self):
+        """A diagnostics file whose evidence chain never recorded the spine
+        digest must fail closed: the anchor cannot be presumed or silently
+        filled at recheck time."""
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        self._record_evidence_digests(destination)
+        diagnostics_path = destination / 'preview-diagnostics.json'
+        diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+        diagnostics['motion_evidence_sha256'].pop('spine', None)
+        diagnostics_path.write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
+        with self.assertRaises(ValueError) as raised:
+            remeasure_canvas_diagnostics(destination)
+        self.assertIn('spine', str(raised.exception))
+
+    def test_remeasure_never_resigns_stale_stress_frame_without_fresh_render(self):
+        """stress-150-frame.jpg only exists when this round produced a worst
+        frame. When it does not, the old file must never earn a fresh digest:
+        its digest entry is dropped so the strict verifier keeps failing
+        closed on stale or tampered bytes instead of re-blessing them."""
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        recorded = self._record_evidence_digests(destination)
+        stress_path = destination / 'stress-150-frame.jpg'
+        if stress_path.is_file():
+            stress_path.write_bytes(stress_path.read_bytes() + b'tampered')
+        with patch('src.gates.preview_diagnostics.inspect_dynamic', side_effect=self._dynamic_without_stress_frame()):
+            result = remeasure_canvas_diagnostics(destination)
+        evidence = result.get('motion_evidence_sha256') or {}
+        if stress_path.is_file():
+            current = hashlib.sha256(stress_path.read_bytes()).hexdigest()
+            self.assertNotEqual(evidence.get('stress_150'), current,
+                                '本轮未生成的旧 stress 图绝不能获得新摘要')
+        self.assertNotIn('stress_150', evidence)
+        self.assertEqual(evidence.get('spine'), recorded.get('spine'))
+
+    def _dynamic_without_stress_frame(self):
+        """inspect_dynamic variant that reproduces the seam sheet but writes
+        no stress-150-frame.jpg, mimicking a round without any worst frame."""
+        from src.gates import preview_diagnostics
+        real = preview_diagnostics.inspect_dynamic
+
+        def wrapper(renderer, frames, original, out, **kwargs):
+            report = real(renderer, frames, original, out, **kwargs)
+            stress = Path(out) / 'stress-150-frame.jpg'
+            if stress.is_file():
+                stress.unlink()
+            return report
+        return wrapper
+
+    def test_failed_publish_rolls_back_every_replaced_evidence_file(self):
+        """Derived artifacts and diagnostics publish as one rollback-capable
+        unit: if any replacement fails mid-publish, the original bytes are
+        restored and the recorded digests stay untouched."""
+        import os as publish_os
+        from src.studio import signoff_recheck
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        recorded = self._record_evidence_digests(destination)
+        seam_before = (destination / 'seam-worst-crops.jpg').read_bytes()
+        layers_before = (destination / 'all-layers-sheet.jpg').read_bytes()
+        diagnostics_before = (destination / 'preview-diagnostics.json').read_bytes()
+        original_replace = publish_os.replace
+        calls = []
+
+        def failing_replace(source, target, *args, **kwargs):
+            calls.append(Path(target).name)
+            if len(calls) == 3:
+                raise OSError('simulated disk failure')
+            return original_replace(source, target, *args, **kwargs)
+
+        with patch.object(signoff_recheck.os, 'replace', side_effect=failing_replace), \
+                self.assertRaises(OSError):
+            signoff_recheck.remeasure_canvas_diagnostics(destination)
+        self.assertEqual((destination / 'seam-worst-crops.jpg').read_bytes(), seam_before,
+                         '已替换的 seam 图必须回滚到原字节')
+        self.assertEqual((destination / 'all-layers-sheet.jpg').read_bytes(), layers_before)
+        self.assertEqual((destination / 'preview-diagnostics.json').read_bytes(), diagnostics_before,
+                         '诊断文件必须保持发布前内容')
+        evidence = json.loads((destination / 'preview-diagnostics.json').read_text())['motion_evidence_sha256']
+        self.assertEqual(evidence.get('seam'), recorded.get('seam'))
+        self.assertFalse(list(destination.glob('.remeasure-staging-*')))
+
+    def test_missing_immutable_digests_fail_closed_even_when_file_is_tampered(self):
+        """Removing an immutable digest entry must never open a hole: the
+        recheck requires the complete chain (plan/parts/spec/build/spine),
+        so a registration missing any of these anchors fails closed before
+        the tampered bytes could be judged as if they were the originals."""
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        recorded = self._record_evidence_digests(destination)
+        self.assertIn('plan', recorded)
+        self.assertIn('parts', recorded)
+        diagnostics_path = destination / 'preview-diagnostics.json'
+        diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+        diagnostics['motion_evidence_sha256'].pop('plan', None)
+        diagnostics_path.write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
+        (destination / 'motion-plan.json').write_text('{}', encoding='utf-8')
+        with self.assertRaises(ValueError) as raised:
+            remeasure_canvas_diagnostics(destination)
+        self.assertIn('plan', str(raised.exception))
+        # parts 锚点同样不可缺：摘要在而文件被改写 → 摘要不匹配 fail。
+        self._record_evidence_digests(destination)
+        parts_dir = Path(json.loads(diagnostics_path.read_text(encoding='utf-8'))['parts_dir'])
+        (parts_dir / 'parts.json').write_bytes((parts_dir / 'parts.json').read_bytes() + b' ')
+        with self.assertRaises(ValueError) as raised:
+            remeasure_canvas_diagnostics(destination)
+        self.assertIn('parts', str(raised.exception))
+
+    def test_rebind_drops_receipt_when_destination_content_differs(self):
+        """Rebinding may only re-anchor the exact bytes the reviewer watched.
+        A destination copy whose movie/preview/rig content differs from the
+        source receipt must lose both comparison files instead of gaining a
+        valid receipt over content nobody reviewed."""
+        import shutil
+        from src.gates.review_binding import rebind_reference_comparison, verify_reference_comparison
+        _, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        source = Path(internal['canvas_output'])
+        self._write_valid_reference_comparison(source)
+        verify_reference_comparison(source)
+        destination = self.host.root / 'rebind-dest'
+        shutil.copytree(source, destination)
+        # 目标副本的视频在拷贝后被改动：重绑必须丢弃 receipt 而不是为新内容发证。
+        (destination / 'reference-comparison.mp4').write_bytes(b'different-bytes')
+        self.assertFalse(rebind_reference_comparison(source, destination))
+        self.assertFalse((destination / 'reference-comparison.json').exists())
+        self.assertFalse((destination / 'reference-comparison.mp4').exists())
+
+    def test_symlinked_evidence_target_never_overwrites_external_file_on_publish(self):
+        """A symlinked derived-evidence target is refused before any publish
+        step, so neither replacement nor rollback can follow the link and
+        overwrite the external file it points at."""
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        self._record_evidence_digests(destination)
+        sentinel = self.host.root / 'external-sentinel.bin'
+        sentinel.write_bytes(b'external-original')
+        seam = destination / 'seam-worst-crops.jpg'
+        seam.unlink()
+        seam.symlink_to(sentinel)
+        with self.assertRaises(ValueError) as raised:
+            remeasure_canvas_diagnostics(destination)
+        self.assertIn('符号链接', str(raised.exception))
+        self.assertEqual(sentinel.read_bytes(), b'external-original')
+
+    def test_registration_anchors_parts_digest_to_contour_backed_material(self):
+        """The parts digest must anchor the manifest the recheck actually
+        reads: contour-backing material wins over prepared/parts. Registering
+        a contour-backed production whose source diagnostics lack the parts
+        digest must anchor the backed manifest, and the first recheck must
+        pass the digest gate instead of failing closed on the wrong file."""
+        import shutil
+        from src.studio.signoff_recheck import final_material_parts_dir, remeasure_canvas_diagnostics
+        _path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        origin = Path(internal['canvas_output'])
+        production = self.host.root / 'contour-backed-production'
+        shutil.copytree(origin, production)
+        prepared = production / 'prepared' / 'parts'
+        if not (prepared / 'parts.json').is_file():
+            prepared = production / 'parts'
+        backed = production / 'contour-backing' / 'material'
+        backed.mkdir(parents=True)
+        # The contour-backed manifest differs in bytes from the prepared one:
+        # anchoring the wrong file must be detectable. Manifest entries that
+        # already live elsewhere are rewritten to self-contained copies so the
+        # backed directory behaves like a real final material directory.
+        material = json.loads((prepared / 'parts.json').read_text(encoding='utf-8'))
+        material['contour_backed'] = True
+        for item in material.get('parts', []):
+            source_image = (prepared / item['image']).resolve()
+            target_image = backed / Path(item['image']).name
+            item['image'] = target_image.name
+            if source_image.is_file() and source_image != target_image.resolve() and not target_image.exists():
+                shutil.copy2(source_image, target_image)
+        (backed / 'parts.json').write_text(json.dumps(material, ensure_ascii=False, indent=2), encoding='utf-8')
+        # Legacy diagnostics without the parts anchor.
+        diagnostics_path = production / 'preview-diagnostics.json'
+        diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+        (diagnostics.get('motion_evidence_sha256') or {}).pop('parts', None)
+        diagnostics['motion_evidence_sha256'] = {
+            key: value for key, value in (diagnostics.get('motion_evidence_sha256') or {}).items() if key != 'parts'}
+        diagnostics_path.write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
+        other = self.host.root / 'review-studio-backed'
+        registered = register_review_production(StudioJobManager(other), production,
+                                                character=internal['character'])
+        copied = other / registered['job_id'] / 'canvas-r1'
+        self.assertEqual(final_material_parts_dir(copied), copied / 'contour-backing' / 'material')
+        evidence = json.loads((copied / 'preview-diagnostics.json').read_text())['motion_evidence_sha256']
+        expected = hashlib.sha256((copied / 'contour-backing' / 'material' / 'parts.json').read_bytes()).hexdigest()
+        self.assertEqual(evidence.get('parts'), expected, 'parts 摘要必须锚定轮廓补底材质清单')
+        self.assertNotEqual(evidence.get('parts'),
+                            hashlib.sha256((copied / 'prepared' / 'parts' / 'parts.json').read_bytes()).hexdigest()
+                            if (copied / 'prepared' / 'parts' / 'parts.json').is_file() else '',
+                            '绝不能锚定 prepared 清单')
+        # 证据链完整时首次重测不应因 parts 摘要 fail-closed（其他门可能不过，
+        # 但绝不能是「parts 摘要不一致」）。
+        try:
+            remeasure_canvas_diagnostics(copied)
+        except ValueError as exc:
+            self.assertNotIn('parts', str(exc), str(exc))
+
+    def test_registration_anchors_spinefile_not_character_named_spine(self):
+        """The spine digest anchors the file named by the immutable build
+        report, never one derived from the character name. A production whose
+        spineFile differs from '<character>.spine.json' must register cleanly
+        and anchor the digest to the report's file."""
+        import shutil
+        from src.studio.signoff_recheck import _spine_evidence_file
+        _, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        origin = Path(internal['canvas_output'])
+        character = internal['character']
+        production = self.host.root / 'renamed-spine-production'
+        shutil.copytree(origin, production)
+        build_path = production / 'rig' / 'rig-build-report.json'
+        build = json.loads(build_path.read_text(encoding='utf-8'))
+        old_name = build['spineFile']
+        new_name = 'renamed-rig.spine.json'
+        self.assertNotEqual(new_name, old_name)
+        (production / 'rig' / old_name).rename(production / 'rig' / new_name)
+        build['spineFile'] = new_name
+        build_path.write_text(json.dumps(build), encoding='utf-8')
+        other = self.host.root / 'review-studio-renamed'
+        registered = register_review_production(StudioJobManager(other), production, character=character)
+        copied = other / registered['job_id'] / 'canvas-r1'
+        evidence = json.loads((copied / 'preview-diagnostics.json').read_text())['motion_evidence_sha256']
+        expected = hashlib.sha256((copied / 'rig' / new_name).read_bytes()).hexdigest()
+        self.assertEqual(evidence.get('spine'), expected)
+        self.assertEqual(_spine_evidence_file(copied), copied / 'rig' / new_name)
+
+    def test_tampered_rig_inputs_fail_closed_without_overwriting_evidence(self):
+        """Tampering with immutable rig inputs (spec/build/plan/parts) must
+        keep failing closed — the derived-evidence relaxation never applies
+        to inputs — and must not rewrite the evidence sheets."""
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        _path, _, job = self.host.preview_fixture()
+        destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
+        self._record_evidence_digests(destination)
+        seam_before = (destination / 'seam-worst-crops.jpg').read_bytes()
+        spec_path = destination / 'rig-spec' / 'rig-spec.json'
+        spec = json.loads(spec_path.read_text(encoding='utf-8'))
+        spec['duration'] = float(spec.get('duration') or 8) + 0.5
+        spec_path.write_text(json.dumps(spec), encoding='utf-8')
+        with self.assertRaises(ValueError) as raised:
+            remeasure_canvas_diagnostics(destination)
+        self.assertIn('证据摘要', str(raised.exception))
+        self.assertEqual((destination / 'seam-worst-crops.jpg').read_bytes(), seam_before)
+        self.assertFalse(list(destination.glob('.remeasure-staging-*')))
+
+    def _write_valid_reference_comparison(self, revision):
+        """Write a comparison pair whose receipt actually verifies at `revision`."""
+        from src.gates.review_binding import _comparison_binding, _reference_profile
+        movie = revision / 'reference-comparison.mp4'
+        movie.write_bytes(b'cmp')
+        build = json.loads((revision / 'rig' / 'rig-build-report.json').read_text())
+        preview = revision / (build['character'] + '-preview-dark.mp4')
+        receipt = {'binding': _comparison_binding(revision), 'reference': 'carino',
+                   'contract_sha256': _reference_profile('carino')['source_sha256'],
+                   'preview_sha256': hashlib.sha256(preview.read_bytes()).hexdigest(),
+                   'movie_sha256': hashlib.sha256(movie.read_bytes()).hexdigest()}
+        (revision / 'reference-comparison.json').write_text(json.dumps(receipt), encoding='utf-8')
+
+    def test_register_review_production_copies_preview_videos_and_reference_comparison(self):
+        """Registered productions must carry every evidence file the recorded
+        digests reference: the dark/light preview videos and the bound
+        reference-comparison pair when present. The receipt is identity-bound,
+        so registration must rebind it to the new job/revision: a valid source
+        receipt must keep verifying at the destination, and a stale one must
+        be dropped rather than carried as evidence that can never validate."""
+        from src.gates.review_binding import verify_reference_comparison
+        _, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        source = Path(internal['canvas_output'])
+        character = internal['character']
+        self.assertTrue((source / f'{character}-preview-dark.mp4').is_file())
+        self.assertTrue((source / f'{character}-preview-light.mp4').is_file())
+        # A production that went through the reference comparison carries the pair.
+        self._write_valid_reference_comparison(source)
+        verify_reference_comparison(source)
+        other = self.host.root / 'review-studio-videos'
+        registered = register_review_production(StudioJobManager(other), source, character=character)
+        copied = other / registered['job_id'] / 'canvas-r1'
+        self.assertEqual((copied / f'{character}-preview-dark.mp4').read_bytes(),
+                         (source / f'{character}-preview-dark.mp4').read_bytes())
+        self.assertEqual((copied / f'{character}-preview-light.mp4').read_bytes(),
+                         (source / f'{character}-preview-light.mp4').read_bytes())
+        self.assertTrue((copied / 'reference-comparison.json').is_file())
+        self.assertEqual((copied / 'reference-comparison.mp4').read_bytes(), b'cmp')
+        # The rebound receipt must actually validate against the copy's own identity.
+        verify_reference_comparison(copied)
+
+    def test_register_review_production_drops_stale_reference_comparison_receipt(self):
+        """A source receipt that no longer verifies (rig changed after the
+        comparison was recorded) is dropped at registration, never carried as
+        evidence that can never validate: the reviewer must regenerate it."""
+        from src.gates.review_binding import ExportApprovalError, verify_reference_comparison
+        _, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        source = Path(internal['canvas_output'])
+        character = internal['character']
+        self._write_valid_reference_comparison(source)
+        # Stale receipt: mutate a texture after the comparison was bound.
+        texture = next((source / 'rig' / 'images').glob('*.png'))
+        texture.write_bytes(texture.read_bytes() + b'tampered')
+        with self.assertRaises(ExportApprovalError):
+            verify_reference_comparison(source)
+        other = self.host.root / 'review-studio-stale'
+        registered = register_review_production(StudioJobManager(other), source, character=character)
+        copied = other / registered['job_id'] / 'canvas-r1'
+        self.assertFalse((copied / 'reference-comparison.json').is_file())
+        self.assertFalse((copied / 'reference-comparison.mp4').is_file())
+
     def test_signoff_reruns_hard_checks_and_refuses_without_a_record(self):
         path, _, job = self.host.preview_fixture()
         destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])

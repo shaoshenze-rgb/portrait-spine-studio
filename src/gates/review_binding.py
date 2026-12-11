@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from datetime import datetime
 import io
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, Union
 
@@ -83,6 +84,62 @@ def verify_reference_comparison(revision):
         return movie
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise ExportApprovalError('缺少绑定当前版本的官网并排对比视频，请先生成并观看。') from exc
+
+
+def rebind_reference_comparison(source, destination):
+    """Re-issue a copied comparison receipt against its new revision identity.
+
+    The receipt binds the exact job/revision directory it was created in, so
+    copying it verbatim into a registered review job can never verify. When
+    the source receipt still validates at the source — same binding, same
+    bytes — the comparison content is proven untampered and the re-issued
+    receipt simply re-anchors those exact digests to the copy's own identity.
+    A source receipt that no longer verifies is not re-issued at all: the
+    registration then carries no comparison, and the reviewer must generate
+    and watch a fresh one. Returns True when a valid receipt was re-issued.
+    """
+    source = Path(source).resolve()
+    destination = Path(destination).resolve()
+    movie = destination / 'reference-comparison.mp4'
+    receipt = destination / 'reference-comparison.json'
+    try:
+        verify_reference_comparison(source)
+    except ExportApprovalError:
+        movie.unlink(missing_ok=True)
+        receipt.unlink(missing_ok=True)
+        return False
+    try:
+        record = json.loads((source / 'reference-comparison.json').read_bytes())
+        build = json.loads((destination / 'rig' / 'rig-build-report.json').read_bytes())
+        preview = destination / (build['character'] + '-preview-dark.mp4')
+        # The copy must be byte-identical to what the source receipt bound:
+        # the reviewer watched exactly those bytes. A re-issued receipt may
+        # only update the job/revision identity — never re-anchor different
+        # content, or a corrupted copy would silently inherit the approval.
+        if (hashlib.sha256(movie.read_bytes()).hexdigest() != record['movie_sha256']
+                or hashlib.sha256(preview.read_bytes()).hexdigest() != record['preview_sha256']):
+            raise ValueError('comparison content differs from the source receipt')
+        binding = _comparison_binding(destination)
+        source_binding = record['binding']
+        for key in ('build', 'rig'):
+            if binding.get(key) != source_binding.get(key):
+                raise ValueError('rig content differs from the source receipt')
+        if binding.get('textures') != source_binding.get('textures'):
+            raise ValueError('texture content differs from the source receipt')
+        payload = {'binding': binding,
+                   'reference': record['reference'],
+                   'contract_sha256': record['contract_sha256'],
+                   'preview_sha256': record['preview_sha256'],
+                   'movie_sha256': record['movie_sha256']}
+        pending = receipt.with_suffix('.tmp')
+        pending.write_text(json.dumps(payload), encoding='utf-8')
+        os.replace(pending, receipt)
+        verify_reference_comparison(destination)
+        return True
+    except (OSError, KeyError, TypeError, ValueError, ExportApprovalError):
+        receipt.unlink(missing_ok=True)
+        movie.unlink(missing_ok=True)
+        return False
 
 
 def create_reference_comparison(revision, reference, *, publish_guard=None):
@@ -431,10 +488,18 @@ def verify_preview_material_source(policy):
     for path, digest in evidence.items():
         target = Path(path)
         directory = next((report.parent for report in reports if target.is_relative_to(report.parent)), None)
-        if (not target.is_absolute() or directory is None
-                or any((directory / marker).exists() for marker in ('CANVAS_IMPORT_PENDING', 'CANVAS_IMPORT_FAILED'))):
+        if directory is not None and any((directory / marker).exists()
+                                         for marker in ('CANVAS_IMPORT_PENDING', 'CANVAS_IMPORT_FAILED')):
             raise ExportApprovalError('画布回件入库状态不再有效。')
-        checked = resolve_evidence_path(target, root=directory)
+        # Evidence files inside an import-report directory are additionally
+        # path-bound to it; evidence produced by later pipeline rounds (repair
+        # originals, connected-owner textures, final intake assets) is anchored
+        # by content digest alone, which is the tamper-evident guarantee either
+        # way — a digest mismatch fails closed regardless of location.
+        root = directory if directory is not None else target.parent
+        if not target.is_absolute():
+            raise ExportApprovalError('画布回件入库状态不再有效。')
+        checked = resolve_evidence_path(target, root=root)
         with checked.open('rb') as stream:
             data = stream.read(24 * 1024 * 1024 + 1)
         if len(data) > 24 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:

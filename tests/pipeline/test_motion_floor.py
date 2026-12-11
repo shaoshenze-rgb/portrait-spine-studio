@@ -153,13 +153,74 @@ class MotionFloorTests(unittest.TestCase):
         self.measurements['weapon']['tip_peak_from_rest_px'] = 2.
         self.assert_red(evaluate(1.), 'active_module_below_floor')
 
-    def test_general_missing_weapon_is_not_automatically_exempt(self):
+    def test_unarmed_character_weapon_not_applicable_and_armed_below_floor_still_fails(self):
+        # 无武器角色：合同与可测模块均不含 weapon/prop/pet 类，整体可 pass。
+        unarmed = [module for module in self.modules if module['role'] != 'weapon']
+        # 空库存/未登记 SHA：合同明确「未登记仍必检，不能从成片缺模块反推原画缺类别」，
+        # 没有可测武器模块只能 fail，绝不自动豁免。
+        report = evaluate_motion_floor(unarmed, self.measurements, 1000, self.policy, {})
+        self.assertEqual(report['status'], 'fail')
+        self.assertEqual(report['categories']['weapon']['status'], 'fail')
+        # 唯一合法的 not_applicable 路径：库存显式声明没有武器/道具。
+        declared_unarmed = evaluate_motion_floor(unarmed, self.measurements, 1000, self.policy,
+                                                 {'categories': {'weapon': {'status': 'not_applicable', 'reason': '空手'}}})
+        self.assertEqual(declared_unarmed['categories']['weapon']['status'], 'not_applicable')
+        self.assertIn('空手', declared_unarmed['categories']['weapon']['reason'])
+        # 有武器但幅度不达标：严格底线不变，仍 fail。
+        metrics = copy.deepcopy(self.measurements)
+        metrics['weapon']['tip_peak_from_rest_px'] = 1
+        metrics['weapon']['angle_peak_to_peak_deg'] = 0.1
+        report = evaluate_motion_floor(self.modules, metrics, 1000, self.policy, {})
+        self.assertEqual(report['status'], 'fail')
+        self.assertEqual(report['categories']['weapon']['status'], 'fail')
+        self.assertIn('category_below_floor', [item['code'] for item in report['issues']])
+        # 有武器模块但库存声明武器不适用：声明冲突仍 fail（原有语义保留）。
+        conflict = evaluate_motion_floor(self.modules, self.measurements, 1000, self.policy,
+                                         {'categories': {'weapon': {'status': 'not_applicable', 'reason': '徒手'}}})
+        self.assertEqual(conflict['categories']['weapon']['status'], 'fail')
+
+    def test_general_missing_weapon_is_not_applicable_only_with_explicit_declaration(self):
+        # 空手角色的 not_applicable 只认库存显式声明：categories.weapon 为
+        # not_applicable 且带理由。没有声明（空库存 / 未登记 SHA / 登记了但
+        # 没提武器）都必须按缺漏 fail——合同明确「未登记仍必检，不能从成片
+        # 缺模块反推原画缺类别」。
         self.modules = [dict(row, generalRig=True) for row in self.modules if row['role'] != 'weapon']
-        for inventory in ({}, {'categories': {'weapon': {'status': 'present'}}}):
+        declared = self.evaluate(inventory={'categories': {'weapon': {'status': 'not_applicable', 'reason': '空手'}}})
+        self.assertEqual(declared['status'], 'pass')
+        self.assertEqual(declared['categories']['weapon']['status'], 'not_applicable')
+        for inventory in ({}, {'categories': {'effects': {'status': 'not_applicable', 'reason': '光泽'}}}):
             with self.subTest(inventory=inventory):
                 report = self.evaluate(inventory=inventory)
-                self.assert_red(report, 'category_below_floor')
+                self.assertEqual(report['status'], 'fail')
                 self.assertEqual(report['categories']['weapon']['status'], 'fail')
+                self.assertIn('category_below_floor', [item['code'] for item in report['issues']])
+
+    def test_weapon_not_applicable_declaration_conflicts_with_weapon_part_classes(self):
+        # categories.weapon 声明不适用、但 part_classes 同时把部件归入武器类：
+        # 声明互相矛盾，必须按冲突 fail，绝不能用矛盾声明当不适用依据。
+        self.modules = [dict(row, generalRig=True) for row in self.modules if row['role'] != 'weapon']
+        inventory = {'categories': {'weapon': {'status': 'not_applicable', 'reason': '徒手'}},
+                     'part_classes': {'爪甲': 'weapon'}}
+        report = self.evaluate(inventory=inventory)
+        self.assertEqual(report['status'], 'fail')
+        self.assertEqual(report['categories']['weapon']['status'], 'fail')
+        self.assertIn('applicability_conflict', [item['code'] for item in report['issues']])
+
+    def test_general_missing_weapon_fails_when_inventory_declares_weapon_present(self):
+        # 库存显式声明武器存在（categories.weapon 非 not_applicable 状态，或
+        # part_classes 把部件归入武器类）却没有任何可测模块：这是缺漏不是豁免，
+        # 必须 fail，绝不能被「没有就不考」误赦。
+        self.modules = [dict(row, generalRig=True) for row in self.modules if row['role'] != 'weapon']
+        declared_inventories = (
+            {'categories': {'weapon': {'status': 'present'}}},
+            {'part_classes': {'爪甲': 'weapon'}},
+        )
+        for inventory in declared_inventories:
+            with self.subTest(inventory=inventory):
+                report = self.evaluate(inventory=inventory)
+                self.assertEqual(report['status'], 'fail')
+                self.assertEqual(report['categories']['weapon']['status'], 'fail')
+                self.assertIn('applicability_conflict', [item['code'] for item in report['issues']])
 
     def test_full_scale(self):
         self.assertEqual(self.evaluate()['status'], 'pass')
@@ -193,9 +254,11 @@ class MotionFloorTests(unittest.TestCase):
         self.measurements.pop('weapon')
         self.assert_red(self.evaluate(inventory=absent), 'applicability_conflict')
         self.modules = [module for module in self.modules if module['id'] != 'weapon']
+        # 空库存不能从缺模块反推原画无武器：未登记仍必检，缺失即 fail。
         self.assert_red(self.evaluate(), 'category_below_floor')
         passed = self.evaluate(inventory=absent)
         self.assertEqual(passed['status'], 'pass')
+        self.assertEqual(passed['categories']['weapon']['status'], 'not_applicable')
         self.assertEqual(passed['categories']['weapon']['reason'], '原稿无武器')
 
     def test_torso_motion_does_not_mask_stationary_parts(self):

@@ -233,6 +233,20 @@ def rewrite_staging_paths_in_output(out, *, within, write=True):
     return {'rewritten_files': rewritten_files, 'payloads': payloads}
 
 
+def _spine_evidence_file(out):
+    """The rig spine json, named by the immutable build report (never by the character)."""
+    out = Path(out).resolve()
+    report_path = out / 'rig' / 'rig-build-report.json'
+    try:
+        report = json.loads(report_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    name = report.get('spineFile') if isinstance(report, dict) else None
+    if not isinstance(name, str) or not name or Path(name).name != name or name in ('.', '..'):
+        return None
+    return out / 'rig' / name
+
+
 def _motion_evidence_files(out, parts_dir, character=None):
     out = Path(out).resolve()
     parts_dir = Path(parts_dir).resolve()
@@ -243,7 +257,11 @@ def _motion_evidence_files(out, parts_dir, character=None):
         'build': out / 'rig' / 'rig-build-report.json',
         'stress_150': out / 'stress-150-frame.jpg',
         'seam': out / 'seam-worst-crops.jpg',
+        'all_layers': out / 'all-layers-sheet.jpg',
     }
+    spine = _spine_evidence_file(out)
+    if spine is not None:
+        files['spine'] = spine
     if character:
         files['preview_dark'] = out / f'{character}-preview-dark.mp4'
     return files
@@ -267,12 +285,64 @@ def _trusted_preview_character(out, diagnostics):
     return character
 
 
+# Evidence files split into two trust classes on purpose:
+# - immutable inputs (motion plan, parts manifest, rig spec, rig spine json,
+#   rig build report, dark-preview video) are produced once and never rewritten
+#   by a recheck: a digest mismatch means tampering and fails closed, always.
+# - derived review artifacts (seam-worst-crops.jpg, stress-150-frame.jpg,
+#   all-layers-sheet.jpg) are re-rendered from the current rig every recheck.
+#   Their digests record which bytes the reviewer saw; they must never gate
+#   the recheck itself, because re-measuring legitimately regenerates them
+#   (cross-version renders can differ in JPEG bytes while being visually
+#   identical). They are republished — and their digests refreshed — only
+#   when every hard gate of the recheck passes, and only from files rendered
+#   by this recheck: a file this recheck did not regenerate is never re-signed.
+_DERIVED_EVIDENCE = ('seam', 'stress_150', 'all_layers')
+
+
 def verify_motion_evidence_digests(diagnostics, *, out, parts_dir):
     """Keep recorded evidence digests. A mismatch fails closed and never re-signs the file."""
     evidence = dict((diagnostics or {}).get('motion_evidence_sha256') or {})
     character = _trusted_preview_character(out, diagnostics)
     for name, file in _motion_evidence_files(out, parts_dir, character).items():
         recorded = evidence.get(name)
+        if not isinstance(recorded, str) or not recorded:
+            continue
+        if not file.is_file() or file.is_symlink() or _sha256_file(file) != recorded:
+            raise ValueError('动作证据摘要与当前文件不一致：' + name)
+    return evidence
+
+
+# Immutable inputs whose digest must exist and match before any recheck is
+# allowed to re-publish derived artifacts. Every one of them feeds either the
+# renderer or the gate evaluation: an unanchored input can be rewritten
+# in-place and the recheck would happily judge the new bytes as if they were
+# the registered ones. Registration fills the complete chain (missing anchors
+# in legacy productions are anchored there — the one trusted moment), so a
+# digest that is still missing at recheck time means the chain was never
+# complete and the recheck must fail closed.
+_IMMUTABLE_REQUIRED = ('plan', 'parts', 'spec', 'build', 'spine')
+
+
+def _verify_immutable_evidence_digests(diagnostics, *, out, parts_dir):
+    """Strictly verify immutable rig inputs; derived artifacts are re-measured instead.
+
+    plan/parts/spec/build/spine/preview_dark are never rewritten by a recheck,
+    so a recorded digest that mismatches (or a recorded file that vanished)
+    means the evidence chain was tampered with: fail closed. Core immutable
+    inputs must also have a recorded digest at all — missing the anchor means
+    the evidence chain was never complete. seam/stress_150/all_layers digests
+    are intentionally skipped here — the recheck re-derives those files and
+    only republishes them after every hard gate passes.
+    """
+    evidence = dict((diagnostics or {}).get('motion_evidence_sha256') or {})
+    character = _trusted_preview_character(out, diagnostics)
+    for name, file in _motion_evidence_files(out, parts_dir, character).items():
+        if name in _DERIVED_EVIDENCE:
+            continue
+        recorded = evidence.get(name)
+        if name in _IMMUTABLE_REQUIRED and (not isinstance(recorded, str) or not recorded):
+            raise ValueError('动作证据缺少必要的摘要登记：' + name)
         if not isinstance(recorded, str) or not recorded:
             continue
         if not file.is_file() or file.is_symlink() or _sha256_file(file) != recorded:
@@ -556,8 +626,34 @@ def apply_gate_contract(report: dict, diagnostics: dict) -> None:
             diagnostics['review_warnings'] = review_warnings(diagnostics)
 
 
+def _remeasure_hard_gates_pass(diagnostics: dict) -> bool:
+    """Machine-verifiable hard gates of this recheck. Human-review gates that
+    are still unmeasured (None) do not block evidence republishing: they are
+    resolved later by the signing reviewer, and _bound_gate_state keeps the
+    pass binding honest. Any explicit False is a hard failure."""
+    floor = diagnostics.get('motion_floor')
+    if isinstance(floor, dict) and floor.get('status') not in (None, 'pass'):
+        return False
+    for key in ('general_rig_gates', 'review_gates'):
+        gates = diagnostics.get(key)
+        if isinstance(gates, dict) and any(value is False for value in gates.values()):
+            return False
+    return True
+
+
 def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) -> dict:
-    """Measure the rig that is on disk now. Does not create a sign-off record."""
+    """Measure the rig that is on disk now. Does not create a sign-off record.
+
+    Rendering products of the recheck (seam/stress/layer sheets) are written
+    to a temporary staging directory first. Only when every hard gate passes
+    are they atomically republished over the registered evidence files and
+    their digests refreshed in motion_evidence_sha256; a failing recheck never
+    pollutes the original evidence bytes. Immutable rig inputs keep strict
+    digest verification: tampering fails closed before anything is written.
+    """
+    import shutil
+    import tempfile
+
     out = Path(canvas_output)
     if isinstance(base, dict):
         diagnostics = json.loads(json.dumps(base))
@@ -579,59 +675,128 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
     material = json.loads(material_path.read_text(encoding='utf-8'))
     verify_recorded_image_digests(material, parts_dir)
     source = bound_original_source(material, diagnostics)
-    recorded_evidence = verify_motion_evidence_digests(diagnostics, out=out, parts_dir=parts_dir)
+    recorded_evidence = _verify_immutable_evidence_digests(diagnostics, out=out, parts_dir=parts_dir)
     with Image.open(source) as image:
         original = np.asarray(image.convert('RGBA'))
     stress_dir = out / 'stress-baseline'
     stress_renderer = SpineRenderer(stress_dir) if (stress_dir / 'rig-build-report.json').is_file() else renderer
-    dynamic = inspect_dynamic(renderer, frames, original, out, parts_dir=parts_dir, material=material,
-                              stress_renderer=stress_renderer)
-    refreshed = json.loads(json.dumps(diagnostics))
-    refreshed['dynamic_checks'] = dynamic
-    refreshed['exposure_stress'] = dynamic.get('exposure_stress')
-    refreshed['dynamic_silhouette_ghost'] = dynamic.get('dynamic_silhouette_ghost')
-    duration = float(refreshed.get('duration') or 8)
-    refreshed['loop_seam_max_diff'] = compare_premultiplied_rgba(frames[0.0], renderer.frame(duration))['maxRGBA']
-    report = json.loads((rig_dir / 'rig-build-report.json').read_text(encoding='utf-8'))
-    spec_path = out / 'rig-spec' / 'rig-spec.json'
-    recorded_plan = Path(str(diagnostics.get('plan') or ''))
-    baked_plan = out / 'motion-plan.json'
-    plan_path = baked_plan if baked_plan.is_file() else recorded_plan
-    if not spec_path.is_file() or not plan_path.is_file() or 'spineFile' not in report:
-        raise ValueError('重跑硬检查缺少当前骨骼规格、动作计划或骨架文件。')
-    evidence_root = out
-    if recorded_plan.is_file():
-        try:
-            recorded_plan.resolve().relative_to(out.resolve())
-        except ValueError:
-            evidence_root = recorded_plan.parent
-    original_source = Path(str(material.get('originalSource') or ''))
-    if original_source.is_absolute():
-        evidence_root = Path(os.path.commonpath([str(evidence_root), str(original_source)]))
-    from src.gates.motion_floor import inspect_motion_floor
-    spec = json.loads(spec_path.read_text(encoding='utf-8'))
-    plan = json.loads(plan_path.read_text(encoding='utf-8'))
-    require_p4_batch_identity(report, spec, material)
-    had_floor = isinstance(diagnostics.get('motion_floor'), dict)
-    refreshed['motion_floor'] = inspect_motion_floor(
-        rig_dir / report['spineFile'], spec, material, plan,
-        evidence_root=evidence_root, parts_root=parts_dir)
-    frame_zero = np.asarray(frames[0.0])
-    if canvas_intake_material(material):
-        refreshed = refresh_rest_gate_evidence(
-            refreshed, out=out, parts_dir=parts_dir, material=material,
-            frame_zero=frame_zero, evidence_root=evidence_root)
-    else:
-        refreshed['canvas_intake_material'] = False
-        refreshed['original_rest_gate'] = 'strict'
-        refreshed['original_rest_composite_diff'] = compare_premultiplied_rgba(
-            frame_zero, premultiply_rgba(original))
-    refreshed['motion_evidence_sha256'] = recorded_evidence
-    apply_gate_contract(report, refreshed)
-    contract = report.get('moduleContract') if isinstance(report.get('moduleContract'), dict) else {}
-    if not had_floor and contract.get('generalRig') is not True and not refreshed.get('review_policy'):
-        refreshed.pop('motion_floor', None)
-    temporary = out / 'preview-diagnostics.json.tmp'
-    temporary.write_text(json.dumps(refreshed, ensure_ascii=False, indent=2), encoding='utf-8')
-    temporary.replace(out / 'preview-diagnostics.json')
-    return refreshed
+    staging = Path(tempfile.mkdtemp(prefix='.remeasure-staging-', dir=str(out)))
+    if staging.is_symlink() or not staging.is_dir():
+        raise ValueError('重测暂存目录不可用。')
+    try:
+        dynamic = inspect_dynamic(renderer, frames, original, staging, parts_dir=parts_dir, material=material,
+                                  stress_renderer=stress_renderer)
+        refreshed = json.loads(json.dumps(diagnostics))
+        refreshed['dynamic_checks'] = dynamic
+        refreshed['exposure_stress'] = dynamic.get('exposure_stress')
+        refreshed['dynamic_silhouette_ghost'] = dynamic.get('dynamic_silhouette_ghost')
+        duration = float(refreshed.get('duration') or 8)
+        refreshed['loop_seam_max_diff'] = compare_premultiplied_rgba(frames[0.0], renderer.frame(duration))['maxRGBA']
+        report = json.loads((rig_dir / 'rig-build-report.json').read_text(encoding='utf-8'))
+        spec_path = out / 'rig-spec' / 'rig-spec.json'
+        recorded_plan = Path(str(diagnostics.get('plan') or ''))
+        baked_plan = out / 'motion-plan.json'
+        plan_path = baked_plan if baked_plan.is_file() else recorded_plan
+        if not spec_path.is_file() or not plan_path.is_file() or 'spineFile' not in report:
+            raise ValueError('重跑硬检查缺少当前骨骼规格、动作计划或骨架文件。')
+        evidence_root = out
+        if recorded_plan.is_file():
+            try:
+                recorded_plan.resolve().relative_to(out.resolve())
+            except ValueError:
+                evidence_root = recorded_plan.parent
+        original_source = Path(str(material.get('originalSource') or ''))
+        if original_source.is_absolute():
+            evidence_root = Path(os.path.commonpath([str(evidence_root), str(original_source)]))
+        from src.gates.motion_floor import inspect_motion_floor
+        spec = json.loads(spec_path.read_text(encoding='utf-8'))
+        plan = json.loads(plan_path.read_text(encoding='utf-8'))
+        require_p4_batch_identity(report, spec, material)
+        had_floor = isinstance(diagnostics.get('motion_floor'), dict)
+        refreshed['motion_floor'] = inspect_motion_floor(
+            rig_dir / report['spineFile'], spec, material, plan,
+            evidence_root=evidence_root, parts_root=parts_dir)
+        frame_zero = np.asarray(frames[0.0])
+        if canvas_intake_material(material):
+            refreshed = refresh_rest_gate_evidence(
+                refreshed, out=out, parts_dir=parts_dir, material=material,
+                frame_zero=frame_zero, evidence_root=evidence_root)
+        else:
+            refreshed['canvas_intake_material'] = False
+            refreshed['original_rest_gate'] = 'strict'
+            refreshed['original_rest_composite_diff'] = compare_premultiplied_rgba(
+                frame_zero, premultiply_rgba(original))
+        refreshed['motion_evidence_sha256'] = recorded_evidence
+        apply_gate_contract(report, refreshed)
+        contract = report.get('moduleContract') if isinstance(report.get('moduleContract'), dict) else {}
+        if not had_floor and contract.get('generalRig') is not True and not refreshed.get('review_policy'):
+            refreshed.pop('motion_floor', None)
+        if _remeasure_hard_gates_pass(refreshed):
+            # Every machine-verifiable hard gate passed: republish this
+            # recheck's derived review artifacts as one rollback-capable
+            # publish and bind their fresh digests, so cross-version byte
+            # differences in re-rendered sheets can never lock the evidence
+            # chain. Rules that keep this honest:
+            # - immutable input digests are never refreshed here — they were
+            #   verified strictly up front;
+            # - only artifacts this recheck actually rendered earn a fresh
+            #   digest. A file the recheck did not regenerate (e.g. no
+            #   stress-150 worst frame this round) is never re-signed: its
+            #   digest is dropped from the chain, so stale or tampered bytes
+            #   left on disk keep the strict verifier failing closed instead
+            #   of silently gaining a fresh blessing;
+            # - if any replacement or the diagnostics write itself fails, the
+            #   original bytes are restored from backup and the recorded
+            #   digests stay untouched — a half-published state is impossible
+            #   to mistake for a passing one.
+            evidence = dict(recorded_evidence)
+            derived_files = [('seam', 'seam-worst-crops.jpg'), ('stress_150', 'stress-150-frame.jpg'),
+                             ('all_layers', 'all-layers-sheet.jpg')]
+            backups = []
+            try:
+                # Refuse symlinked evidence targets up front: os.replace would
+                # unlink the link itself (safe), but a rollback copy that
+                # followed the link would overwrite whatever the link points
+                # at — possibly a file outside the evidence directory.
+                for _name, filename in derived_files:
+                    target = out / filename
+                    if target.is_symlink():
+                        raise ValueError('动作证据文件不能是符号链接：' + filename)
+                for name, filename in derived_files:
+                    staged_file = staging / filename
+                    target = out / filename
+                    if not (staged_file.is_file() and not staged_file.is_symlink()):
+                        evidence.pop(name, None)
+                        continue
+                    backup = staging / ('backup-' + filename)
+                    if target.is_file():
+                        shutil.copy2(target, backup)
+                        backups.append((target, backup))
+                    else:
+                        backups.append((target, None))
+                    os.replace(staged_file, target)
+                    evidence[name] = _sha256_file(target)
+                refreshed['motion_evidence_sha256'] = evidence
+                temporary = out / 'preview-diagnostics.json.tmp'
+                temporary.write_text(json.dumps(refreshed, ensure_ascii=False, indent=2), encoding='utf-8')
+                temporary.replace(out / 'preview-diagnostics.json')
+            except Exception:
+                # Restore atomically with os.replace: the backup rename swaps
+                # whatever sits at the target path in one operation and never
+                # follows a link into bytes outside the evidence directory.
+                for target, backup in reversed(backups):
+                    try:
+                        if backup is not None and backup.is_file():
+                            os.replace(backup, target)
+                        elif target.is_file() or target.is_symlink():
+                            target.unlink()
+                    except OSError:
+                        pass
+                raise
+        else:
+            temporary = out / 'preview-diagnostics.json.tmp'
+            temporary.write_text(json.dumps(refreshed, ensure_ascii=False, indent=2), encoding='utf-8')
+            temporary.replace(out / 'preview-diagnostics.json')
+        return refreshed
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
