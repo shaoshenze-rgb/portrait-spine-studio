@@ -30,7 +30,7 @@
 | `docs/` | 使用指南、验收状态与动作契约文档 |
 | `examples/` | 静帧对照演示页面 |
 | `plugins/` | Cindy 视觉桥接插件包 |
-| `.agents/skills/` | portrait-spine-idle 项目流程 Skill |
+| `.agents/` | Agent 技能配置目录（内含 portrait-spine-idle 项目流程 Skill） |
 
 ## 边界与关系
 
