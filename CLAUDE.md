@@ -37,7 +37,7 @@
 node --test tests/player/test_spine42_runtime.mjs tests/studio/test_batch_selection.mjs
 ```
 
-注意：`tests/e2e/test_real_portrait_e2e.py` 依赖仓外真实立绘资产（`torchlight-newweb` 路径），无该资产的环境会自动跳过或失败，属预期；核心回归以 `tests/` 根级与 `tests/pipeline`、`tests/studio` 的用例为准。
+注意：`tests/e2e/test_real_portrait_e2e.py` 在外部真实立绘资产存在时使用真实素材，缺失时会自动生成合成 fallback 继续运行（`unittest` 链不因资产缺失而中断）；核心回归以 `tests/` 根级与 `tests/pipeline`、`tests/studio` 的用例为准。
 
 Studio 服务自检启动：`python3 bin/start-studio.py --port 8765 --no-open`。
 
