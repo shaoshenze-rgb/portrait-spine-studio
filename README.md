@@ -1,3 +1,47 @@
+<!-- overview:start v1 -->
+# portrait-spine-studio
+
+> 将立绘拆绑为 8 秒 Spine 待机动画，供人工预览签收后导出
+
+**状态**：活跃 ｜ **可见性**：公开 ｜ **类型**：工具
+
+## 核心功能与作用
+
+- 拆解立绘分层：保留 PSD 原层或画布 AI 拆层回件对齐入库（`scripts/canvas_handoff.py`、`scripts/split_local_body.py`）
+- 编译骨骼与动作：将材质清单与骨架规划编译为 Spine 待机动画并过动作门禁（`src/pipeline/`、`src/gates/`）
+- 实时微调与预览：左右分栏工作台在线调节部件幅度、遮挡与显隐（`src/studio/`、`src/player/`）
+- 批量处理文件夹：扫描本地文件夹并行去底建档，支持确认锁定与打回返修（`scripts/batch_portrait.py`）
+- 导出交付产物：一键烘焙人工签收导出 Spine 4.2 ZIP / MP4 / HTML（`src/export/`）
+
+## 快速上手 / 入口
+
+- 启动本机服务：`python3 bin/start-studio.py --port 8765 --no-open`
+- 建任务：`python3 scripts/portrait_task.py prepare --image <透明原图.png> --preset agile_full`
+- 打开工作台 `http://127.0.0.1:8765/?job=<job_id>` 预览微调；完整流程见[使用指南](docs/usage.md)
+
+## 目录与文档导览
+
+| 路径 | 作用 |
+| --- | --- |
+| `bin/` | Studio 服务启动入口 |
+| `scripts/` | 任务建档、分层、渲染与批量处理脚本 |
+| `src/` | 管线、门禁、Studio 服务、播放器与导出实现 |
+| `tests/` | pytest 单元与端到端测试 |
+| `docs/` | 使用指南、验收状态与动作契约文档 |
+| `examples/` | 静帧对照演示页面 |
+| `plugins/` | Cindy 视觉桥接插件包 |
+| `.agents/skills/` | portrait-spine-idle 项目流程 Skill |
+
+## 边界与关系
+
+- 依赖 Python 3.9+、Pillow、numpy，视频导出需本机 ffmpeg，测试需 Python 3.11 与 opencv-python-headless（见 `requirements.txt`）
+- 画布 AI 拆层依赖已登录的 Cindy 宿主对话，须经用户逐轮授权后调用
+- 不做全自动语义拆分服务，每张图须人工预览签收后方可锁定导出
+- `src/studio/canvas_repair_workflow.py` 与 `src/studio/connection_diagnostics.py` 已冻结，不作现行主链门禁
+<!-- overview:end -->
+
+---
+
 # Portrait Spine Studio
 
 将立绘制作成 8 秒 Spine 待机动画：保留 PSD 原层，本机按真实边缘细拆，经动作和接缝检查后，在 Studio 预览并等待人工审核。
