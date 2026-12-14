@@ -24,18 +24,27 @@
 
 ## 构建测试与远程无 hook 自检兜底
 
-本仓真实测试命令（需 Python 3.11 与 `opencv-python-headless`，完整清单见 `requirements.txt`）：
+本仓 Python 测试基于 `unittest`（**不是 pytest**——`requirements.txt` 不含 pytest，不要写 `python3 -m pytest`）。环境与测试命令（依 `docs/usage.md` 的新环境步骤）：
 
 ```bash
-python3 -m pytest tests/
+# 环境前提（本机 .venv 缺失时恢复，与 docs/usage.md 一致）：
+/opt/homebrew/bin/python3.11 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
+
+# Python 单元/端到端测试（在仓根目录运行）：
+.venv/bin/python -m unittest discover -s tests -v
+
+# Node 侧运行时测试（node:test，零依赖）：
+node --test tests/player/test_spine42_runtime.mjs tests/studio/test_batch_selection.mjs
 ```
+
+注意：`tests/e2e/test_real_portrait_e2e.py` 依赖仓外真实立绘资产（`torchlight-newweb` 路径），无该资产的环境会自动跳过或失败，属预期；核心回归以 `tests/` 根级与 `tests/pipeline`、`tests/studio` 的用例为准。
 
 Studio 服务自检启动：`python3 bin/start-studio.py --port 8765 --no-open`。
 
 远程无 hook 自检兜底：远程 Cindy / CI 会话没有本机 hooks 时，动手前至少自检：
 
 ```bash
-python3 -m pytest tests/
+.venv/bin/python -m unittest discover -s tests
 node <workflow-workbench>/bin/repo-governance-check.mjs <本仓路径> --mode docs
 ```
 
