@@ -2107,15 +2107,10 @@ class StudioJobManager:
             refused = InvalidJobStateError(format_hard_check_failure(failures), 409, code='HARD_CHECK_FAILED')
             refused.failures = failures
             return refused
-        floor = diagnostics.get('motion_floor') if isinstance(diagnostics.get('motion_floor'), dict) else {}
-        if self._motion_floor_required(job.get('job_id')) and floor.get('status') == 'fail':
-            if purpose == 'signoff':
-                text = '本版缺少通过的动作底线体检，暂不能人工签收。'
-            elif purpose == 'export':
-                text = '本版缺少通过的动作底线体检，暂不能导出。'
-            else:
-                text = '本版缺少通过的动作底线体检，暂不能锁定。'
-            return InvalidJobStateError(text)
+        # motion_floor is canonical L2 (merged stage-1 contract): an amplitude
+        # miss is disclosed in the export package and in the batch traffic
+        # light, it never blocks sign-off, lock or export. Hard blocks come
+        # only from canonical H1-H5 reds above.
         if self._human_preview_result(job) is None and (
                 primary_pressure_status(diagnostics.get('exposure_stress')) == 'fail'
                 or primary_pressure_status(diagnostics.get('dynamic_silhouette_ghost'), optional=True) == 'fail'):
@@ -2551,10 +2546,6 @@ class StudioJobManager:
                     if payload.get('decision') != 'pass':
                         raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
                     self._check_canvas_pressure(job)
-                    if (self._motion_floor_required(job_id)
-                            and not self._canvas_motion_pass(job)):
-                        raise InvalidJobStateError('本版缺少通过的动作底线体检，暂不能人工签收。')
-                        self._assert_unlocked(job)
                     self._record_canvas_signoff(job, self._human_review_attestation(job, payload))
                     self._persist_job_meta(job)
                 except Exception as exc:
@@ -2704,8 +2695,6 @@ class StudioJobManager:
         if self._human_override_evidence(job) is None:
             try:
                 self._check_canvas_pressure(job)
-                if self._motion_floor_required(job_id) and not self._canvas_motion_pass(job):
-                    raise InvalidJobStateError('本版动作底线未过，不能导出。')
             except InvalidJobStateError as exc:
                 self._revoke_signoff_authorization(job, exc)
                 raise
@@ -2999,16 +2988,10 @@ class StudioJobManager:
         if not job.get('canvas_mode'):
             self._require_contour_backing_within_limit(job)
             self._require_signoff_gate_evidence(job)
-        if not job.get('canvas_mode') and self._motion_floor_required(job_id) and not self._canvas_motion_pass(job):
-            raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
         if job.get("canvas_mode"):
             if job["status"] not in ("canvas_preview", "ready"):
                 raise InvalidJobStateError("当前没有可确认锁定的动画预览。")
             self._recheck_canvas_authorization(job, accept_human=True, measured=measured)
-            fresh_floor = (job.get('canvas_diagnostics') or {}).get('motion_floor') or {}
-            if self._motion_floor_required(job_id) and fresh_floor.get('status') != 'pass':
-                self._revoke_signoff_authorization(job, 'motion floor')
-                raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
             if type(payload.get('expected_rig_version')) is not int:
                 raise InvalidJobStateError('请从当前版本提交锁定确认。', 409)
             try:

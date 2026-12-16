@@ -104,11 +104,15 @@ def run_selfcheck(staging_root: Path, selfcheck_dir: Path, trait_map: dict) -> d
 
 
 if __name__ == "__main__":
-    import os
+    import argparse
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from scripts.torchlight_spec_batch import TRAIT_MAP  # noqa
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--staging", required=True, help="batch staging directory")
+    ap.add_argument("--out", required=True, help="selfcheck report output directory")
+    args = ap.parse_args()
     run_selfcheck(
-        Path(os.path.expanduser("~/Documents/claude_code_ssz/tmp/torchlight-motion-staging/batch")),
-        Path(os.path.expanduser("~/Documents/claude_code_ssz/tmp/torchlight-motion-20261216-selfcheck")),
+        Path(args.staging).expanduser(),
+        Path(args.out).expanduser(),
         TRAIT_MAP)
     print("selfcheck written")

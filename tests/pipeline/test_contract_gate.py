@@ -123,6 +123,42 @@ class GateContractTests(unittest.TestCase):
         verdict3 = evaluate(_diag(), joint_report=within, canvas_size=(4096, 2728), export_valid=True)
         self.assertTrue(verdict3['hard']['H4_motion_integrity']['subchecks']['joint_dislocation']['pass'])
 
+    def test_stored_joint_dislocation_enters_verdict_without_live_report(self):
+        # Authorization chain integration: sign-off/lock/export rechecks call
+        # evaluate() without a live joint_report. A rigid dislocation measured
+        # at produce time and stored in the diagnostics must still surface as
+        # an H4 red instead of degrading to an unmeasured yellow.
+        diag = _diag()
+        diag['joint_dislocation'] = {'measured': True, 'pairs': [
+            {'child': 'head', 'parent': 'torso', 'motion_type': 'rigid',
+             'measurable': True, 'max_separation_px': 12.0, 'worst_time': 1.5}]}
+        verdict = evaluate(diag, joint_report=None, canvas_size=(4096, 2728), export_valid=True)
+        self.assertFalse(verdict['hard']['H4_motion_integrity']['subchecks']['joint_dislocation']['pass'])
+        self.assertIn('H4_motion_integrity', verdict['hard_failures'])
+
+    def test_stored_joint_dislocation_blocks_hard_check_failures(self):
+        from src.studio.signoff_recheck import hard_check_failures
+        diag = _diag()
+        diag['joint_dislocation'] = {'measured': True, 'pairs': [
+            {'child': 'head', 'parent': 'torso', 'motion_type': 'rigid',
+             'measurable': True, 'max_separation_px': 12.0, 'worst_time': 1.5}]}
+        failures = hard_check_failures(diag)
+        self.assertIn('H4_motion_integrity', [row['gate'] for row in failures])
+
+    def test_stored_clean_joint_report_stays_measured_not_unmeasured(self):
+        diag = _diag()
+        diag['joint_dislocation'] = dict(CLEAN_JOINT)
+        verdict = evaluate(diag, joint_report=None, canvas_size=(4096, 2728), export_valid=True)
+        self.assertTrue(verdict['hard']['H4_motion_integrity']['pass'])
+        self.assertNotIn('unmeasured', [w['code'] for w in verdict['warn']])
+
+    def test_unmeasured_stored_joint_report_stays_yellow(self):
+        diag = _diag()
+        diag['joint_dislocation'] = {'measured': False, 'pairs': [], 'reason': 'no layers'}
+        verdict = evaluate(diag, joint_report=None, canvas_size=(4096, 2728), export_valid=True)
+        self.assertIn('unmeasured', [w['code'] for w in verdict['warn']])
+        self.assertTrue(verdict['hard']['H4_motion_integrity']['pass'])
+
     def test_tolerance_scales_with_resolution(self):
         self.assertEqual(joint_tolerance_px(4096), 4.0)
         self.assertAlmostEqual(joint_tolerance_px(2048), 2.0)

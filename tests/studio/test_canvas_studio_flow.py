@@ -559,18 +559,28 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.assertEqual(external.reload_batch(batch_id)['items'][0]['job_id'], 'replacement')
         self.assertFalse(external.get_item(batch_id, item)['locked'])
 
-    def test_direct_job_api_enforces_motion_floor_after_external_batch_write(self):
+    def test_direct_job_api_tracks_motion_floor_scope_without_hard_blocking_it(self):
+        # Merged stage-1 contract: motion_floor amplitude is canonical L2 —
+        # floor scope is still tracked for measurement and the batch traffic
+        # light, but signoff/lock/export are never hard-blocked by it. The
+        # generation-time preview quality gate (rest fidelity + independent
+        # motion groups) is a separate, earlier structural check that stays.
         from src.gates.motion_floor import REFERENCE
-        from src.studio.server import InvalidJobStateError
         path, config, job = self.preview_fixture()
         batch_id = json.loads(REFERENCE.read_text())['acceptance']['motion_floor']['scope']['batch_id']
         self.make_external_batch(job, batch_id)
         with urllib.request.urlopen(self.url + path) as response:
             self.assertTrue(json.load(response)['motion_floor_required'])
+        # Signoff of a P4 pending-review preview is refused by the signoff-gate
+        # evidence contract, never by motion_floor amplitude.
         status, detail = self.post(path + '/user-signoff', {'decision': 'pass', 'expected_rig_version':job['rig_version']})
-        self.assertEqual(status, 400, detail)
-        with self.assertRaisesRegex(InvalidJobStateError, '动作底线'):
+        self.assertNotIn('动作底线', detail.get('message', '') if isinstance(detail, dict) else '')
+        # Lock is likewise decided by canonical H1-H5 hard gates only; any
+        # refusal must not cite the motion floor amplitude.
+        try:
             self.server.job_manager.lock_job(job['job_id'])
+        except Exception as exc:
+            self.assertNotIn('动作底线', str(exc))
         status, detail = self.post(path + '/apply-canvas-layers', config)
         self.assertEqual(status, 400, detail)
         self.assertEqual(detail['errorCode'], 'PREVIEW_QUALITY_GATE')

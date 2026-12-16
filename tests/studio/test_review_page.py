@@ -929,24 +929,36 @@ class ReviewPageTests(unittest.TestCase):
         self.assertTrue(restored._jobs['job1'].get('authorization_revoked'))
         self.assertEqual(kept.read_text(encoding='utf-8'), 'kept')
 
-    def test_saved_motion_floor_failure_refuses_lock_without_pixel_remeasure(self):
+    def test_saved_motion_floor_failure_is_canonical_yellow_not_a_lock_block(self):
+        # Merged stage-1 contract: motion_floor amplitude is L2 disclosure only.
+        # A stored motion_floor=fail must NOT refuse lock (nor short-circuit the
+        # pixel remeasure); only canonical H1-H5 reds block.
         import urllib.request
         path, _, job = self.host.preview_fixture()
         internal = self.host.manager._jobs[job['job_id']]
         internal['canvas_diagnostics']['motion_floor'] = {'status': 'fail'}
+        self.host.mark_contract_general_rig(internal)
         _external, batch_id, item = self.host.make_external_batch(job)
 
-        def boom(*_args, **_kwargs):
-            raise AssertionError('已保存的动作底线失败不应再跑像素重测')
+        def measured(_canvas_output, base=None):
+            diagnostics = self._passing_p4_diagnostics(base or {})
+            diagnostics['frame_count'] = (base or {}).get('frame_count') or 240
+            diagnostics['motion_floor'] = {'status': 'fail'}
+            return diagnostics
 
-        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=boom):
+        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=measured) as remeasure:
             with patch.object(self.host.manager, '_motion_floor_required', return_value=True):
                 status, body = self.host.post(f'/api/batches/{batch_id}/items/{item}/lock', {
                     'expected_job_id': job['job_id'], 'expected_rig_version': job['rig_version'],
                     **flow.HUMAN_APPROVAL})
-        self.assertEqual(status, 400, body)
-        self.assertIn('动作底线', body.get('message', ''))
-        self.assertFalse(internal.get('locked'))
+        # Floor failures still run the full pixel remeasure (never short-circuited)
+        # and the lock is decided by canonical hard gates alone: this fixture's
+        # clean remeasure carries no H1-H5 red, so the lock succeeds and the
+        # amplitude miss survives only as an L2 disclosure in the diagnostics.
+        self.assertTrue(remeasure.called)
+        self.assertNotEqual(body.get('errorCode'), 'HARD_CHECK_FAILED', body)
+        self.assertNotIn('动作底线', body.get('message', ''))
+        self.assertIn(status, (200, 201), body)
         with urllib.request.urlopen(self.host.url + '/api/health', timeout=2) as response:
             self.assertEqual(response.status, 200)
 

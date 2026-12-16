@@ -7,6 +7,8 @@ poster-vs-frame0 pixel alignment at crop.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,8 +16,20 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-FFPROBE = "/opt/homebrew/bin/ffprobe"
-FFMPEG = FFPROBE.replace("ffprobe", "ffmpeg")
+
+def _resolve_binary(env_var: str, name: str) -> str:
+    """ffprobe/ffmpeg come from the environment or PATH; never a machine-local path."""
+    override = os.environ.get(env_var)
+    if override:
+        return override
+    found = shutil.which(name)
+    if not found:
+        raise RuntimeError(f"未找到 {name}：请安装 ffmpeg 或设置环境变量 {env_var}")
+    return found
+
+
+FFPROBE = _resolve_binary("FFPROBE_BIN", "ffprobe")
+FFMPEG = _resolve_binary("FFMPEG_BIN", "ffmpeg")
 
 MIB = 1048576.0
 LIMITS = {

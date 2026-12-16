@@ -20,9 +20,6 @@ from pathlib import Path
 
 import openpyxl
 
-HOME = Path.home()
-TEMPLATE = HOME / "Documents/claude_code_ssz/projects/torchlight-official-dev/torchlight-delivery-kit/07-交付模板/素材交付清单.xlsx"
-
 FILES_PER_TRAIT = ["poster.webp", "idle.pc.av1.webm", "idle.pc.mp4",
                    "idle.mobile.av1.webm", "idle.mobile.mp4"]
 
@@ -84,9 +81,13 @@ def copy_row_style(ws, src_row: int, dst_row: int, max_col: int) -> None:
             dst.alignment = copy(src.alignment)
 
 
-def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate_replace: set) -> dict:
+def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate_replace: set,
+                  template: Path) -> dict:
     pkg_root = Path(pkg_root)
     staging_root = Path(staging_root)
+    template = Path(template).expanduser()
+    if not template.is_file():
+        raise ValueError(f"清单模板不存在，请通过 --template 提供：{template}")
     results = json.loads((staging_root / "batch-results.json").read_text())
     assert len(results) == 31, f"expect 31 results, got {len(results)}"
 
@@ -134,7 +135,7 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
 
     # ---- 素材交付清单.xlsx ----
     out_xlsx = pkg_root / "素材交付清单.xlsx"
-    shutil.copy(TEMPLATE, out_xlsx)
+    shutil.copy(template, out_xlsx)
     wb = openpyxl.load_workbook(out_xlsx)
 
     # ===== 文件清单 =====
@@ -162,11 +163,7 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
                 ws.cell(row=row, column=4, value=f"{pretty_label(r['label'])} · {SUFFIX_LABEL[fn]}")
                 ws.cell(row=row, column=6, value=display_size(fn, m))
                 note = "候选替换·待老板目视决定" if is_cand else None
-                extra = []
-                if num == "18":
-                    extra.append("未锁")
-                if num == "22":
-                    extra.append("红点例外")
+                extra = list(r.get("extra_notes") or [])
                 if extra:
                     note = (note + "；" if note else "") + "；".join(extra)
                 ws.cell(row=row, column=7, value=note)
@@ -192,11 +189,7 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
         ws.cell(row=row, column=4, value=f"{pretty_label(r['label'])} · {SUFFIX_LABEL[fn]}")
         ws.cell(row=row, column=5, value=scope)
         ws.cell(row=row, column=6, value=display_size(fn, m))
-        extra = []
-        if num == "18":
-            extra.append("未锁")
-        if num == "22":
-            extra.append("红点例外")
+        extra = list(r.get("extra_notes") or [])
         if r["lock"].startswith("待老板过目"):
             extra.insert(0, "待老板过目")
         elif r["lock"] == "已锁":
@@ -327,12 +320,21 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
 
 
 if __name__ == "__main__":
-    import os
+    import argparse
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from scripts.torchlight_spec_batch import TRAIT_MAP, CANDIDATE_REPLACE  # noqa
+    from scripts.torchlight_spec_batch import TRAIT_MAP, load_ops  # noqa
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pkg", required=True, help="delivery package root directory")
+    ap.add_argument("--staging", required=True, help="batch staging directory with batch-results.json")
+    ap.add_argument("--template", required=True, help="素材交付清单.xlsx template path")
+    ap.add_argument("--ops", required=True,
+                    help="machine-local operations JSON (candidate_replace flags)")
+    args = ap.parse_args()
+    ops = load_ops(args.ops)
+    candidate_replace = {num for num, entry in ops.items() if entry.get("candidate_replace")}
     out = build_package(
-        Path(os.path.expanduser("~/Documents/claude_code_ssz/tmp/torchlight-motion-20261216")),
-        Path(os.path.expanduser("~/Documents/claude_code_ssz/tmp/torchlight-motion-staging/batch")),
-        TRAIT_MAP, CANDIDATE_REPLACE)
+        Path(args.pkg).expanduser(),
+        Path(args.staging).expanduser(),
+        TRAIT_MAP, candidate_replace, Path(args.template))
     print(json.dumps(out, ensure_ascii=False, indent=1))

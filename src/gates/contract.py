@@ -105,7 +105,19 @@ def evaluate(diagnostics, *, joint_report=None, canvas_size=None, export_valid=N
     output of gates.joint_dislocation.measure (or None when not measurable);
     `canvas_size` is (width, height) of the artwork frame; `export_valid` is
     True/False/None for the spine export schema validation.
+
+    When no live `joint_report` is passed, the measurement stored inside the
+    diagnostics by the producing pipeline (`diagnostics['joint_dislocation']`,
+    the slimmed pairs kept by gates.produce_tail) is used instead.  Sign-off,
+    lock and export rechecks always evaluate the rig that produced the stored
+    diagnostics, so a red joint dislocation measured at produce time must not
+    silently degrade to an unmeasured yellow inside the authorization chain.
     """
+    if joint_report is None and isinstance(diagnostics, dict):
+        stored = diagnostics.get('joint_dislocation')
+        if isinstance(stored, dict) and stored.get('measured') and stored.get('pairs'):
+            joint_report = stored
+
     hard = {}
     warn = []
     evidence = {}
