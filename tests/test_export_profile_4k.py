@@ -290,6 +290,39 @@ class TestExportProfile4K(unittest.TestCase):
             self.assertTrue((both_dir / "hero4k-spine42.zip").is_file())
             self.assertTrue(any("视频未生成" in note for note in res["notices"]))
 
+    def test_failed_video_rollback_restores_already_overwritten_predecessors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rig_dir = _make_minimal_rig(root / "work", width=120, height=160, character="hero4k")
+            signoff = root / "user-signoff.json"
+            signoff.write_text(json.dumps({"decision": "pass", "reviewer": "tester"}), encoding="utf-8")
+            out_dir = root / "export"
+            out_dir.mkdir(parents=True)
+            (out_dir / "hero4k-preview-dark.mp4").write_bytes(b"old-dark")
+            (out_dir / "hero4k-preview-light.mp4").write_bytes(b"old-light")
+
+            def overwrite_then_fail(frames, path, **kwargs):
+                # The dark preview write fully succeeds (clobbering old-dark);
+                # only the light preview write fails afterwards, so rollback
+                # must restore dark as well as light.
+                if str(path).endswith("preview-light.mp4"):
+                    raise RuntimeError("ffmpeg failed")
+                Path(path).write_bytes(b"new-dark")
+                return Path(path)
+
+            with patch("src.export.export_profile.find_ffmpeg", return_value="ffmpeg"), \
+                    patch("src.export.export_profile.write_preview_mp4", side_effect=overwrite_then_fail):
+                res = export_job_with_profile(
+                    rig_dir, out_dir,
+                    {"size_preset": "1080p_portrait", "formats": ["preview_mp4", "spine_package"], "fps": 30},
+                    character="hero4k", user_signoff_path=signoff, max_frames=1, require_approved=True,
+                )
+            self.assertEqual((out_dir / "hero4k-preview-dark.mp4").read_bytes(), b"old-dark")
+            self.assertEqual((out_dir / "hero4k-preview-light.mp4").read_bytes(), b"old-light")
+            self.assertTrue((out_dir / "hero4k-spine42.zip").is_file())
+            self.assertTrue(any("视频未生成" in note for note in res["notices"]))
+            self.assertFalse(list(out_dir.glob("*.cindy-restore-tmp")))
+
     def test_symlink_output_path_is_rejected_before_video_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

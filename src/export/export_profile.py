@@ -1141,9 +1141,25 @@ class _OutputTransaction:
             target.parent.mkdir(parents=True, exist_ok=True)
             # Restore through os.replace on the target filesystem so a crash
             # mid-rollback cannot leave the original file missing entirely.
-            staged = target.parent / (target.name + ".cindy-restore-tmp")
-            shutil.copy2(self._backups[target], staged)
-            os.replace(staged, target)
+            # mkstemp creates the staging file exclusively with a unique name,
+            # so a leftover ``*.cindy-restore-tmp`` or any unrelated file can
+            # never be truncated or moved away by the restore.
+            fd, staged_name = tempfile.mkstemp(
+                prefix=target.name + ".", suffix=".cindy-restore-tmp", dir=str(target.parent)
+            )
+            staged = Path(staged_name)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    with open(self._backups[target], "rb") as source:
+                        shutil.copyfileobj(source, stream)
+                shutil.copystat(self._backups[target], staged)
+                os.replace(staged, target)
+            except Exception:
+                try:
+                    staged.unlink()
+                except OSError:
+                    pass
+                raise
         declared = set(self._backups)
         for relative in self._relative_paths:
             target = self.directory / relative
