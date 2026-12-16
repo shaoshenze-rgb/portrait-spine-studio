@@ -7,7 +7,7 @@
 | 步骤 | 做什么 | 入口（脚本/页面） |
 | --- | --- | --- |
 | 1. 建档 | 扫立绘文件夹建批次任务，抠底/PSD 取透明底 | `scripts/batch_portrait.py init --input-dir …`；单张 `scripts/portrait_task.py prepare` |
-| 2. 拆层入库 | PSD 原层优先；合成图用画布 AI 拆层（混合入库通道）；入库与验收共用单一 `src/pipeline/partition.py` | `scripts/canvas_handoff.py import-layers` / `plan-occluded-backing` / `ingest-occluded-back`；规则见 `.agents/skills/portrait-spine-idle/references/psd-ownership-rules.md` |
+| 2. 拆层入库 | PSD 原层优先；合成图用画布 AI 拆层（混合入库通道）；入库与验收共用单一 `src/pipeline/partition.py` | `scripts/canvas_handoff.py import-layers` / `plan-occluded-backing` / `ingest-occluded-backing`；规则见 `.agents/skills/portrait-spine-idle/references/psd-ownership-rules.md` |
 | 3. 绑定 | 自动支点（胯部铰点）、软链根、相位赋值、rig 构建 | `scripts/zero_canvas_bind.py` → `scripts/zero_canvas_produce.py`；离线出片 `scripts/canvas_to_spine.py --auto-calibrate` |
 | 4. 门禁检查 | H1–H5 硬门 + L2 黄灯提示（motion_floor、backing 对照、关节铰点提示）+ L3 证据 | `src/gates/contract.py` / `joint_dislocation.py` / `produce_tail.py`；Studio 批量页红绿灯 |
 | 5. 人工审核 | Studio 实时播放、滑块微调、签收锁定 | `python3 bin/start-studio.py --port 8765`；单张 `/?job=<id>`，批量 `/?batch=<id>` |

@@ -1,6 +1,6 @@
 # Portrait Spine Studio
 
-将立绘制作成 8 秒 Spine 待机动画：保留 PSD 原层，本机按真实边缘细拆，经动作和接缝检查后，在 Studio 预览并等待人工审核。
+将立绘制作成 8 秒 Spine 待机动画：优先保留 PSD 原层，合成图经授权用画布 AI 拆层，经动作和接缝检查后，在 Studio 预览并等待人工审核。
 
 Cindy 对话负责看图和规划图层；本机工具负责分层、净化、骨架、渲染与获批后的导出。不是全自动语义拆分服务。仓库附有[项目流程](.agents/skills/portrait-spine-idle/SKILL.md)。
 

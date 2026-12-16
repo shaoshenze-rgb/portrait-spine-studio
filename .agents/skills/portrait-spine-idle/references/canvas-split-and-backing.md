@@ -2,7 +2,7 @@
 
 > 从 SKILL.md 下沉（2026-12-16 仓库清理），内容未改动。
 
-只有合成图时按用户在本任务授权的范围调用画布拆层，单张额外补底或去底按用户点名执行。先 `canvas_selection`，再用 `canvas_snapshot(libraryDiagnostics=true)`、`read_images(original)` 和授权映射实读原件。未挂载时保留节点，按[局部返修](references/rerun-and-troubleshooting.md)说明恢复。用工作区附件创建新节点，引用变化时核对后最多再放一次。
+只有合成图时按用户在本任务授权的范围调用画布拆层，单张额外补底或去底按用户点名执行。先 `canvas_selection`，再用 `canvas_snapshot(libraryDiagnostics=true)`、`read_images(original)` 和授权映射实读原件。未挂载时保留节点，按[局部返修](rerun-and-troubleshooting.md)说明恢复。用工作区附件创建新节点，引用变化时核对后最多再放一次。
 
 - 拆层只送合画主体，不递归重拆，不重画独立 4K/8K 附件。`canvas_split_layers` 回件先过 `scripts/canvas_handoff.py import-layers` 的 `quality_gate`，再对照重组与逐层原像素；拒收对齐失败、大块漏件、改脸改甲、克隆重影和脏边。用真实回执和原件，不用截图、预览或伪造回执。
 - **拆层输入必须是剥离其他 PSD 层后的「纯融合单叶」**。PSD 已独立分层的部分（头饰、肩翼、披风、武器、手脚等）严禁随裁图一起送进画布：从整张合成图裁块会让这些已分层件抢占画布拆层名额、目标融合件整件漏拆（26 号实测：按合成图裁块送拆后，拆出的是皇冠/肩翼/腰甲等噪声，目标躯干+双臂右臂覆盖 0%）。正确做法：先把目标融合叶在 PSD 里单独重排到工作原图坐标系（其他叶全部剥离），再按其 alpha 包围盒裁切输入。
