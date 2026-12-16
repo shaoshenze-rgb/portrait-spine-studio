@@ -1070,6 +1070,22 @@ def _export_transparent_frames(
     }
 
 
+def _snapshot_files(directory: Path) -> set:
+    if not directory.is_dir():
+        return set()
+    return {path.resolve() for path in directory.rglob('*') if path.is_file() and not path.is_symlink()}
+
+
+def _discard_new_files(directory: Path, before: set) -> None:
+    if not directory.is_dir():
+        return
+    for path in directory.rglob('*'):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.resolve() not in before:
+            path.unlink()
+
+
 def export_job_with_profile(
     rig_dir: Union[str, Path],
     out_dir: Union[str, Path],
@@ -1111,51 +1127,64 @@ def export_job_with_profile(
         )
 
     torchlight_meta: Optional[Dict[str, Any]] = None
+    video_errors: List[str] = []
     if "torchlight_web" in formats:
-        tl_res = export_torchlight_web_package(
-            rdir,
-            odir,
-            character=char_name,
-            label=label or char_name,
-            profile=prof,
-            ffmpeg_bin=ffmpeg_bin,
-            max_frames=max_frames,
-            user_signoff_path=user_signoff_path,
-            require_approved=False,
-        )
-        torchlight_meta = tl_res
-        for flabel, key in (
-            ("PC 高清 60帧预乘透明视频 (idle-high-packed.mp4)", "high_mp4"),
-            ("手机 60帧预乘透明视频 (idle-mobile-packed.mp4)", "mobile_mp4"),
-            ("透明无损首帧封面 (poster.webp)", "poster_webp"),
-            ("官网标准元数据 (media.json)", "media_json"),
-        ):
-            fp = tl_res[key]
-            files.append({"format": "torchlight_web", "label": flabel, "path": fp, "filename": Path(fp).name})
+        before_video = _snapshot_files(odir)
+        try:
+            tl_res = export_torchlight_web_package(
+                rdir,
+                odir,
+                character=char_name,
+                label=label or char_name,
+                profile=prof,
+                ffmpeg_bin=ffmpeg_bin,
+                max_frames=max_frames,
+                user_signoff_path=user_signoff_path,
+                require_approved=False,
+            )
+            torchlight_meta = tl_res
+            for flabel, key in (
+                ("PC 高清 60帧预乘透明视频 (idle-high-packed.mp4)", "high_mp4"),
+                ("手机 60帧预乘透明视频 (idle-mobile-packed.mp4)", "mobile_mp4"),
+                ("透明无损首帧封面 (poster.webp)", "poster_webp"),
+                ("官网标准元数据 (media.json)", "media_json"),
+            ):
+                fp = tl_res[key]
+                files.append({"format": "torchlight_web", "label": flabel, "path": fp, "filename": Path(fp).name})
+        except Exception as exc:
+            _discard_new_files(odir, before_video)
+            video_errors.append(f"视频未生成，不影响工程包：{exc}")
 
     need_frames = bool(formats & {"transparent_web", "preview_mp4"})
+    fitted_frames = None
+    ff = None
     if need_frames:
-        ff = ffmpeg_bin or find_ffmpeg()
-        if not ff:
-            raise RuntimeError("未找到 ffmpeg，无法导出视频格式。")
-        total = max(1, int(round(duration * fps)))
-        if max_frames is not None:
-            total = min(total, int(max_frames))
-        workers = _resolve_worker_count(int(prof.get("render_workers", 0)), total)
-        if workers <= 1:
-            fitted_frames = [
-                fit_frame_to_profile(renderer.frame((idx / float(fps)) % duration), prof)[0]
-                for idx in range(total)
-            ]
-        else:
-            _ensure_repo_in_pythonpath()
-            tasks = [(idx, (idx / float(fps)) % duration, prof) for idx in range(total)]
-            fitted_frames = [None] * total  # type: ignore[list-item]
-            with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init_renderer, initargs=(str(rdir),)) as pool:
-                for idx, fitted in pool.map(_worker_render_fitted_frame, tasks):
-                    fitted_frames[idx] = fitted
-
-        if "transparent_web" in formats:
+        try:
+            ff = ffmpeg_bin or find_ffmpeg()
+            if not ff:
+                raise RuntimeError("未找到 ffmpeg，无法导出视频格式。")
+            total = max(1, int(round(duration * fps)))
+            if max_frames is not None:
+                total = min(total, int(max_frames))
+            workers = _resolve_worker_count(int(prof.get("render_workers", 0)), total)
+            if workers <= 1:
+                fitted_frames = [
+                    fit_frame_to_profile(renderer.frame((idx / float(fps)) % duration), prof)[0]
+                    for idx in range(total)
+                ]
+            else:
+                _ensure_repo_in_pythonpath()
+                tasks = [(idx, (idx / float(fps)) % duration, prof) for idx in range(total)]
+                fitted_frames = [None] * total  # type: ignore[list-item]
+                with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init_renderer, initargs=(str(rdir),)) as pool:
+                    for idx, fitted in pool.map(_worker_render_fitted_frame, tasks):
+                        fitted_frames[idx] = fitted
+        except Exception as exc:
+            video_errors.append(f"视频未生成，不影响工程包：{exc}")
+            fitted_frames = None
+    if fitted_frames is not None and "transparent_web" in formats:
+        before_video = _snapshot_files(odir)
+        try:
             web_res = _export_transparent_frames(
                 fitted_frames,
                 odir,
@@ -1174,8 +1203,12 @@ def export_job_with_profile(
                 fp = web_res.get(key)
                 if fp:
                     files.append({"format": "transparent_web", "label": flabel, "path": fp, "filename": Path(fp).name})
-
-        if "preview_mp4" in formats:
+        except Exception as exc:
+            _discard_new_files(odir, before_video)
+            video_errors.append(f"视频未生成，不影响工程包：{exc}")
+    if fitted_frames is not None and "preview_mp4" in formats:
+        before_video = _snapshot_files(odir)
+        try:
             dark_mp4 = write_preview_mp4(
                 fitted_frames, odir / f"{char_name}-preview-dark.mp4", bg=(17, 17, 17), fps=fps, ffmpeg_bin=ff
             )
@@ -1184,6 +1217,13 @@ def export_job_with_profile(
             )
             files.append({"format": "preview_mp4", "label": "深底预览视频 (.mp4)", "path": str(dark_mp4), "filename": dark_mp4.name})
             files.append({"format": "preview_mp4", "label": "浅底预览视频 (.mp4)", "path": str(light_mp4), "filename": light_mp4.name})
+        except Exception as exc:
+            _discard_new_files(odir, before_video)
+            video_errors.append(f"视频未生成，不影响工程包：{exc}")
+
+    if video_errors and "spine_package" not in formats and "standalone_html" not in formats:
+        raise RuntimeError(video_errors[0])
+    notices.extend(video_errors)
 
     if "spine_package" in formats or "standalone_html" in formats:
         with tempfile.TemporaryDirectory() as tmp:
