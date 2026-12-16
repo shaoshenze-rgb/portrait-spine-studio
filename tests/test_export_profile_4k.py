@@ -290,6 +290,30 @@ class TestExportProfile4K(unittest.TestCase):
             self.assertTrue((both_dir / "hero4k-spine42.zip").is_file())
             self.assertTrue(any("视频未生成" in note for note in res["notices"]))
 
+    def test_symlink_output_path_is_rejected_before_video_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rig_dir = _make_minimal_rig(root / "work", width=120, height=160, character="hero4k")
+            signoff = root / "user-signoff.json"
+            signoff.write_text(json.dumps({"decision": "pass", "reviewer": "tester"}), encoding="utf-8")
+
+            precious = root / "precious-target.webm"
+            precious.write_bytes(b"precious-bytes")
+            out_dir = root / "export"
+            out_dir.mkdir(parents=True)
+            (out_dir / "hero4k-alpha-vp9.webm").symlink_to(precious)
+
+            with patch("src.export.export_profile.find_ffmpeg", return_value="ffmpeg"):
+                with self.assertRaises(ValueError):
+                    export_job_with_profile(
+                        rig_dir, out_dir,
+                        {"size_preset": "1080p_portrait",
+                         "formats": ["transparent_web", "spine_package"], "fps": 30},
+                        character="hero4k", user_signoff_path=signoff, max_frames=1, require_approved=True,
+                    )
+            self.assertEqual(precious.read_bytes(), b"precious-bytes")
+            self.assertTrue((out_dir / "hero4k-alpha-vp9.webm").is_symlink())
+
     def test_export_torchlight_web_60_dual_tier_bt709_and_multicore_parity(self):
         ff = find_ffmpeg()
         if not ff:

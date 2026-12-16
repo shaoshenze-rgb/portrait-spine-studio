@@ -1108,20 +1108,27 @@ class _OutputTransaction:
     restore that file and a directory-wide cleanup can remove another export's
     concurrent output, so keep backups for the exact paths each operation may
     write and restore them atomically on failure.
+
+    A declared output path that is already a symbolic link is rejected up
+    front: writers such as ``ffmpeg -y`` and ``Image.save`` follow the link
+    and truncate its target, which this transaction could never restore.  This
+    fail-closed refusal happens before any rendering or encoding work starts.
     """
 
     def __init__(self, directory: Path, relative_paths: Iterable[str]) -> None:
         self.directory = directory.resolve()
         self._relative_paths = tuple(relative_paths)
-        self._tmp = tempfile.TemporaryDirectory(prefix="cindy-export-backup-")
-        self._backup_root = Path(self._tmp.name)
-        self._backups: Dict[Path, Path] = {}
-        self._symlinks: Dict[Path, str] = {}
         for relative in self._relative_paths:
             target = self.directory / relative
             if target.is_symlink():
-                self._symlinks[target] = os.readlink(target)
-                continue
+                raise ValueError(
+                    f"导出输出路径是符号链接，拒绝覆盖以免破坏链接目标：{target}"
+                )
+        self._tmp = tempfile.TemporaryDirectory(prefix="cindy-export-backup-")
+        self._backup_root = Path(self._tmp.name)
+        self._backups: Dict[Path, Path] = {}
+        for relative in self._relative_paths:
+            target = self.directory / relative
             if not target.is_file():
                 continue
             backup = self._backup_root / relative
@@ -1130,15 +1137,14 @@ class _OutputTransaction:
             self._backups[target] = backup
 
     def rollback(self) -> None:
-        for target in set(self._backups) | set(self._symlinks):
+        for target in self._backups:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists() or target.is_symlink():
-                target.unlink()
-            if target in self._backups:
-                shutil.copy2(self._backups[target], target)
-            else:
-                target.symlink_to(self._symlinks[target])
-        declared = set(self._backups) | set(self._symlinks)
+            # Restore through os.replace on the target filesystem so a crash
+            # mid-rollback cannot leave the original file missing entirely.
+            staged = target.parent / (target.name + ".cindy-restore-tmp")
+            shutil.copy2(self._backups[target], staged)
+            os.replace(staged, target)
+        declared = set(self._backups)
         for relative in self._relative_paths:
             target = self.directory / relative
             if target in declared:
