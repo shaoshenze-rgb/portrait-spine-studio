@@ -474,6 +474,26 @@ def actual_review_binding(rig_dir: Union[str, Path], *, source_image: Union[str,
                                   analysis_file=analysis_file, job_id=job_id)[0]
 
 
+def require_passed_rigidity(report):
+    """Human override needs an explicit rigidity pass, not a missing field."""
+    checks = ((report.get('quality') or {}).get('bindingMotion') or {}).get('checks') or {}
+    candidates = [checks.get('rigidity'), checks.get('rigid'),
+                  (report.get('structuralChecks') or {}).get('weapon_rigidity')]
+    passed = False
+    for check in candidates:
+        if check is None:
+            continue
+        if not isinstance(check, dict) or not (
+                check.get('status') in ('pass', 'fail') or isinstance(check.get('passed'), bool)):
+            raise ExportApprovalError('刚体结构缺少通过证据，不能以人工签收覆盖。')
+        if check.get('status') == 'fail' or check.get('passed') is False:
+            raise ExportApprovalError('刚体结构明确失败，不能以人工签收覆盖。')
+        if check.get('status') == 'pass' or check.get('passed') is True:
+            passed = True
+    if not passed:
+        raise ExportApprovalError('刚体结构缺少通过证据，不能以人工签收覆盖。')
+
+
 def verify_preview_material_source(policy):
     if (not isinstance(policy, dict) or policy.get('passed') is not True
             or not isinstance(policy.get('canvas_layers'), list)
@@ -515,12 +535,23 @@ def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
                 for key in ("user_quote", "reviewer"))):
             raise ExportApprovalError("人工签收必须明确 pass 并有用户原话或验收人。")
         build = json.loads((rdir / "rig-build-report.json").read_text(encoding="utf-8"))
+        override = signoff.get("human_override") is True
+        if override:
+            spine = json.loads((rdir / build["spineFile"]).read_text(encoding="utf-8"))
+            images = rdir / "images"
+            required = {slot.get("attachment") for slot in spine.get("slots") or [] if slot.get("attachment")}
+            if not required or not spine.get("bones"):
+                raise ExportApprovalError("骨架或贴图清单为空。")
+            for name in required:
+                with (images / (name + ".png")).open("rb") as stream:
+                    if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+                        raise ExportApprovalError("人工签收或骨架/贴图/基础检查文件缺失、不可读。")
         preview_path = rdir.parent / 'preview-diagnostics.json'
         preview = json.loads(preview_path.read_bytes()) if preview_path.is_file() else {}
-        if ((build.get('moduleContract') or {}).get('generalRig')
+        if not override and ((build.get('moduleContract') or {}).get('generalRig')
                 and (preview.get('motion_floor') or {}).get('status') != 'pass'):
             raise ExportApprovalError('通用拆绑动作幅度未达参考底线。')
-        if ((build.get('moduleContract') or {}).get('motionFloorVersion')
+        if not override and ((build.get('moduleContract') or {}).get('motionFloorVersion')
                 or preview.get('motion_floor') is not None):
             movie = verify_reference_comparison(rdir.parent)
             if (any(signoff.get(key) is not True for key in ('full_loop_observed', 'original_and_modules_viewed',
@@ -539,27 +570,38 @@ def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
                 image.verify()
         report_path = Path(health_report_path) if health_report_path else rdir / "health-report.json"
         report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
-        if (build.get('moduleContract') or {}).get('materialMode') == 'canvas_layers':
+        if override or (build.get('moduleContract') or {}).get('materialMode') == 'canvas_layers':
             policy = (preview.get('cleanup') or {}).get('material_source_policy') or {}
             source_gate = (report.get('hardGates') or {}).get('material_source') or {}
             if source_gate.get('passed') is not True:
                 raise ExportApprovalError('本版缺少通过的分层来源校验，不能使用旧签收导出。')
             verify_preview_material_source(policy)
+        if override:
+            recorded = signoff.get('spine_sha256')
+            actual = hashlib.sha256((rdir / build['spineFile']).read_bytes()).hexdigest()
+            if not isinstance(recorded, str) or recorded != actual:
+                raise ExportApprovalError('签收后的骨架已变化，请重新签收。')
         if report_path.exists():
             rest = report.get("hardGates", {}).get("rest_diff")
             if not isinstance(rest, dict) or rest.get("passed") is not True:
                 raise ExportApprovalError("rest_diff 缺失或失败，不能以人工签收覆盖基础结构错误。")
-            checks = report.get("quality", {}).get("bindingMotion", {}).get("checks", {})
-            rigid_checks = [checks.get("rigidity"), checks.get("rigid"),
-                            report.get("structuralChecks", {}).get("weapon_rigidity")]
-            for check in rigid_checks:
-                if isinstance(check, dict) and (check.get("status") == "fail" or check.get("passed") is False):
-                    raise ExportApprovalError("刚体结构明确失败，不能以人工签收覆盖。")
+            if override:
+                require_passed_rigidity(report)
+            else:
+                checks = report.get("quality", {}).get("bindingMotion", {}).get("checks", {})
+                rigid_checks = [checks.get("rigidity"), checks.get("rigid"),
+                                report.get("structuralChecks", {}).get("weapon_rigidity")]
+                for check in rigid_checks:
+                    if isinstance(check, dict) and (check.get("status") == "fail" or check.get("passed") is False):
+                        raise ExportApprovalError("刚体结构明确失败，不能以人工签收覆盖。")
         # Preserve all machine findings. Human release is a separate decision.
-        return {**report, "userSignoff": signoff, "exportAuthorization": {
-            "basis": "explicit_user_signoff", "exportAllowed": True,
+        authorization = {
+            "basis": "human_override" if override else "explicit_user_signoff", "exportAllowed": True,
             "signoffPath": str(Path(signoff_path).resolve()),
-            "materialMode": (build.get("moduleContract") or {}).get("materialMode", "source_sliced")}}
+            "materialMode": (build.get("moduleContract") or {}).get("materialMode", "source_sliced")}
+        if override:
+            authorization["machineFindings"] = signoff.get("machine_findings")
+        return {**report, "userSignoff": signoff, "exportAuthorization": authorization}
     except ExportApprovalError:
         raise
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:

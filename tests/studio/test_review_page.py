@@ -903,6 +903,49 @@ class ReviewPageTests(unittest.TestCase):
         self.assertTrue(restored._jobs['job1'].get('authorization_revoked'))
         self.assertEqual(kept.read_text(encoding='utf-8'), 'kept')
 
+    def test_saved_motion_floor_failure_refuses_lock_without_pixel_remeasure(self):
+        import urllib.request
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        internal['canvas_diagnostics']['motion_floor'] = {'status': 'fail'}
+        _external, batch_id, item = self.host.make_external_batch(job)
+
+        def boom(*_args, **_kwargs):
+            raise AssertionError('已保存的动作底线失败不应再跑像素重测')
+
+        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=boom):
+            with patch.object(self.host.manager, '_motion_floor_required', return_value=True):
+                status, body = self.host.post(f'/api/batches/{batch_id}/items/{item}/lock', {
+                    'expected_job_id': job['job_id'], 'expected_rig_version': job['rig_version'],
+                    **flow.HUMAN_APPROVAL})
+        self.assertEqual(status, 400, body)
+        self.assertIn('动作底线', body.get('message', ''))
+        self.assertFalse(internal.get('locked'))
+        with urllib.request.urlopen(self.host.url + '/api/health', timeout=2) as response:
+            self.assertEqual(response.status, 200)
+
+    def test_lock_remeasure_does_not_hold_the_studio_or_batch_lock(self):
+        path, _, job = self.host.preview_fixture()
+        internal = self.host.manager._jobs[job['job_id']]
+        internal['canvas_diagnostics']['motion_floor'] = {'status': 'pass'}
+        _external, batch_id, item = self.host.make_external_batch(job)
+        manager = self.host.manager
+        seen = {}
+
+        def measured(_canvas_output, base=None):
+            seen['batch_locked'] = bool(manager.batch_manager._transaction_depth)
+            seen['state_locked'] = bool(manager._state_lock._is_owned())
+            diagnostics = self._passing_p4_diagnostics(base or {})
+            diagnostics['frame_count'] = (base or {}).get('frame_count') or 240
+            return diagnostics
+
+        with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=measured):
+            self.host.post(f'/api/batches/{batch_id}/items/{item}/lock', {
+                'expected_job_id': job['job_id'], 'expected_rig_version': job['rig_version'],
+                **flow.HUMAN_APPROVAL})
+        self.assertEqual(seen.get('batch_locked'), False)
+        self.assertEqual(seen.get('state_locked'), False)
+
 
 class ReviewBoundaryTests(unittest.TestCase):
     def test_effect_cut_failure_has_a_place(self):

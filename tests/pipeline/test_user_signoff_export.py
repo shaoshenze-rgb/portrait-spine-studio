@@ -1,4 +1,5 @@
 """Human signoff exports keep advisories and still reject broken artifacts."""
+import hashlib
 import json
 import unittest
 import zipfile
@@ -60,6 +61,40 @@ class UserSignoffExportTests(unittest.TestCase):
                 export_default_package(self.rig, self.root/'failed', render_previews=False, user_signoff_path=self.signoff)
         with self.assertRaises(ExportApprovalError):
             ensure_export_approved(self.rig, user_signoff_path=self.root/'missing.json')
+
+    def test_human_override_still_blocks_broken_rest_or_rigid(self):
+        build = json.loads((self.rig / 'rig-build-report.json').read_text())
+        spine_sha = hashlib.sha256((self.rig / build['spineFile']).read_bytes()).hexdigest()
+        self.signoff.write_text(json.dumps({
+            'decision': 'pass', 'user_quote': '按警告锁定', 'human_override': True,
+            'spine_sha256': spine_sha,
+            'machine_findings': {'warnings': ['original_rest=false']},
+        }))
+        for case in ('missing_rest', 'failed_rest', 'rigid_fail', 'missing_rigid', 'bad_source', 'changed_spine'):
+            report = json.loads(json.dumps(self.report))
+            self.health.write_text(json.dumps(self.report))
+            if case == 'changed_spine':
+                self.signoff.write_text(json.dumps({
+                    'decision': 'pass', 'user_quote': '按警告锁定', 'human_override': True,
+                    'spine_sha256': '0' * 64,
+                }))
+            elif case == 'missing_rest':
+                report['hardGates'] = {}
+            elif case == 'failed_rest':
+                report['hardGates']['rest_diff']['passed'] = False
+            elif case == 'rigid_fail':
+                report['quality']['bindingMotion']['checks']['rigidity']['status'] = 'fail'
+            elif case == 'missing_rigid':
+                report['quality']['bindingMotion']['checks'] = {}
+            else:
+                report['hardGates']['material_source']['passed'] = False
+                build_path = self.rig / 'rig-build-report.json'
+                build = json.loads(build_path.read_text())
+                build.setdefault('moduleContract', {})['materialMode'] = 'canvas_layers'
+                build_path.write_text(json.dumps(build))
+            self.health.write_text(json.dumps(report))
+            with self.subTest(case=case), self.assertRaises(ExportApprovalError):
+                ensure_export_approved(self.rig, user_signoff_path=self.signoff)
 
     def test_broken_rest_or_rigid_still_blocks_signed_export(self):
         for case in ('missing_rest', 'failed_rest', 'rigid_fail'):
