@@ -8,3 +8,4 @@ jobs/
 tmp/
 .studio-work/
 .venv/
+.venv311/
