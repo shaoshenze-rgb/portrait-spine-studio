@@ -633,6 +633,9 @@ def export_torchlight_web_package(
     max_frames: Optional[int] = None,
     user_signoff_path: Optional[Union[str, Path]] = None,
     require_approved: bool = True,
+    signoff_exceptions: Optional[List[Dict[str, Any]]] = None,
+    gate_disclosures: Optional[List[Dict[str, Any]]] = None,
+    reference_comparison: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Export official Torchlight web 4-piece package with multi-core parallel 60fps rendering."""
     prof = normalize_export_profile(profile)
@@ -837,9 +840,33 @@ def export_torchlight_web_package(
             "note": f"{total_frames} independent bone evaluations at {fps}Hz, {duration}s; no duplication, no repeated endpoint.",
         },
     }
+    comparison_copy = None
+    if reference_comparison:
+        # The comparison bytes were verified at approval time; re-hash at copy
+        # so a swapped file can never ride along under a stale receipt.
+        source = Path(reference_comparison["path"])
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() == reference_comparison.get("sha256"):
+            comparison_copy = odir / "reference-comparison.mp4"
+            comparison_copy.write_bytes(data)
+            media_json["referenceComparison"] = {
+                "file": comparison_copy.name,
+                "sha256": reference_comparison["sha256"],
+                "reference": reference_comparison.get("reference"),
+                "note": "官网并排对比视频（本版绑定，供核对）",
+            }
+    if signoff_exceptions:
+        # Documented sign-off exceptions must be visible inside the package
+        # itself: a downstream consumer reading only media.json sees exactly
+        # which machine finding the user knowingly accepted.
+        media_json["signoffExceptions"] = list(signoff_exceptions)
+    if gate_disclosures:
+        # Canonical L2 disclosures: every yellow item the user accepted. Never
+        # silently dropped — the package is honest about what it ships.
+        media_json["gateDisclosures"] = list(gate_disclosures)
     media_path.write_text(json.dumps(media_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    return {
+    result = {
         "high_mp4": str(high_path),
         "mobile_mp4": str(mob_path),
         "poster_webp": str(poster_path),
@@ -850,6 +877,9 @@ def export_torchlight_web_package(
         "workers_used": workers,
         "media": media_json,
     }
+    if comparison_copy is not None:
+        result["reference_comparison_mp4"] = str(comparison_copy)
+    return result
 
 
 def _scale_mesh_vertices(vertices: List[float], uv_len: int, scale: float) -> List[float]:
@@ -1089,9 +1119,15 @@ def export_job_with_profile(
     prof = normalize_export_profile(profile)
     rdir = Path(rig_dir).resolve()
     odir = Path(out_dir).resolve()
+    authorization = None
     if require_approved:
-        ensure_export_approved(rdir, health_report_path=health_report_path, user_signoff_path=user_signoff_path)
+        approval_report = ensure_export_approved(rdir, health_report_path=health_report_path,
+                                                 user_signoff_path=user_signoff_path)
+        authorization = approval_report.get('exportAuthorization') or {}
     odir.mkdir(parents=True, exist_ok=True)
+    signoff_exceptions = list((authorization or {}).get('signoffExceptions') or [])
+    gate_disclosures = list((authorization or {}).get('gateDisclosures') or [])
+    reference_comparison = (authorization or {}).get('referenceComparison')
 
     rep = json.loads((rdir / "rig-build-report.json").read_text(encoding="utf-8"))
     char_name = str(character or rep.get("character") or "character")
@@ -1122,6 +1158,9 @@ def export_job_with_profile(
             max_frames=max_frames,
             user_signoff_path=user_signoff_path,
             require_approved=False,
+            signoff_exceptions=signoff_exceptions,
+            gate_disclosures=gate_disclosures,
+            reference_comparison=reference_comparison,
         )
         torchlight_meta = tl_res
         for flabel, key in (
@@ -1132,6 +1171,11 @@ def export_job_with_profile(
         ):
             fp = tl_res[key]
             files.append({"format": "torchlight_web", "label": flabel, "path": fp, "filename": Path(fp).name})
+        if tl_res.get("reference_comparison_mp4"):
+            fp = tl_res["reference_comparison_mp4"]
+            files.append({"format": "torchlight_web",
+                          "label": "官网并排对比视频 (reference-comparison.mp4)",
+                          "path": fp, "filename": Path(fp).name})
 
     need_frames = bool(formats & {"transparent_web", "preview_mp4"})
     if need_frames:
@@ -1236,4 +1280,11 @@ def export_job_with_profile(
             "workers_used": torchlight_meta["workers_used"],
             "media_json": torchlight_meta["media_json"],
         }
+    if signoff_exceptions:
+        # Signed-off deficiencies travel with the export record so the batch
+        # manifest and the operator both see exactly which items shipped as
+        # documented exceptions rather than clean passes.
+        result["signoff_exceptions"] = signoff_exceptions
+    if gate_disclosures:
+        result["gate_disclosures"] = list(gate_disclosures)
     return result
