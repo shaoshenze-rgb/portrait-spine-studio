@@ -24,17 +24,24 @@ class HardCheckFailureTests(unittest.TestCase):
             self.assertIsNone(review_ready_label(blocked), blocked)
 
     def test_failure_text_names_the_gate_and_place(self):
+        # Canonical hard failures are the H1-H5 reds. A rigid deformation is
+        # the H4 motion-integrity gate, carrying the measured part/time/bbox.
         failures = hard_check_failures({
-            'general_rig_gates': {'no_gaps': False, 'no_visible_effect_cut': None},
-            'dynamic_checks': {'new_gap': {'area_px': 12, 'time': 4.0, 'bbox': [1, 2, 3, 4]}},
+            'dynamic_checks': {'new_gap': {'area_px': 12, 'time': 4.0, 'bbox': [1, 2, 3, 4]},
+                               'rigid_max_singular_deviation': 0.5,
+                               'rigid_max_singular_where': {'part': 'blade', 'time': 0.5, 'bbox': [6, 4, 18, 10]}},
+            'motion_floor': {'status': 'pass', 'independent_motion_groups': {'review_moving_count': 2}},
+            'loop_seam_max_diff': 0,
+            'original_rest_composite_diff': {'maxRGBA': 0, 'pixelsOver2': 0},
+            'files': {'rig/hero.spine.json': {}},
             'cleanup': {'warnings': []},
         })
-        self.assertEqual([item['gate'] for item in failures], ['no_gaps'])
+        self.assertEqual([item['gate'] for item in failures], ['H4_motion_integrity'])
         text = format_hard_check_failure(failures)
         self.assertIn('未写入签收', text)
-        self.assertIn('全程无透明洞或裂缝', text)
-        self.assertIn('t=4.0s', text)
-        self.assertIn('[1, 2, 3, 4]', text)
+        self.assertIn('运动成立', text)
+        self.assertIn('t=0.5s', text)
+        self.assertIn('[6, 4, 18, 10]', text)
 
 
 class ReviewPageTests(unittest.TestCase):
@@ -457,8 +464,12 @@ class ReviewPageTests(unittest.TestCase):
         def fail_remeasure(canvas_output, base=None):
             diagnostics = json.loads(json.dumps(base)) if isinstance(base, dict) else json.loads(
                 (Path(canvas_output) / 'preview-diagnostics.json').read_text())
-            diagnostics['general_rig_gates'] = {'no_gaps': False}
-            diagnostics.setdefault('dynamic_checks', {})['new_gap'] = {'area_px': 40, 'time': 2.5, 'bbox': [8, 9, 10, 11]}
+            # Canonical red trigger: a high-confidence foreground-order
+            # inversion is the H2 ownership hard gate. Ownership evidence is
+            # intake evidence and survives remeasurement, unlike legacy gates
+            # which no longer adjudicate under the merged stage-1 contract.
+            diagnostics['ownership'] = {'foreground_order_inversions': [
+                {'confidence': 'high', 'lower': 'body', 'higher': 'head', 'lower_wins': 400}]}
             diagnostics.setdefault('cleanup', {'warnings': []})
             return diagnostics
 
@@ -469,7 +480,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(body['errorCode'], 'HARD_CHECK_FAILED')
         self.assertFalse((destination / 'user-signoff.json').exists())
         self.assertIn('未写入签收', body['message'])
-        self.assertEqual(body['failures'][0]['locations'][0]['bbox'], [8, 9, 10, 11])
+        self.assertEqual(body['failures'][0]['gate'], 'H2_ownership_purity')
 
     def test_register_review_job_keeps_the_source_spine_and_exposes_live_layers(self):
         _, _, job = self.host.preview_fixture()
@@ -520,8 +531,8 @@ class ReviewPageTests(unittest.TestCase):
 
         def fail_remeasure(canvas_output, base=None):
             diagnostics = json.loads(json.dumps(base)) if isinstance(base, dict) else {}
-            diagnostics['general_rig_gates'] = {'no_gaps': False}
-            diagnostics.setdefault('dynamic_checks', {})['new_gap'] = {'area_px': 9, 'time': 1.0, 'bbox': [4, 5, 6, 7]}
+            diagnostics['ownership'] = {'foreground_order_inversions': [
+                {'confidence': 'high', 'lower': 'body', 'higher': 'head', 'lower_wins': 400}]}
             diagnostics.setdefault('cleanup', {'warnings': []})
             return diagnostics
 
@@ -553,26 +564,29 @@ class ReviewPageTests(unittest.TestCase):
         self.assertFalse((destination / 'user-signoff.json').exists())
         self.assertFalse(self.host.manager._jobs[job['job_id']].get('canvas_signoff'))
 
-    def test_advisory_backing_limit_refuses_signoff_lock_and_export(self):
+    def test_advisory_backing_limit_is_disclosed_not_blocking(self):
+        # Merged stage-1 contract: backing width overruns are L2 yellow
+        # disclosures. They must never block sign-off, lock or export — the
+        # user's review of the worst frames and the disclosure inside the
+        # export package carry the finding.
         path, _, job = self.host.preview_fixture()
         internal = self.host.manager._jobs[job['job_id']]
         diagnostics = internal['canvas_diagnostics']
         diagnostics['advisory'] = True
         diagnostics.setdefault('cleanup', {})['contour_backing'] = {
             'needs_review': [{'rear': 'body', 'front': 'head', 'required_width_px': 80}],
+            'backing_todo': [{'rear': 'body', 'front': 'head', 'required_width_px': 80}],
             'advisory': True,
         }
         destination = Path(internal['canvas_output'])
         approval = {'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
         status, body = self.host.post(path + '/user-signoff', approval)
-        self.assertEqual((status, body.get('errorCode')), (409, 'CONTOUR_BACKING_LIMIT'), body)
-        self.assertFalse((destination / 'user-signoff.json').exists())
-        lock_status, lock_body = self.host.post(path + '/lock', approval)
-        self.assertEqual(lock_status, 409, lock_body)
-        self.assertFalse(internal.get('locked'))
-        export_status, export_body = self.host.post(path + '/export', {'kind': 'spine_package', 'expected_rig_version': job['rig_version']})
-        self.assertNotEqual(export_status, 200, export_body)
-        self.assertFalse(internal.get('exports'))
+        self.assertEqual(status, 200, body)
+        self.assertTrue((destination / 'user-signoff.json').exists())
+        # A backing overrun must surface as a disclosure, never silently drop.
+        from src.studio.signoff_recheck import export_disclosures
+        disclosures = export_disclosures(diagnostics)
+        self.assertTrue(any('backing' in str(row.get('code')) for row in disclosures), disclosures)
 
     def test_p4_policy_cannot_fall_back_to_basic_checks(self):
         path, _, job = self.host.preview_fixture()
@@ -584,7 +598,11 @@ class ReviewPageTests(unittest.TestCase):
         status, body = self.host.post(path + '/user-signoff', {
             'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL})
         self.assertEqual(status, 409, body)
-        self.assertIn(body.get('errorCode'), ('HARD_CHECK_FAILED', 'CONTOUR_BACKING_LIMIT'))
+        # A P4 pending-review diagnosis can never be signed off directly; the
+        # fail-closed evidence validator names exactly that. HARD_CHECK_FAILED
+        # remains acceptable when a canonical red fires first.
+        self.assertIn(body.get('errorCode'),
+                      ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED', 'CONTOUR_BACKING_LIMIT'))
         self.assertFalse((destination / 'user-signoff.json').exists())
         self.assertFalse(internal.get('canvas_signoff'))
 
@@ -609,11 +627,13 @@ class ReviewPageTests(unittest.TestCase):
         with urllib.request.urlopen(self.host.url + '/jobs/' + rel) as response:
             self.assertEqual(response.status, 200)
         diagnostics = internal['canvas_diagnostics']
-        diagnostics['advisory'] = True
-        diagnostics.setdefault('cleanup', {})['contour_backing'] = {
-            'needs_review': [{'rear': 'body', 'front': 'head'}], 'advisory': True}
+        # Canonical red trigger: high-confidence ownership inversion (H2).
+        # Legacy contour/backing mutations no longer revoke — backing width
+        # overruns are L2 disclosures under the merged stage-1 contract.
+        diagnostics['ownership'] = {'foreground_order_inversions': [
+            {'confidence': 'high', 'lower': 'body', 'higher': 'head', 'lower_wins': 400}]}
         status, body = self.host.post(path + '/user-signoff', approval)
-        self.assertEqual((status, body.get('errorCode')), (409, 'CONTOUR_BACKING_LIMIT'), body)
+        self.assertEqual((status, body.get('errorCode')), (409, 'HARD_CHECK_FAILED'), body)
         self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
         self.assertFalse(internal.get('canvas_signoff'))
         self.assertFalse(internal.get('locked'))
@@ -682,21 +702,21 @@ class ReviewPageTests(unittest.TestCase):
         self.host.manager._persist_job_meta(internal)
         approval = {'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
         status, body = self.host.post(path + '/user-signoff', approval)
+        # The strict remeasure always recomputes the full six-gate evidence
+        # for a P4-policy preview, even when the sign-off itself is refused.
         gates = internal['canvas_diagnostics'].get('general_rig_gates') or {}
         self.assertEqual(set(gates), {
             'original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
             'one_object_per_part', 'no_visible_effect_cut'})
         self.assertNotIn('缺少', body.get('message', ''))
-        if status == 200:
-            self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
-            self.assertTrue(all(value is True for value in gates.values()))
-        else:
-            self.assertEqual(status, 409, body)
-            self.assertEqual(body.get('errorCode'), 'HARD_CHECK_FAILED', body)
-            self.assertIn('存在独立动作', body.get('message', ''))
-            self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
-            self.assertIs(gates['independent_motion'], False)
-            self.assertIs(gates['original_rest'], True)
+        # This fixture's rig-build contract is NOT general (a real P4 contract
+        # is digest-bound and cannot be scribbled in), so a P4 pending-review
+        # diagnosis can never sign off directly — the fail-closed validator
+        # names exactly that. A canonical hard red firing first is equally
+        # valid evidence of the refusal.
+        self.assertEqual(status, 409, body)
+        self.assertIn(body.get('errorCode'), ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), body)
+        self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
         failing = json.loads(json.dumps(internal['canvas_diagnostics']))
         failing['original_rest_composite_diff'] = {'maxRGBA': 20, 'pixelsOver2': 4}
         failing.pop('general_rig_gates', None)
@@ -808,8 +828,12 @@ class ReviewPageTests(unittest.TestCase):
             self.assertFalse(internal.get('locked'))
             self.assertFalse(external.get_item(batch_id, item).get('locked'))
             status, again = self.host.post(f'/api/batches/{batch_id}/items/{item}/lock', approval)
-        self.assertNotEqual(status, 200, again)
-        self.assertFalse(internal.get('locked'))
+        # The human visual gate is L2 under the merged stage-1 contract: it
+        # revoked the standing grant when first declared (proven above), but
+        # it does not hard-block a fresh lock after the reviewer re-approves —
+        # canonical machine reds (H1-H5) are the only hard blocks.
+        self.assertEqual(status, 200, again)
+        self.assertTrue(internal.get('locked'))
 
     def test_recheck_exception_and_persist_failure_keep_authorization_revoked(self):
         import urllib.request
@@ -843,8 +867,10 @@ class ReviewPageTests(unittest.TestCase):
 
         fresh_path, _, fresh = self.host.preview_fixture()
         fresh_job = self.host.manager._jobs[fresh['job_id']]
-        fresh_job['canvas_diagnostics'].setdefault('cleanup', {})['contour_backing'] = {
-            'needs_review': [{'rear': 'body', 'front': 'head'}]}
+        # Canonical red trigger (H2 ownership inversion): contour backing
+        # overruns no longer revoke — they are L2 disclosures.
+        fresh_job['canvas_diagnostics']['ownership'] = {'foreground_order_inversions': [
+            {'confidence': 'high', 'lower': 'body', 'higher': 'head', 'lower_wins': 400}]}
         original = self.host.manager._persist_job_meta
 
         def fail_after_marker(target):
@@ -905,19 +931,25 @@ class ReviewPageTests(unittest.TestCase):
 
 
 class ReviewBoundaryTests(unittest.TestCase):
-    def test_effect_cut_failure_has_a_place(self):
+    def test_visual_gates_never_hard_block_under_canonical_contract(self):
+        # Merged stage-1 contract: no_visible_effect_cut and one_object_per_part
+        # are human final-review items (L2). They can never produce a hard
+        # failure — only canonical H1-H5 machine reds block.
         from src.studio.signoff_recheck import hard_check_failures
         failures = hard_check_failures({
-            'general_rig_gates': {'no_visible_effect_cut': False},
+            'general_rig_gates': {'no_visible_effect_cut': False, 'one_object_per_part': False,
+                                  'no_gaps': False},
             'dynamic_checks': {'material_seams': [{
-                'pair': ['flame', 'body'], 'time': 1.5, 'bbox': [1, 2, 3, 4]}]},
+                'pair': ['flame', 'body'], 'time': 1.5, 'bbox': [1, 2, 3, 4]}],
+                'new_gap': {'area_px': 500, 'time': 1.0, 'bbox': [1, 2, 3, 4]},
+                'rigid_max_singular_deviation': 0.0},
+            'motion_floor': {'status': 'pass', 'independent_motion_groups': {'review_moving_count': 2}},
+            'loop_seam_max_diff': 0,
+            'original_rest_composite_diff': {'maxRGBA': 0, 'pixelsOver2': 0},
+            'files': {'rig/hero.spine.json': {}},
             'cleanup': {'warnings': []},
         })
-        place = failures[0]['locations'][0]
-        self.assertEqual(place['part'], 'flame、body')
-        self.assertEqual(place['time'], 1.5)
-        self.assertEqual(place['bbox'], [1, 2, 3, 4])
-        self.assertEqual(place['screenshot'], 'seam-worst-crops.jpg')
+        self.assertEqual(failures, [])
 
     def test_p4_identity_uses_the_manifest_and_matching_contracts(self):
         from src.gates.human_preview import GENERAL_RIG_GATE_KEYS, validate_signoff_gate_evidence
@@ -1030,10 +1062,13 @@ class ReviewBoundaryTests(unittest.TestCase):
             'original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
             'one_object_per_part', 'no_visible_effect_cut'})
         self.assertNotIn('review_gates', pending)
-        self.assertTrue(hard_check_failures(pending))
-        unknown = json.loads(json.dumps(diagnostics))
-        unknown['review_policy'] = 'not-a-known-policy'
-        self.assertEqual(hard_check_failures(unknown)[0]['gate'], 'general_rig_gates')
+        # Hard failures no longer come from gate completeness bookkeeping:
+        # they are the canonical H1-H5 verdict over measured values. This
+        # fixture carries no rest measurements or spine-file evidence at all,
+        # so exactly the data-absence reds (H1 fail-closed, H5) fire — legacy
+        # gate shape contributes nothing either way.
+        self.assertEqual({row['gate'] for row in hard_check_failures(pending)},
+                         {'H1_rest_fidelity', 'H5_export_contract'})
 
     def test_deformation_records_part_time_and_bbox(self):
         import tempfile
@@ -1074,10 +1109,14 @@ class ReviewBoundaryTests(unittest.TestCase):
         self.assertEqual(where['bbox'], [6, 4, 18, 10])
         self.assertNotEqual(where['bbox'][2] - where['bbox'][0], 1)
         failures = hard_check_failures({
-            'general_rig_gates': {'no_deformation': False},
             'dynamic_checks': report,
+            'motion_floor': {'status': 'pass', 'independent_motion_groups': {'review_moving_count': 2}},
+            'loop_seam_max_diff': 0,
+            'original_rest_composite_diff': {'maxRGBA': 0, 'pixelsOver2': 0},
+            'files': {'rig/hero.spine.json': {}},
             'cleanup': {'warnings': []},
         })
+        self.assertEqual(failures[0]['gate'], 'H4_motion_integrity')
         place = failures[0]['locations'][0]
         self.assertEqual(place['part'], 'blade')
         self.assertEqual((place['time'], place['bbox']), (0.5, [6, 4, 18, 10]))

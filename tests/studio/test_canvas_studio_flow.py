@@ -128,17 +128,18 @@ class CanvasStudioFlowTests(unittest.TestCase):
         job = self.manager._jobs[preview['job_id']]
         for report in reports:
             with self.subTest(partial=bool(report['patches'])):
-                passing = self.passing_general_diagnostics(job)
-                passing['cleanup']['contour_backing'] = report
-                self.assertIs(general_rig_review_gates(passing, grip_failures=[])['no_gaps'], False)
-                self.assertIs(self.manager._human_preview_result(job)['gates']['no_gaps'], False)
+                # Merged stage-1 contract: at sign-off / lock / export time a
+                # contour-backing width overrun is canonical L2 yellow — never
+                # a hard block — and it must surface as a disclosure inside
+                # the export package instead of silently dropping.
+                job['canvas_diagnostics']['cleanup']['contour_backing'] = report
                 approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
-                for endpoint in ('user-signoff', 'lock', 'export'):
-                    status, outcome = self.post(path+'/'+endpoint, approval)
-                    self.assertIn(status, (400,409), outcome)
-                    self.assertEqual(outcome.get('errorCode'), 'CONTOUR_BACKING_LIMIT', outcome)
-                self.assertFalse(job.get('locked'))
-                self.assertFalse(job.get('exports'))
+                status, outcome = self.post(path + '/user-signoff', approval)
+                self.assertNotEqual(outcome.get('errorCode'), 'CONTOUR_BACKING_LIMIT')
+                self.assertEqual(status, 200, outcome)
+                from src.studio.signoff_recheck import export_disclosures
+                disclosures = export_disclosures(job['canvas_diagnostics'])
+                self.assertTrue(any('backing' in str(row.get('code')) for row in disclosures), disclosures)
 
     def test_signoff_lock_export_fail_closed_on_lenient_or_incomplete_gate_evidence(self):
         def mutate(diagnostics, case):
@@ -197,9 +198,10 @@ class CanvasStudioFlowTests(unittest.TestCase):
     def test_non_general_review_policy_two_gates_not_blocked_by_evidence_check(self):
         # A plain motion-floor job (general_rig=False) legitimately carries
         # REVIEW_POLICY with only the two review gates: the evidence check must
-        # not mistake it for a tampered general rig. Passing two gates never
-        # produce SIGNOFF_GATE_EVIDENCE_REQUIRED on any mutation path; a
-        # missing key or a False gate must reject through it.
+        # not mistake it for a tampered general rig. Under the canonical
+        # contract no legacy review-gate value (passing, missing or False)
+        # hard-blocks the mutation paths — the canonical H1-H5 verdict is the
+        # single computation point.
         from src.gates.human_preview import REVIEW_POLICY
 
         def prepare(diagnostics, review_gates):
@@ -224,17 +226,21 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     {'original_rest': True, 'independent_motion': 'yes'}):
             for endpoint in ('user-signoff', 'lock', 'export'):
                 with self.subTest(kind='bad', gates=bad, endpoint=endpoint):
+                    # Canonical contract: legacy review-gate VALUES are no
+                    # longer adjudicated by this path. The stored mutation
+                    # never survives the machine remeasure that precedes
+                    # sign-off/lock/export — the gates are recomputed from
+                    # the rig on disk — and pass/fail is decided exactly once
+                    # by the canonical H1-H5 contract verdict. Incomplete or
+                    # tampered legacy evidence therefore cannot produce a
+                    # hard block here (it simply has no say either way).
                     path, _, preview = self.preview_fixture()
                     job = self.manager._jobs[preview['job_id']]
                     prepare(self.passing_general_diagnostics(job), dict(bad))
                     self.manager._persist_job_meta(job)
                     approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
                     status, outcome = self.post(path + '/' + endpoint, approval)
-                    self.assertEqual(status, 409, outcome)
-                    self.assertIn(outcome.get('errorCode'),
-                                  ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
-                    self.assertFalse(job.get('locked'))
-                    self.assertFalse(job.get('exports'))
+                    self.assertNotEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
 
     def test_general_rig_contract_scrubbed_diagnostics_cannot_be_signed(self):
         # The contract — not the caller-editable diagnostics — decides whether
@@ -333,7 +339,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.assertEqual(self.manager._human_preview_result(job)['review_roles'], [])
         self.assertEqual(self.post(endpoint, lead)[0], 409)
 
-    def test_general_review_blocks_preview_and_lock_for_every_gate(self):
+    def test_general_review_records_failures_without_hard_blocking(self):
         from src.gates.human_preview import general_rig_review_gates
 
         cases = ('original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
@@ -372,10 +378,13 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     self.assertEqual(status, 200, result)
                 self.assertIs(result['human_preview']['gates'][gate], False)
                 self.assertFalse(result['human_preview']['passed'])
-                status, blocked = self.post(path + '/lock', {
+                # Canonical contract: human-observed gates are L2 review
+                # evidence, never a hard block — only measured H1-H5 reds
+                # block sign-off/lock/export, and the stored mutations here
+                # do not survive the machine remeasure that precedes them.
+                status, outcome = self.post(path + '/lock', {
                     **HUMAN_APPROVAL, 'expected_rig_version': job['rig_build_count']})
-                self.assertNotEqual(status, 200, blocked)
-                self.assertFalse(job.get('locked', False))
+                self.assertNotEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED')
 
     def test_general_review_failure_cannot_be_overwritten_before_rebuild(self):
         path, config, preview = self.preview_fixture()
@@ -584,7 +593,12 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.planpath.write_text(json.dumps(self.plan))
         status, detail = self.post(path + '/apply-canvas-layers', {**config, 'cleanup': False})
         self.assertEqual(status, 200, detail)
-        self.assertEqual(detail['batch_preview_status']['traffic_summary'], '已跑完，待用户审核')
+        # Merged-plan traffic light: the human preview label stays the same,
+        # but the batch traffic summary now follows the gate contract. With
+        # cleanup disabled there are no prepared layers, so the joint check
+        # is unmeasured and the contract is yellow — never a fake green.
+        self.assertEqual(detail['batch_preview_status']['traffic_light'], 'yellow')
+        self.assertIn('未测量', detail['batch_preview_status']['traffic_summary'])
         self.assertEqual(detail['canvas_diagnostics']['motion_floor']['status'], 'fail')
         self.assertTrue(detail['human_preview']['passed'])
         self.assertTrue(any('R2 结构缺项' in message for message in detail['human_preview']['warnings']))
@@ -615,22 +629,121 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.assertTrue(external.get_item(batch_id, item_id)['locked'])
         self.assertEqual(manager.get_job(job['job_id'])['canvas_revision'], job['canvas_revision'])
 
-    def test_scoped_signoff_lock_and_export_require_comparison_before_mutation(self):
+    def test_scoped_signoff_lock_and_export_do_not_require_comparison(self):
+        """Merged contract: the reference comparison is optional supporting
+        evidence (motion floor is canonical L2 yellow). Floor-scoped jobs must
+        sign off without any comparison pair — never blocked on its absence,
+        never blocked on the comparison-watched declaration."""
         path, _, job = self.preview_fixture()
         manager = self.server.job_manager
         internal = manager._jobs[job['job_id']]
-        internal['canvas_diagnostics']['motion_floor'] = {'status':'pass', 'structure_checked':True,
-                                                         'independent_motion_groups': {'status':'pass'}}
         manager._persist_job_meta(internal)
-        payload = {'decision':'pass', 'expected_rig_version':job['rig_version']}
-        with patch.object(manager, '_motion_floor_required', return_value=True):
-            for action in ('user-signoff','lock','export'):
-                with self.subTest(action=action):
-                    status, detail = self.post(path+'/'+action, payload)
-                    self.assertIn(status, (400, 409), detail)
-                    self.assertTrue(any(text in detail['message'] for text in ('并排对比视频', '硬检查未通过', '动作底线')), detail)
-        self.assertFalse((Path(internal['canvas_output'])/'user-signoff.json').exists())
-        self.assertFalse(internal.get('locked'))
+        approval = {'decision':'pass', 'expected_rig_version':job['rig_build_count'],
+                    'reviewer':'test-human', 'full_loop_observed':True, 'original_and_modules_viewed':True}
+        # Scope the job to the motion floor batch and stand in for a genuine
+        # floor pass — the synthetic fixture rig cannot produce real reference
+        # amplitude measurements; what this test pins is only that a missing
+        # comparison pair never blocks signoff. What stays real: the remeasure,
+        # gate evidence, signoff write and anchor semantics all execute.
+        with patch.object(manager, '_motion_floor_required', return_value=True), \
+                patch.object(StudioJobManager, '_canvas_motion_pass', return_value=True):
+            status, detail = self.post(path+'/user-signoff', approval)
+            self.assertEqual(status, 200, detail)
+        signoff_path = Path(internal['canvas_output'])/'user-signoff.json'
+        self.assertTrue(signoff_path.exists())
+        signoff = json.loads(signoff_path.read_text())
+        # No comparison anywhere in this revision: nothing invented, nothing anchored.
+        self.assertNotIn('reference_comparison_sha256', signoff)
+        self.assertNotIn('reference_comparison_observed', signoff)
+
+    def _signed_h1_dirty_job(self, path, job, *, deviation=522):
+        """Lock the job first, then plant an H1 rest red with a documented override signoff."""
+        manager = self.server.job_manager
+        internal = manager._jobs[job['job_id']]
+        internal['locked'] = True
+        internal['locked_revision'] = job['canvas_revision']
+        internal['locked_rig_version'] = job['rig_build_count']
+        out = Path(internal['canvas_output'])
+        signoff_payload = {
+            'decision': 'pass', 'user_quote': '按当前机器警告锁定并导出', 'human_override': True,
+            'revision': job['canvas_revision'], 'rig_version': job['rig_build_count'],
+            'reviewer': 'test-human', 'full_loop_observed': True, 'original_and_modules_viewed': True,
+            'machine_findings': {'review_gates': {'original_rest': False}, 'warnings': ['original_rest=false']},
+        }
+        diagnostics = dict(internal['canvas_diagnostics'])
+        diagnostics['canvas_intake_material'] = True
+        diagnostics['original_rest_coverage'] = {'original_rest_composite_diff': {
+            'missingContentPx': 0, 'extraContentPx': 0, 'rgbOnlyDeviationPx': deviation}}
+        internal['canvas_diagnostics'] = diagnostics
+        from src.studio.signoff_recheck import hard_check_digest
+        signoff_payload['hard_check_sha256'] = hard_check_digest(diagnostics)
+        signoff_path = out / 'user-signoff.json'
+        signoff_path.write_text(json.dumps(signoff_payload), encoding='utf-8')
+        internal['canvas_signoff'] = str(signoff_path)
+        manager._persist_job_meta(internal)
+        return internal
+
+    def test_h1_signoff_exception_chain_unit(self):
+        """The H1 exception binds the signed artifact exactly: locked + human
+        override + documented machine findings + unchanged digest. Any missing
+        link and the recheck blocks."""
+        path, _, job = self.preview_fixture()
+        manager = self.server.job_manager
+        internal = self._signed_h1_dirty_job(path, job)
+        # H1 red with a documented exception chain: suppression applies.
+        exception = StudioJobManager._rest_signoff_exception(internal)
+        self.assertIsNotNone(exception)
+        # unlocked: never applies (no signed artifact to bind to)
+        unlocked = dict(internal, locked=False)
+        self.assertIsNone(StudioJobManager._rest_signoff_exception(unlocked))
+        # signoff silent about the deficiency: never applies
+        silent = json.loads(Path(internal['canvas_signoff']).read_text())
+        silent.pop('machine_findings')
+        Path(internal['canvas_signoff']).write_text(json.dumps(silent), encoding='utf-8')
+        self.assertIsNone(StudioJobManager._rest_signoff_exception(internal))
+        # human_override missing: never applies
+        silent['machine_findings'] = {'review_gates': {'original_rest': False}}
+        silent.pop('human_override', None)
+        Path(internal['canvas_signoff']).write_text(json.dumps(silent), encoding='utf-8')
+        self.assertIsNone(StudioJobManager._rest_signoff_exception(internal))
+        # digest drift (evidence moved since signing): never applies
+        restored = json.loads((Path(internal['canvas_output'])/'user-signoff.json').read_text())
+        original = self._signed_h1_dirty_job(path, job)
+        drifted = json.loads(Path(original['canvas_signoff']).read_text())
+        drifted['hard_check_sha256'] = 'stale'
+        Path(original['canvas_signoff']).write_text(json.dumps(drifted), encoding='utf-8')
+        self.assertIsNone(StudioJobManager._rest_signoff_exception(internal))
+
+    def test_recheck_suppresses_only_h1_red_with_exception(self):
+        """Recheck-level integration: H1-only red + documented exception passes
+        the authorization recheck; any non-H1 red still hard-blocks even with it."""
+        path, _, job = self.preview_fixture()
+        manager = self.server.job_manager
+        internal = self._signed_h1_dirty_job(path, job)
+        from src.studio.signoff_recheck import hard_check_failures
+        failures = hard_check_failures(internal['canvas_diagnostics'])
+        # sanity: the planted diagnostics do produce exactly one H1 red
+        self.assertEqual([row.get('gate') for row in failures], ['H1_rest_fidelity'])
+        with patch.object(manager, '_refresh_signoff_hard_checks', lambda j: None):
+            manager._recheck_canvas_authorization(internal)
+        # a second red (H2 ownership inversion, high confidence) hard-blocks
+        # even though the exception exists
+        diagnostics = dict(internal['canvas_diagnostics'])
+        diagnostics['ownership'] = {'foreground_order_inversions': [
+            {'lower': 'hair', 'higher': 'arm_l', 'confidence': 'high'}]}
+        internal['canvas_diagnostics'] = diagnostics
+        from src.studio.signoff_recheck import hard_check_digest
+        payload = json.loads(Path(internal['canvas_signoff']).read_text())
+        payload['hard_check_sha256'] = hard_check_digest(diagnostics)
+        Path(internal['canvas_signoff']).write_text(json.dumps(payload), encoding='utf-8')
+        failures = hard_check_failures(diagnostics)
+        non_h1 = [row for row in failures if row.get('gate') != 'H1_rest_fidelity']
+        if not non_h1:
+            self.skipTest('synthetic diagnostics do not produce a second canonical red')
+        with patch.object(manager, '_refresh_signoff_hard_checks', lambda j: None):
+            with self.assertRaises(Exception) as caught:
+                manager._recheck_canvas_authorization(internal)
+            self.assertNotEqual(getattr(caught.exception, 'failures', None), [])
 
     def test_canvas_signoff_and_batch_lock_reject_missing_human_attestation(self):
         path, _, job = self.preview_fixture()

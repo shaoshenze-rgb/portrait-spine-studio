@@ -81,18 +81,19 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const motion = job?.canvas_diagnostics?.motion_floor;
     const motionFailed = job?.human_preview ? !job.human_preview.passed
       : job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
-    const comparisonMissing = job?.motion_floor_required && (!job.reference_comparison_url || dirty);
     const failedGates = Object.entries(job?.human_preview?.gates || {})
       .filter(([, value]) => value === false).map(([key]) => generalChecks[key] || key);
     const signoffReason = signoffBlockReason({
       dirty, locked, watched: get('canvasWatched').checked,
-      needsComparison: Boolean(job?.motion_floor_required),
+      // The reference comparison is optional supporting evidence (motion
+      // floor is L2 yellow) — never a signoff or export precondition.
+      needsComparison: false,
       comparisonWatched: get('canvasReferenceWatched').checked,
       failedGates,
     });
     get('btnCanvasSignoff').disabled = Boolean(signoffReason);
     get('btnCanvasSignoff').title = signoffReason === '先保存烘焙' || signoffReason.startsWith('未通过') ? signoffReason : '';
-    get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || motionFailed || comparisonMissing;
+    get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || motionFailed;
     get('canvasMakeComparison').disabled = locked || dirty;
     get('canvasGlobal').disabled = locked;
     get('canvasReset').disabled = locked || !initial;

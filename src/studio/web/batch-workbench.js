@@ -219,10 +219,11 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     $('bwBtnLock').disabled = !item || busyAction || !item.job_id || item.traffic_light === 'pending' ||
       (item.canvas_revision && previewVersion(item) == null) ||
       !$('bwReviewWatched').checked ||
-      (item.motion_floor_required && ((item.human_preview
+      // The reference comparison is optional supporting evidence (motion
+      // floor is L2 yellow) — never a lock or signoff precondition.
+      (item.motion_floor_required && (item.human_preview
         ? Object.values(item.human_preview.gates || {}).some((value) => value === false)
-        : item.motion_floor?.status !== 'pass') ||
-        !item.reference_comparison_url || !$('bwReferenceWatched').checked));
+        : item.motion_floor?.status !== 'pass'));
   }
 
   function renderReviewBar() {
@@ -237,8 +238,14 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
 
     const sizeTxt = Array.isArray(item.source_size) ? ` · 输入 ${item.source_size[0]}×${item.source_size[1]}` : '';
     $('bwActiveTitle').textContent = `${item.display_name || item.character}${sizeTxt}`;
+    // A red item with a documented sign-off exception keeps its exception
+    // visible even after locking — the lock label alone must never silently
+    // hide that the artifact shipped with a known deficiency.
+    const lockedLabel = item.traffic_light === 'red' && (item.traffic_summary || '').includes('已签收例外')
+      ? '已确认锁定 🔒：' + item.traffic_summary
+      : '已确认锁定 🔒：受服务端写保护，重跑文件夹或集中返修打回项绝不会改动此角色。';
     $('bwActiveSummary').textContent = item.locked
-      ? '已确认锁定 🔒：受服务端写保护，重跑文件夹或集中返修打回项绝不会改动此角色。'
+      ? lockedLabel
       : item.status === 'needs_fix'
       ? `已标记待修改：${item.fix_note || ''}（全部过目完后回对话说「修这一批里打回的」即可集中重修）`
       : item.traffic_summary || '请在下方观看完整循环与微调，满意后点「确认锁定」。';
