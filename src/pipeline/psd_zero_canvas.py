@@ -60,6 +60,9 @@ def load_spec(spec_path):
     data = json.loads(Path(spec_path).read_text(encoding='utf-8'))
     if data.get('version') != 1 or not isinstance(data.get('parts'), list) or not data['parts']:
         raise ValueError('spec requires version=1 and a non-empty parts list')
+    orv = data.get('ownership_recipe_version')
+    if orv is not None and orv not in (1, 2):
+        raise ValueError('spec ownership_recipe_version must be 1 or 2')
     parts = []
     for order, row in enumerate(data['parts']):
         indices = row.get('psd_indices')
@@ -106,15 +109,18 @@ def load_spec(spec_path):
                     raise ValueError(f'{entry["id"]}: island frag_map values must be declared members')
         if entry['canvas_leaf'] is not None:
             cf = entry['canvas_leaf']
-            if not isinstance(cf, dict) or len(entry['psd_indices']) != 1:
-                raise ValueError(f'{entry["id"]}: canvas_leaf requires a single psd leaf index')
+            if not isinstance(cf, dict) or not entry['psd_indices']:
+                raise ValueError(f'{entry["id"]}: canvas_leaf requires at least one psd leaf index')
             if entry['anatomy'] is not None or entry['islands'] is not None:
                 raise ValueError(
                     f'{entry["id"]}: canvas_leaf cannot combine with anatomy/islands partitions '
                     '— the canvas split must return complete pieces, and anatomy partitioning '
                     'of the same leaf is not supported in the mixed intake')
-            if type(cf.get('index')) is not int or cf['index'] != entry['psd_indices'][0]:
-                raise ValueError(f'{entry["id"]}: canvas_leaf.index must equal its psd_indices[0]')
+            if type(cf.get('index')) is not int or cf['index'] not in entry['psd_indices']:
+                raise ValueError(
+                    f'{entry["id"]}: canvas_leaf.index must be one of its psd_indices — '
+                    'when the fused body spans several leaves the declared set composites '
+                    'into the verified canvas baseline and index names the primary leaf')
             pm = cf.get('piece_map')
             if not isinstance(pm, dict) or not pm:
                 raise ValueError(f'{entry["id"]}: canvas_leaf requires a non-empty piece_map '
@@ -151,6 +157,15 @@ def load_spec(spec_path):
         if len(imports) != 1 or len(crops) != 1:
             raise ValueError(
                 f'canvas_leaf parts on leaf {leaf_index} must share one import_dir and crop')
+        # Multi-leaf composites (engine extension 1.A): every part sharing one
+        # canvas leaf block must declare the IDENTICAL psd_indices set — the
+        # composite baseline is one object, so a part disagreeing about its
+        # membership would verify against a different image.
+        index_sets = {tuple(p['psd_indices']) for p in group}
+        if len(index_sets) != 1:
+            raise ValueError(
+                f'canvas_leaf parts on leaf {leaf_index} must declare the identical '
+                'psd_indices set — the composite canvas baseline is shared')
         merged = {}
         for p in group:
             for nid, piece in p['canvas_leaf']['piece_map'].items():
@@ -191,7 +206,8 @@ def load_spec(spec_path):
     # Canvas pieces replace that leaf's whole draw block. Non-canvas parts may
     # never overlap, and a canvas leaf may not be partially claimed by a
     # non-canvas part either.
-    canvas_leaf_indices = {p['canvas_leaf']['index'] for p in parts if p['canvas_leaf'] is not None}
+    canvas_leaf_indices = {idx for p in parts if p['canvas_leaf'] is not None
+                           for idx in p['psd_indices']}
     seen = {}
     for entry in parts:
         for idx in entry['psd_indices']:
@@ -200,7 +216,7 @@ def load_spec(spec_path):
                 seen[idx] = entry
                 continue
             both_canvas = (entry['canvas_leaf'] is not None and prev['canvas_leaf'] is not None
-                           and entry['canvas_leaf']['index'] == idx == prev['canvas_leaf']['index'])
+                           and entry['canvas_leaf']['index'] == prev['canvas_leaf']['index'])
             if not both_canvas:
                 raise ValueError(f'psd leaf indices {[idx]} claimed by multiple parts')
         if entry['canvas_leaf'] is None and any(i in canvas_leaf_indices for i in entry['psd_indices']):
@@ -815,12 +831,11 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     out.mkdir(parents=True, exist_ok=True)
     spec_data, spec_parts = load_spec(spec_path)
     if canvas_leaf is not None:
-        matches = [p for p in spec_parts if len(p['psd_indices']) == 1
-                   and p['psd_indices'][0] == int(canvas_leaf)]
+        matches = [p for p in spec_parts if int(canvas_leaf) in p['psd_indices']]
         if not matches:
             raise ValueError(
-                f'--canvas-leaf {canvas_leaf}: no spec part claims exactly this leaf — declare '
-                'the fused leaf in one spec part first')
+                f'--canvas-leaf {canvas_leaf}: no spec part claims this leaf — declare '
+                'the fused leaf (or its composite leaf set) in one spec part first')
         for entry in matches:
             leaf_cfg = entry.get('canvas_leaf') or {}
             leaf_cfg = dict(leaf_cfg)
@@ -883,6 +898,75 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     layers = list(psd.descendants())
     removed_entries = spec_data.get('removed_layers') or []
     claimed = {i for entry in spec_parts for i in entry['psd_indices']}
+    # Single-partition unification (stage 2): the same leaf validation and
+    # artist-order proof the acceptance verifier replays now also run at
+    # intake, against the real PSD — a bad spec fails at preparation time
+    # instead of only at downstream verification.
+    from .partition import validate_leaf_group, prove_artist_order
+    leaf_rows = []
+    for entry in spec_parts:
+        indices = list(entry['psd_indices'])
+        if any(i >= len(layers) for i in indices):
+            raise ValueError(f'{entry["id"]}: psd leaf index out of range for this PSD')
+        leaf_rows.append({'name': entry['id'], 'drawOrder': entry['draw_order'],
+                          'psd_indices': indices,
+                          'psd_paths': [_layer_path(layers[i]) for i in indices]})
+    # canvas_leaf parts intentionally share one fused leaf across their block:
+    # collapse them to the shared-leaf parent group for validation, mirroring
+    # the verifier's canvas_parent treatment.
+    canvas_groups = {}
+    non_canvas_rows = []
+    for entry, row in zip(spec_parts, leaf_rows):
+        if entry['canvas_leaf'] is not None:
+            canvas_groups.setdefault(entry['canvas_leaf']['index'], []).append((entry, row))
+        else:
+            non_canvas_rows.append((entry, row))
+    # Member-expanded rows mirror exactly what the emission loop writes into
+    # the receipt: anatomy/islands parts decompose into consecutive member
+    # rows sharing identical leaf declarations. Intake validation therefore
+    # consumes the same expanded rows the verifier will read downstream —
+    # one partition pipeline, one validation.
+    from .partition import expand_member_rows
+    non_canvas_entries = [entry for entry, _ in non_canvas_rows]
+    expanded = expand_member_rows(non_canvas_entries)
+    paths_by_part = {}
+    for entry, row in non_canvas_rows:
+        paths_by_part[entry['id']] = row['psd_paths']
+    owner_of = {}
+    for entry in non_canvas_entries:
+        if entry.get('anatomy') is not None:
+            for member in entry['anatomy']['members']:
+                owner_of[member] = entry['id']
+        elif entry.get('islands') is not None:
+            for member in entry['islands']['members']:
+                owner_of[member] = entry['id']
+        else:
+            owner_of[entry['id']] = entry['id']
+    for member_row in expanded:
+        member_row['psd_paths'] = list(paths_by_part[owner_of[member_row['name']]])
+    validate_rows = expanded
+    parent_indices = set()
+    for group_rows in canvas_groups.values():
+        shared = sorted({i for _, row in group_rows for i in row['psd_indices']})
+        parent_indices.update(shared)
+    validated_intake_groups = validate_leaf_group(
+        validate_rows, layers, used=set(), parent_indices=parent_indices)
+    from .psd_layer_split import PsdPartSpec as _Spec
+    proof_specs = [_Spec(id=entry['id'], psd_indices=tuple(entry['psd_indices']),
+                         draw_order=entry['draw_order']) for entry in non_canvas_entries]
+    for shared_idx, group_rows in canvas_groups.items():
+        shared = sorted({i for _, row in group_rows for i in row['psd_indices']})
+        order = min(e['draw_order'] for e, _ in group_rows)
+        proof_specs.append(_Spec(id='canvas_parent', psd_indices=tuple(shared), draw_order=order))
+    prove_artist_order(proof_specs,
+                       parent_indices=tuple(sorted(parent_indices)) if parent_indices else ())
+
+    # The digest covers exactly the groups the verifier recomputes from the
+    # receipt rows: same validated groups, same canonical conversion — a
+    # position-independent partition-structure fingerprint (ordering itself
+    # is proven by the artist-order proof both sides run).
+    from .partition import groups_to_digest_rows, groups_digest
+    partition_digest_value = groups_digest(groups_to_digest_rows(validated_intake_groups))
     for entry in removed_entries:
         if entry['index'] in claimed:
             raise ValueError(
@@ -890,6 +974,17 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
                 'a leaf is either part of the rig or user-removed, never both')
     hidden = detect_hidden_layers(psd, layers, extra_hide=extra_hide, user_removed=removed_entries)
     hidden_indices = [h['index'] for h in hidden]
+
+    effective_alpha_v2 = spec_data.get('ownership_recipe_version') == 2
+    effective_adjust = None
+    if effective_alpha_v2:
+        from .psd_layer_split import compute_effective_alpha_masks
+        # New intakes write recipe v3 (masks + leaf/ancestor opacity); recipes
+        # carrying effective_alpha=2 replay the historical masks-only v2
+        # multiplier, so already-locked v2 productions are untouched.
+        effective_adjust = compute_effective_alpha_masks(psd, (int(psd.width), int(psd.height)),
+                                                         include_opacity=True)
+        print(f'[ownership v3] effective-alpha adjustments for {len(effective_adjust)} PSD leaves')
 
     foreground = composite_foreground(psd, hidden_indices)
 
@@ -1003,11 +1098,17 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     canvas_merge = None
     canvas_crop = None
     if canvas_cfg is not None:
-        from .canvas_merge_intake import (compute_leaf_crop, leaf_raster_full,
+        from .canvas_merge_intake import (compute_leaf_crop, leaf_raster_composite,
+                                          leaf_raster_full,
                                           write_intake_crop)
         leaf_index = int(canvas_cfg['index'])
+        composite_indices = sorted({idx for entry in canvas_entries for idx in entry['psd_indices']})
+        leaf_paths = [_layer_path(layers[i]) for i in composite_indices]
         leaf_path_str = _layer_path(layers[leaf_index])
-        leaf_full = leaf_raster_full(psd, layers, (w, h), leaf_index)
+        if len(composite_indices) > 1:
+            leaf_full = leaf_raster_composite(psd, layers, (w, h), composite_indices)
+        else:
+            leaf_full = leaf_raster_full(psd, layers, (w, h), leaf_index)
         if leaf_full is None:
             raise ValueError(f'canvas leaf {leaf_index} rasterizes empty at the working size')
         leaf_png = out / 'canvas-leaf-proof.png'
@@ -1043,7 +1144,9 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
                                       hidden=[dict(index=int(h['index']), path=h['path'],
                                                    reason=h['reason'],
                                                    **({'approval': h['approval']} if h.get('approval') else {}))
-                                              for h in hidden]))
+                                              for h in hidden],
+                                      partition_digest=partition_digest_value,
+                                      **({'effective_alpha': 3} if effective_alpha_v2 else {})))
         recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2) + '\n')
     # When the intake import is present the ownership recipe is written by
     # verify_and_merge_intake below, in the Canvas ancestry format.
@@ -1065,7 +1168,7 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
         pre_specs = [PsdPartSpec(p['id'], tuple(p['psd_indices']), p['draw_order'])
                      for p in sorted(spec_parts, key=lambda q: q['draw_order'])]
         pre = _pre_split(normalized, psd_path, pre_specs, auto_exclude_overlays=True,
-                         defringe=False)
+                         defringe=False, effective_alpha=effective_adjust)
         fused_names = [p['id'] for p in spec_parts if p.get('canvas_leaf') is not None]
         owned = np.zeros(normalized.shape[:2], bool)
         for fname in fused_names:
@@ -1171,7 +1274,15 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
             rest_piece=canvas_cfg.get('rest_piece'),
             drop_nodes=canvas_cfg.get('drop_nodes'),
             contour_support=(mask_arr > 0) if contour_record is not None else None,
-            native_stacks=native_stacks, fused_owned=owned)
+            native_stacks=native_stacks, fused_owned=owned,
+            leaf_indices=composite_indices if len(composite_indices) > 1 else None,
+            leaf_paths=leaf_paths if len(composite_indices) > 1 else None,
+            hidden_leaves=[dict(index=int(h['index']), path=h['path'],
+                                reason=h['reason'],
+                                **({'approval': h['approval']} if h.get('approval') else {}))
+                           for h in hidden],
+            effective_alpha_v2=effective_alpha_v2,
+            partition_digest=partition_digest_value)
         canvas_merge_rows = merged['rows']
         recipe_path = Path(merged['recipe_path'])
         # The piece_map is merged uniformly across every canvas part, so it
@@ -1202,7 +1313,7 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     for entry in ordered:
         split_specs.append(PsdPartSpec(entry['id'], tuple(entry['psd_indices']), entry['draw_order']))
     replay = split_from_psd(normalized, psd_path, split_specs, auto_exclude_overlays=True,
-                            defringe=False)
+                            defringe=False, effective_alpha=effective_adjust)
 
     rows = []
     split_report_rows = []

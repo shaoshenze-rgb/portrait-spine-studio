@@ -79,6 +79,13 @@ def replay_occluded_backing(record, piece, references, original, *, root, hashes
     aligned[~(mask & (opacity == 255))] = 0
     candidate = np.zeros_like(original)
     candidate[roi] = aligned
+    generation = receipt.get('input_generation')
+    if isinstance(generation, dict) and generation.get('mode') == 'solid_cutout':
+        hole = np.asarray(generation.get('hole_rgb') or [255, 0, 255], dtype=np.int16)
+        hole_hits = (candidate[..., 3] > 0) & (
+            np.abs(candidate[..., :3].astype(np.int16) - hole).max(axis=2) <= 8)
+        if int(hole_hits.sum()) > 8:
+            raise ValueError('Canvas backing retains chroma-hole pixels')
     if return_domain:
         domain = np.zeros(original.shape[:2], dtype=bool)
         domain[roi] = mask

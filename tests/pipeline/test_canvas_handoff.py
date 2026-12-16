@@ -458,4 +458,50 @@ class CanvasHandoffTests(unittest.TestCase):
         self.assertFalse(report['quality_gate']['passed'], report['quality_gate'])
         self.assertIn('insufficient_aligned_layers', report['quality_gate']['reasons'])
 
+
+class RegistrationAcceptanceTests(unittest.TestCase):
+    """High-confidence SIFT acceptance contract (approved engine extension 2.A)."""
+
+    def _metrics(self, **overrides):
+        base = {
+            'matches': 19,
+            'inliers': 12,
+            'inlier_ratio': 12 / 19,
+            'median_residual_px': 0.9,
+            'rotation_degrees': 0.4,
+            'scale': 1.42,
+            'matched_extent_fraction': 0.3,
+        }
+        base.update(overrides)
+        return base
+
+    def test_twelve_or_more_inliers_pass_as_before(self):
+        metrics = self._metrics(inliers=12)
+        self.assertTrue(handoff.registration_acceptable(metrics))
+
+    def test_ten_to_eleven_inliers_high_precision_pass(self):
+        # 30 号披风实测：matches=19, inliers=11, ratio=0.579, residual=0.914
+        metrics = self._metrics(inliers=11, inlier_ratio=0.579, median_residual_px=0.914)
+        self.assertTrue(handoff.registration_acceptable(metrics))
+        metrics = self._metrics(inliers=10, inlier_ratio=0.55, median_residual_px=1.5)
+        self.assertTrue(handoff.registration_acceptable(metrics))
+
+    def test_ten_to_eleven_inliers_low_ratio_rejected(self):
+        metrics = self._metrics(inliers=11, matches=30, inlier_ratio=11 / 30, median_residual_px=0.5)
+        self.assertFalse(handoff.registration_acceptable(metrics))
+
+    def test_ten_to_eleven_inliers_large_residual_rejected(self):
+        metrics = self._metrics(inliers=10, inlier_ratio=0.6, median_residual_px=2.0)
+        self.assertFalse(handoff.registration_acceptable(metrics))
+
+    def test_nine_or_fewer_inliers_always_rejected(self):
+        metrics = self._metrics(inliers=9, matches=10, inlier_ratio=0.9, median_residual_px=0.1)
+        self.assertFalse(handoff.registration_acceptable(metrics))
+
+    def test_baseline_gates_still_fail_closed(self):
+        self.assertFalse(handoff.registration_acceptable(self._metrics(inlier_ratio=0.2, inliers=15, matches=75)))
+        self.assertFalse(handoff.registration_acceptable(self._metrics(rotation_degrees=5.0)))
+        self.assertFalse(handoff.registration_acceptable(self._metrics(scale=30.0)))
+        self.assertFalse(handoff.registration_acceptable(self._metrics(matched_extent_fraction=0.05)))
+
 if __name__=='__main__':unittest.main()

@@ -416,12 +416,225 @@ def _extend_occluded_underlap(
     return out, int(fill.sum())
 
 
+def _mask_to_canvas(mask, size):
+    """Rasterize a PSD mask into a full-canvas 0..255 array.
+
+    Outside the mask bounding box Photoshop fills with the mask's
+    background_color (typically 255 white), never zero.
+    """
+    if mask is None or getattr(mask, 'disabled', False):
+        return None
+    try:
+        img = mask.topil()
+    except Exception:
+        return None
+    if img is None:
+        return None
+    arr = np.asarray(img.convert('L'), dtype=np.uint8)
+    bg = int(getattr(mask, 'background_color', 255) or 0)
+    canvas = np.full((size[1], size[0]), bg, np.uint8)
+    x0, y0 = int(mask.left), int(mask.top)
+    h, w = arr.shape[:2]
+    x1, y1 = min(size[0], x0 + w), min(size[1], y0 + h)
+    cx0, cy0 = max(0, x0), max(0, y0)
+    if x1 <= cx0 or y1 <= cy0:
+        return canvas
+    sx0, sy0 = cx0 - x0, cy0 - y0
+    canvas[cy0:y1, cx0:x1] = arr[sy0:sy0 + (y1 - cy0), sx0:sx0 + (x1 - cx0)]
+    return canvas
+
+
+def compute_effective_alpha_masks(psd, psd_size, include_opacity=False):
+    """Return ``{descendant_index: multiplier}`` — Photoshop-effective alpha
+    multipliers (float32 0..1 in PSD resolution) for leaves whose visible
+    pixels differ from their raw raster because of clipping masks, layer or
+    group masks, or clipping chains without a visible base.
+
+    Ownership attribution must follow what the painter actually made visible:
+    pixels a clipping mask never shows are not artist content at all, so
+    treating them as authored paint mis-assigns real texture that belongs to
+    other parts (the sword/braid defect this fixed). ``split_from_psd`` only
+    consumes this when the caller passes it — v1 intakes replay byte-exactly
+    without it.
+
+    ``include_opacity`` (recipe v3) additionally multiplies leaf opacity and
+    the opacity of every ancestor group into the multiplier. For normal-blend
+    leaves Photoshop's composite is ``out = B*(1-o*a) + F*o*a``, so scaling
+    alpha by the opacity chain is mathematically exact — both the visible
+    ownership cut and any restored hidden paint agree byte-for-byte with what
+    the painter actually showed. For non-normal blend modes opacity is not
+    alpha-separable (the blend itself needs the backdrop), so the multiplier
+    is a documented approximation of effective visibility there; those leaves
+    are already excluded from structural ownership by the overlay/adjustment
+    rules, so the approximation never decides real attribution. Group opacity
+    is multiplied per-leaf, which treats a group as if each member were
+    individually dimmed — exact for non-overlapping opaque members and the
+    conservative visibility approximation otherwise.
+    """
+    size = (int(psd_size[0]), int(psd_size[1]))
+    descendants = list(psd.descendants())
+    index_of = {id(layer): pos for pos, layer in enumerate(descendants)}
+    multipliers = {}
+
+    def leaf_alpha(layer):
+        img = layer.topil()
+        if img is None:
+            return None
+        arr = np.asarray(img.convert('RGBA'), dtype=np.uint8)
+        canvas = np.zeros((size[1], size[0]), np.float32)
+        x0, y0 = int(getattr(layer, 'left', 0)), int(getattr(layer, 'top', 0))
+        h, w = arr.shape[:2]
+        x1, y1 = min(size[0], x0 + w), min(size[1], y0 + h)
+        cx0, cy0 = max(0, x0), max(0, y0)
+        if x1 <= cx0 or y1 <= cy0:
+            return canvas
+        sx0, sy0 = cx0 - x0, cy0 - y0
+        canvas[cy0:y1, cx0:x1] = arr[sy0:sy0 + (y1 - cy0), sx0:sx0 + (x1 - cx0), 3].astype(np.float32)
+        return canvas
+
+    alpha_cache = {}
+
+    def cached_alpha(layer):
+        if id(layer) not in alpha_cache:
+            alpha_cache[id(layer)] = leaf_alpha(layer)
+        return alpha_cache[id(layer)]
+
+    def _opacity_of(layer):
+        try:
+            raw = getattr(layer, 'opacity', 255)
+            value = 255 if raw is None else int(raw)
+        except Exception:
+            return 255
+        return max(0, min(255, value))
+
+    def composite_alpha(group):
+        """Union (alpha-over) coverage of a group's visible member leaves,
+        applying the same clipping semantics recursively."""
+        acc = np.zeros((size[1], size[0]), np.float32)
+        entries = list(group)
+        for i, layer in enumerate(entries):
+            if not layer.visible:
+                continue
+            if layer.is_group():
+                a = composite_alpha(layer)
+            else:
+                a = cached_alpha(layer)
+                if a is None:
+                    continue
+                if getattr(layer, 'clipping', False):
+                    base = None
+                    j = i - 1
+                    while j >= 0:
+                        sib = entries[j]
+                        if not getattr(sib, 'clipping', False):
+                            if sib.visible:
+                                base = composite_alpha(sib) if sib.is_group() else cached_alpha(sib)
+                            break
+                        j -= 1
+                    if base is not None:
+                        a = np.minimum(a, base)
+                    else:
+                        a = a * 0.0
+                own_mask = getattr(layer, 'mask', None)
+                if own_mask is not None:
+                    m = _mask_to_canvas(own_mask, size)
+                    if m is not None:
+                        a = a * (m.astype(np.float32) / 255.0)
+            if layer.is_group():
+                gm = getattr(layer, 'mask', None)
+                if gm is not None:
+                    m = _mask_to_canvas(gm, size)
+                    if m is not None:
+                        a = a * (m.astype(np.float32) / 255.0)
+            if include_opacity:
+                a = a * (_opacity_of(layer) / 255.0)
+            af = a / 255.0
+            accf = acc / 255.0
+            out = af + accf * (1.0 - af)
+            acc = np.clip(out * 255.0, 0, 255)
+        return acc
+
+    def walk(group, anc_masks, anc_ops=None):
+        if anc_ops is None:
+            anc_ops = []
+        entries = list(group)
+        for i, layer in enumerate(entries):
+            if layer.is_group():
+                gm = getattr(layer, 'mask', None)
+                extra = list(anc_masks)
+                if gm is not None:
+                    m = _mask_to_canvas(gm, size)
+                    if m is not None:
+                        extra = extra + [m]
+                extra_ops = list(anc_ops)
+                if include_opacity:
+                    extra_ops = extra_ops + [_opacity_of(layer)]
+                walk(layer, extra, extra_ops)
+                continue
+            pos = index_of.get(id(layer))
+            if pos is None or not layer.visible:
+                continue
+            factors = []
+            if anc_masks:
+                combined = anc_masks[0].astype(np.float32) / 255.0
+                for extra_mask in anc_masks[1:]:
+                    combined = combined * (extra_mask.astype(np.float32) / 255.0)
+                factors.append(combined)
+            own_mask = getattr(layer, 'mask', None)
+            if own_mask is not None:
+                m = _mask_to_canvas(own_mask, size)
+                if m is not None:
+                    factors.append(m.astype(np.float32) / 255.0)
+            if include_opacity:
+                chain = [_opacity_of(layer), *anc_ops]
+                if any(value < 255 for value in chain):
+                    scalar = 1.0
+                    for value in chain:
+                        scalar *= value / 255.0
+                    factors.append(np.full((size[1], size[0]), scalar, np.float32))
+            if getattr(layer, 'clipping', False):
+                base = None
+                j = i - 1
+                while j >= 0:
+                    sib = entries[j]
+                    if not getattr(sib, 'clipping', False):
+                        if sib.visible:
+                            base = composite_alpha(sib) if sib.is_group() else cached_alpha(sib)
+                        break
+                    j -= 1
+                if base is not None:
+                    raw = cached_alpha(layer)
+                    if raw is not None:
+                        clipped = np.minimum(np.ones_like(raw), base / np.maximum(raw, 1e-6))
+                        # effective = raw * min(1, base/raw) == min(raw, base)
+                        factors.append(clipped)
+                else:
+                    factors.append(np.zeros((size[1], size[0]), np.float32))
+            if factors:
+                mult = factors[0]
+                for f in factors[1:]:
+                    mult = mult * f
+                multipliers[pos] = mult.astype(np.float32)
+
+    walk(psd, [])
+    return multipliers
+
+
+
 def _rasterize_psd_layer(
     layer: Any,
     psd_size: Tuple[int, int],
     canvas_size: Tuple[int, int],
+    *,
+    alpha_adjust: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[int, int, np.ndarray]]:
-    """Render one PSD leaf layer scaled into ``canvas_size`` returning ``(left, top, rgba)``."""
+    """Render one PSD leaf layer scaled into ``canvas_size`` returning ``(left, top, rgba)``.
+
+    ``alpha_adjust`` is an optional Photoshop-effective alpha multiplier in PSD
+    resolution (float 0..1): the tile alpha is multiplied by it before any
+    ownership decision. RGB bytes never change — a clipping mask only hides
+    pixels, it never repaints visible ones.
+    """
     pil = layer.topil()
     if pil is None:
         return None
@@ -436,6 +649,19 @@ def _rasterize_psd_layer(
     if tile.size != (tw, th):
         tile = tile.resize((tw, th), Image.Resampling.LANCZOS)
     arr = np.asarray(tile, dtype=np.uint8)
+    if alpha_adjust is not None:
+        # Sample the PSD-resolution multiplier at the tile's fractional source
+        # footprint with nearest sampling. The multiplier only gates binary
+        # ownership cuts at alpha>=96/15, so sub-pixel blending is irrelevant.
+        # working-frame pixel (left + i + 0.5) maps to PSD pixel
+        # (left + i + 0.5) * pw / cw; the tile's working-frame `left` was itself
+        # rounded from layer.left * cw / pw, so compose in working space.
+        xs = np.clip(((left + np.arange(tw) + 0.5) * max(1, pw) / cw).astype(int), 0, pw - 1)
+        ys = np.clip(((top + np.arange(th) + 0.5) * max(1, ph) / ch).astype(int), 0, ph - 1)
+        mult = alpha_adjust[np.ix_(ys, xs)]
+        alpha = np.rint(arr[..., 3].astype(np.float32) * mult).astype(np.uint8)
+        arr = arr.copy()
+        arr[..., 3] = alpha
 
     # Clip to canvas bounds cleanly
     sx0, sy0 = max(0, -left), max(0, -top)
@@ -460,6 +686,7 @@ def split_from_psd(
     defringe: bool = True,
     psd_layers_override: Optional[Sequence[Any]] = None,
     psd_size_override: Optional[Tuple[int, int]] = None,
+    effective_alpha: Optional[dict] = None,
 ) -> PsdSplitResult:
     """Split an aligned transparent portrait using its sibling multi-layer PSD.
 
@@ -504,6 +731,9 @@ def split_from_psd(
         psd_layers = list(psd.descendants())
         psd_size = (int(psd.width), int(psd.height))
 
+    if effective_alpha is not None and not isinstance(effective_alpha, dict):
+        raise ValueError('effective_alpha must be a {psd_leaf_index: multiplier} dict')
+
     explicit_overlays = set(int(i) for i in (overlay_indices or ()))
     memberships: Dict[int, int] = {}
     for order_idx, spec in enumerate(ordered):
@@ -540,7 +770,8 @@ def split_from_psd(
         layer = psd_layers[psd_idx]
         if getattr(layer, "is_group", lambda: False)():
             continue
-        rendered = _rasterize_psd_layer(layer, psd_size, (width, height))
+        rendered = _rasterize_psd_layer(layer, psd_size, (width, height),
+                                        alpha_adjust=(effective_alpha or {}).get(psd_idx))
         if rendered is None:
             continue
         x0, y0, tile = rendered
@@ -562,7 +793,8 @@ def split_from_psd(
         layer = psd_layers[psd_idx]
         if getattr(layer, "is_group", lambda: False)():
             continue
-        rendered = _rasterize_psd_layer(layer, psd_size, (width, height))
+        rendered = _rasterize_psd_layer(layer, psd_size, (width, height),
+                                        alpha_adjust=(effective_alpha or {}).get(psd_idx))
         if rendered is None:
             continue
         x0, y0, tile = rendered

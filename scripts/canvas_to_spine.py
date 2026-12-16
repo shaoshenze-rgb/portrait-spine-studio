@@ -719,6 +719,20 @@ def render_preview(parts_dir, rig_dir, out_dir, *, fps=30, rig_spec=None, plan_p
         from src.gates.human_preview import general_rig_review_gates
         diagnostics['general_rig_gates'] = general_rig_review_gates(
             diagnostics, grip_failures=report.get('gripFailures'))
+    # Merged-plan stage 1: unified gate contract + joint dislocation measurement
+    # + L3 human-review evidence pack, shared with the read-only recompute
+    # replay. Failures degrade to warnings in the contract output rather than
+    # breaking the render pipeline.
+    try:
+        from src.gates.produce_tail import run_gate_tail
+        diagnostics = run_gate_tail(
+            out, renderer=renderer, plan=plan, diagnostics=diagnostics,
+            material=material, rig_spec=rig_spec, spine_file=spine_file,
+            evidence_root=evidence_root)
+    except Exception as exc:
+        diagnostics['gate_contract'] = {'error': str(exc)}
+        diagnostics.setdefault('review_warnings', []).append(
+            'gate contract evaluation failed: {}'.format(exc))
     (out/'preview-diagnostics.json').write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
     return diagnostics
 

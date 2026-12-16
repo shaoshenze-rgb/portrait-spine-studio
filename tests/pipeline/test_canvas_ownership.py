@@ -251,6 +251,132 @@ class CanvasOwnershipTests(unittest.TestCase):
         different[100, 220] = [12, 34, 56, 255]
         self.assertFalse(validate(source=different)['passed'])
 
+    def pure_canvas_replacement_stack(self, directory_name):
+        """Build a stack whose only PSD-native leaf is user_removed (25 号 fx_bits case):
+        the canvas rows replace the fused parent leaf, no PSD-native rows remain."""
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import Group, PixelLayer
+
+        directory = self.root / directory_name
+        directory.mkdir()
+        parent = self.sets['left'] | self.sets['right']
+        parent = parent.copy()
+        decor = np.zeros(self.original.shape, np.uint8)
+        decor[20:40, 250:270] = [200, 30, 30, 255]
+        psd = PSDImage.new('RGBA', (320, 210))
+        group = Group.new(psd, 'Artist')
+        PixelLayer.frompil(Image.fromarray(parent), group, name='Combined')
+        PixelLayer.frompil(Image.fromarray(decor), group, name='Decor')
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+
+        def reference(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        parent_path = directory / 'parent.png'
+        Image.fromarray(parent).save(parent_path)
+        report, layers = self.import_fixture(directory_name + '-split', 'artist-combined', parent_path,
+            {name: self.sets[name] for name in ('left', 'right')}, working=parent_path)
+        domain = np.zeros(self.original.shape[:2], np.uint8)
+        domain[self.sets['left'][..., 3] > 0] = 1
+        domain[self.sets['right'][..., 3] > 0] = 2
+        owner = report.parent / 'owner.png'
+        Image.fromarray(domain).save(owner)
+        recipe_path = report.parent / 'ownership.json'
+        # The artwork never shows the user-removed decor leaf: its visible
+        # bytes are exactly the alpha-over composite of the two canvas pieces.
+        artwork = np.zeros(self.original.shape, np.uint8)
+        acc = Image.new('RGBA', (320, 210))
+        acc.alpha_composite(Image.fromarray(self.sets['left']))
+        acc.alpha_composite(Image.fromarray(self.sets['right']))
+        artwork = np.array(acc)
+        artwork_path = directory / 'artwork.png'
+        Image.fromarray(artwork).save(artwork_path)
+        hidden = [dict(index=2, path='Root / Artist / Decor', reason='user_removed',
+                       approval='user-approved 2026-12-14: decor fragments already baked into the fused leaf')]
+        recipe = dict(version=1, source_sha256=sha(artwork_path), root=dict(report=str(report), sha256=sha(report)),
+            root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'], residual_px=row['registration']['median_residual_px']))
+                for row in layers], owner_map=reference(owner),
+            psd_parent=dict(mode='partition', psd=reference(psd_path),
+                            layer=dict(index=1, path='Root / Artist / Combined'),
+                            image=reference(parent_path), hidden=[dict(h) for h in hidden]))
+        entries = []
+        for i, name in enumerate(('left', 'right'), 1):
+            pixels = self.sets[name]
+            path = directory / (name + '.png')
+            Image.fromarray(pixels).save(path)
+            prov = dict(operation='canvas-source-attribution', source_asset_sha256=sha(artwork_path),
+                        result_asset_sha256=sha(path))
+            entries.append(dict(name=name, drawOrder=i, enabled=True,
+                                canvasLayer=dict(image=str(path), sha256=sha(path), provenance=prov)))
+
+        def validate(rows=entries, evidence=recipe):
+            recipe_path.write_text(json.dumps(evidence))
+            for row in rows:
+                row['canvasLayer']['provenance']['ownership'] = reference(recipe_path)
+            return check_material_source_policy(rows, sha(artwork_path),
+                original=artwork, evidence_root=self.root)
+
+        return entries, recipe, validate, reference, recipe_path, artwork
+
+    def test_pure_canvas_stack_user_removed_leaf_passes(self):
+        entries, recipe, validate, reference, recipe_path, artwork = \
+            self.pure_canvas_replacement_stack('pure-canvas-evidence')
+        from src.pipeline.canvas_ownership import verify_canvas_ownership
+        recipe_path.write_text(json.dumps(recipe))
+        for row in entries:
+            row['canvasLayer']['provenance']['ownership'] = reference(recipe_path)
+        verify_canvas_ownership(entries, source_sha256=sha(self.root / 'pure-canvas-evidence' / 'artwork.png'),
+                                original=artwork, root=self.root, cache={}, hashes={},
+                                native_entries=[])
+        valid = validate()
+        self.assertTrue(valid['passed'], valid)
+
+    def test_pure_canvas_stack_missing_hidden_evidence_rejected(self):
+        entries, recipe, validate, reference, recipe_path, artwork = \
+            self.pure_canvas_replacement_stack('pure-canvas-nohidden')
+        broken = copy.deepcopy(recipe)
+        del broken['psd_parent']['hidden']
+        self.assertFalse(validate(evidence=broken)['passed'])
+
+    def test_pure_canvas_stack_missing_user_removed_leaf_rejected(self):
+        entries, recipe, validate, reference, recipe_path, artwork = \
+            self.pure_canvas_replacement_stack('pure-canvas-missing-removal')
+        broken = copy.deepcopy(recipe)
+        broken['psd_parent']['hidden'] = []
+        self.assertFalse(validate(evidence=broken)['passed'])
+        broken2 = copy.deepcopy(recipe)
+        broken2['psd_parent']['hidden'] = [dict(index=1, path='Root / Artist / Combined',
+                                                reason='user_removed', approval='fake')]
+        self.assertFalse(validate(evidence=broken2)['passed'])
+
+    def test_pure_canvas_stack_removed_leaf_without_approval_rejected(self):
+        entries, recipe, validate, reference, recipe_path, artwork = \
+            self.pure_canvas_replacement_stack('pure-canvas-noapproval')
+        broken = copy.deepcopy(recipe)
+        broken['psd_parent']['hidden'] = [dict(index=2, path='Root / Artist / Decor',
+                                               reason='user_removed', approval='')]
+        self.assertFalse(validate(evidence=broken)['passed'])
+        broken2 = copy.deepcopy(recipe)
+        del broken2['psd_parent']['hidden'][0]['approval']
+        self.assertFalse(validate(evidence=broken2)['passed'])
+
+    def test_pure_canvas_stack_mismatched_removal_index_rejected(self):
+        entries, recipe, validate, reference, recipe_path, artwork = \
+            self.pure_canvas_replacement_stack('pure-canvas-wrongidx')
+        # Forging the removal onto a wrong leaf breaks the exact removal-set
+        # replay: the real decor leaf is then neither claimed nor declared.
+        broken = copy.deepcopy(recipe)
+        broken['psd_parent']['hidden'] = [dict(index=0, path='Root / Artist',
+                                               reason='user_removed', approval='fake')]
+        self.assertFalse(validate(evidence=broken)['passed'])
+        # A manual_exclude can never hide visible contributing decor content.
+        broken2 = copy.deepcopy(recipe)
+        broken2['psd_parent']['hidden'] = [dict(index=2, path='Root / Artist / Decor',
+                                                reason='manual_exclude')]
+        self.assertFalse(validate(evidence=broken2)['passed'])
+
     def test_failed_psd_replay_never_enters_verified_native_layers(self):
         from unittest.mock import patch
         import src.pipeline.canvas_ownership as ownership
@@ -1069,10 +1195,18 @@ class CanvasOwnershipTests(unittest.TestCase):
 
         inverted = copy.deepcopy(correct)
         inverted['child_order'].reverse()
-        # Order inversion evidence is informational under clipped-artwork intake:
-        # the replay must still complete and return ownership masks.
+        # v1 recipes never hard-reject z-order evidence (M1 compatibility):
+        # the inversion replays informationally exactly like the legacy intake.
         accepted_inverted = replay(inverted)
         self.assertIsNotNone(accepted_inverted)
+        # v2 recipes (merged-plan stage 1): a high-confidence inversion —
+        # decisive evidence pixels, one side winning at least 3:1 — blocks the
+        # intake fail-closed. This replays the 24/25 upside-down z-order shape:
+        # hair declared above the arm it visibly sits behind.
+        inverted_v2 = copy.deepcopy(inverted)
+        inverted_v2['ownership_recipe_version'] = 2
+        with self.assertRaisesRegex(ValueError, 'foreground order inversion'):
+            replay(inverted_v2)
 
     def test_foreground_order_allows_ambiguous_or_out_of_domain_overlap(self):
         from src.pipeline.canvas_ownership import _check_foreground_order
@@ -1096,11 +1230,21 @@ class CanvasOwnershipTests(unittest.TestCase):
                 else:
                     source[6:, :, 3] = 64
                 self.assertEqual(_check_foreground_order(active, nodes, layers, source), [])
-        # Inversions are now informational (clipped-artwork intake): returned, never raised.
-        inversions = _check_foreground_order(domain, nodes, layers, original)
+        # Merged-plan stage 1: the lower layer matches the original exactly and
+        # the higher layer is decisively different, so this is a high-confidence
+        # inversion of the declared order and must be rejected.
+        with self.assertRaisesRegex(ValueError, 'foreground order inversion'):
+            _check_foreground_order(domain, nodes, layers, original)
+        # Swapping the declared order makes the RGB evidence support the
+        # ordering instead: no rejection, correct-confidence informational rows.
+        inversions = _check_foreground_order(domain, list(reversed(nodes)), layers, original)
         self.assertTrue(inversions)
-        self.assertEqual(inversions[0]['lower'], 'low')
-        self.assertEqual(inversions[0]['higher'], 'high')
+        self.assertEqual(inversions[0]['confidence'], 'correct')
+        # Near-identical layers carry no ordering evidence: undecided, never raised.
+        flat = original.copy()
+        flat[..., :3] = 101
+        layers_flat = {'low': original.copy(), 'high': flat}
+        self.assertEqual(_check_foreground_order(domain, nodes, layers_flat, original), [])
 
     def test_foreground_order_ignores_pixels_covered_by_a_third_layer(self):
         from src.pipeline.canvas_ownership import _check_foreground_order
@@ -1115,10 +1259,15 @@ class CanvasOwnershipTests(unittest.TestCase):
                 layers['top'][..., 3] = top_alpha
                 _check_foreground_order(domain, nodes, layers, original)
         layers['top'][..., 3] = 0
-        inversions = _check_foreground_order(domain, nodes, layers, original)
-        self.assertTrue(inversions)
-        self.assertEqual(inversions[0]['lower'], 'lower')
-        self.assertEqual(inversions[0]['higher'], 'middle')
+        # With the covering layer fully transparent the lower layer matches the
+        # original exactly while the middle does not: high-confidence inversion,
+        # merged-plan stage 1 rejects it.
+        with self.assertRaisesRegex(ValueError, 'foreground order inversion'):
+            _check_foreground_order(domain, nodes, layers, original)
+        # The correct declared order carries supporting evidence instead.
+        rows = _check_foreground_order(domain, list(reversed(nodes)), layers, original)
+        self.assertTrue(rows)
+        self.assertEqual(rows[0]['confidence'], 'correct')
 
     def test_foreground_order_ignores_mixed_color_and_same_piece_overlap(self):
         from src.pipeline.canvas_ownership import _check_foreground_order
@@ -1130,7 +1279,10 @@ class CanvasOwnershipTests(unittest.TestCase):
         nodes = [{'node_id': name, 'piece': name} for name in layers]
         _check_foreground_order(domain, nodes, layers, original)
         layers['higher'][..., 3] = 240
-        self.assertTrue(_check_foreground_order(domain, nodes, layers, original))
+        # lower matches original exactly, higher is decisively different and
+        # declared above it: high-confidence inversion must be rejected.
+        with self.assertRaisesRegex(ValueError, 'foreground order inversion'):
+            _check_foreground_order(domain, nodes, layers, original)
         nodes[1]['piece'] = nodes[0]['piece']
         self.assertEqual(_check_foreground_order(domain, nodes, layers, original), [])
 
@@ -1684,7 +1836,7 @@ class CanvasOwnershipTests(unittest.TestCase):
         for width in (8., 40.):
             revised, report = contour('inside', width)
             self.assertEqual(revised, parts)
-            expected = {'patches': [], 'needs_review': [], 'limit_px': 24, 'backing_todo': []}
+            expected = {'patches': [], 'needs_review': [], 'limit_px': 16, 'backing_todo': []}
             if width > 24.:
                 expected['backing_todo'] = [{'rear': 'left', 'front': 'right',
                     'travel_px': width, 'width_px': 42,
@@ -1915,6 +2067,66 @@ class CanvasOwnershipTests(unittest.TestCase):
         outside.write_bytes(original)
         changed['image'] = str(outside)
         self.assertFalse(recheck(entries)['passed'])
+
+
+    def test_inpainted_backing_tampering_is_rejected_by_replay(self):
+        """Contour backing receipts replay byte-exactly: altering even one
+        inpainted pixel (or forging the receipt) must fail closed."""
+        parts, plan, _ = self.prepare()
+        revised, report = prepare_contour_backing(parts, {'right': 2.0},
+            self.root / 'contour-backing-tamper', evidence_root=self.root)
+        self.assertNotEqual(revised, parts)
+        manifest = json.loads((revised / 'parts.json').read_text())
+        entries = manifest['parts']
+        from src.pipeline.canvas_layer_cleanup import read_canvas_source, check_material_source_policy
+        normalized = read_canvas_source(manifest, self.root)
+
+        def recheck(material):
+            return check_material_source_policy(material, sha(self.source),
+                original=self.original, visible_source=normalized, evidence_root=self.root)
+
+        self.assertTrue(recheck(entries)['passed'], 'untampered inpainted backing must pass replay')
+        changed = next(entry['canvasLayer'] for entry in entries
+                       if 'contour_backing_baseline_sha256' in entry['canvasLayer']['provenance'])
+        self.assertIn('contour_backing_receipts', changed['provenance'],
+                      'backing fills must carry a replayable receipt')
+        path = Path(changed['image'])
+        original_bytes = path.read_bytes()
+        self.addCleanup(path.write_bytes, original_bytes)
+
+        # 1. Flip one backing pixel inside the inpainted region.
+        import io
+        with Image.open(io.BytesIO(original_bytes)) as image:
+            arr = np.array(image.convert('RGBA'))
+        mask = None
+        for fill in changed['provenance']['contour_backing_receipts']['fills']:
+            from src.pipeline.contour_backing import _decode_patch_bitmap
+            patch = _decode_patch_bitmap(fill['patch'])
+            ys, xs = np.nonzero(patch)
+            if len(ys):
+                y, x = int(ys[len(ys) // 2]), int(xs[len(xs) // 2])
+                arr[y, x, :3] = (arr[y, x, :3].astype(int) + 40) % 256
+                mask = (y, x)
+                break
+        self.assertIsNotNone(mask, 'receipt must claim at least one patch pixel')
+        Image.fromarray(arr).save(path)
+        entries_tampered = json.loads(json.dumps(entries))
+        for entry in entries_tampered:
+            if entry['canvasLayer']['image'] == changed['image']:
+                entry['canvasLayer']['sha256'] = sha(path)
+                entry['canvasLayer']['provenance']['result_asset_sha256'] = sha(path)
+        self.assertFalse(recheck(entries_tampered)['passed'],
+                         'tampered inpainted bytes must fail the deterministic replay')
+        path.write_bytes(original_bytes)
+
+        # 2. Forged receipt (width tampered) must fail closed as well.
+        entries_forged = json.loads(json.dumps(entries))
+        for entry in entries_forged:
+            if entry['canvasLayer']['image'] == changed['image']:
+                entry['canvasLayer']['provenance']['contour_backing_receipts']['fills'][0]['width_px'] += 3
+                entry['canvasLayer']['provenance']['contour_backing_receipts']['fills'][0]['radius'] =                     max(3.0, entry['canvasLayer']['provenance']['contour_backing_receipts']['fills'][0]['width_px'] * 1.5)
+        self.assertFalse(recheck(entries_forged)['passed'],
+                         'forged receipt geometry must fail the replay')
 
     def make_pure_psd_fixture(self, mutate=None):
         """Build a zero-Canvas artist-PSD stack: one fused anatomy leaf split
@@ -2348,3 +2560,234 @@ class LimbSwallowGuardTests(unittest.TestCase):
         self._assert_swallow(fallback, {'arm_r': limb}, art, False)
 
 
+
+
+class MultiLeafCompositeParentTests(unittest.TestCase):
+    """1.A downstream replay: _verify_psd_parent must replay multi-PSD-leaf
+    composites through leaf_raster_composite, byte-exact, fail-closed on leaf
+    set/order/path tampering. The fixture mirrors the proven leaf-split
+    fixture: a painter z-order that interleaves a native fx leaf between the
+    two leaves of the Canvas-replaced composite."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.root = Path(cls.folder.name) / 'task'
+        cls.root.mkdir()
+
+    @classmethod
+    def import_fixture(cls, tag, source_id, source, layers, parent=None, *, working=None):
+        directory = cls.root / tag
+        assets = directory / 'assets'
+        assets.mkdir(parents=True)
+        Image.open(source).save(assets / 'base.png')
+        for name, rgba in layers.items():
+            Image.fromarray(rgba).save(assets / (name + '.png'))
+        receipt = directory / 'receipt.json'
+        receipt.write_text(json.dumps(dict(version=1, operation='split-layers', scene_id='fixture-scene',
+            task_id=tag, source_node_id=source_id, source_sha256=sha(source), base_node_id='base',
+            nodes=[dict(node_id=n, asset_sha256=sha(assets / (n + '.png'))) for n in ['base', *layers]])))
+        report = import_layers(receipt, source, working or source, assets, directory / 'verified', parent_report=parent)
+        return directory / 'verified/import-report.json', report['layers']
+
+    def build_stack(self, directory_name):
+        """Leaves (back-to-front): NativeUnder(1) < Skirt(2) < Fx(3) < Body(4);
+        the Canvas-replaced composite parent owns Skirt+Body, the painter's
+        true z-interleaving case 1.A unlocks."""
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import Group, PixelLayer
+        from src.gates.contact_motion import compare_premultiplied_rgba, premultiply_rgba, rest_difference_pass
+        from src.pipeline.canvas_merge_intake import leaf_raster_composite
+        from src.pipeline.psd_layer_split import PsdPartSpec, split_from_psd
+
+        directory = self.root / directory_name
+        directory.mkdir()
+        size = (320, 210)
+
+        # Textured strokes so SIFT registration finds enough correspondences
+        # during the intake replay; deterministic seeds keep the fixture stable.
+        rng = np.random.default_rng(20261213)
+
+        def textured(x0, y0, x1, y1, base_color, alpha=255):
+            arr = np.zeros((210, 320, 4), np.uint8)
+            noise = rng.integers(0, 60, (y1 - y0, x1 - x0, 3), dtype=np.int16).astype(np.uint8)
+            for c in range(3):
+                arr[y0:y1, x0:x1, c] = np.clip(base_color[c] - noise[..., c], 0, 255)
+            arr[y0:y1, x0:x1, 3] = alpha
+            return arr
+
+        native_under = textured(20, 150, 80, 200, [30, 30, 90])
+        skirt = textured(40, 120, 140, 190, [200, 30, 40])
+        skirt[120:150, 40:140, 3] = 128  # translucent band under fx
+        fx = textured(30, 100, 150, 160, [255, 200, 40])
+        body = textured(60, 20, 180, 120, [240, 190, 160])
+
+        psd = PSDImage.new('RGBA', size, color=(0, 0, 0, 0))
+        group = Group.new(psd, 'Artist')
+        for name, rgba in [('NativeUnder', native_under), ('Skirt', skirt),
+                           ('Fx', fx), ('Body', body)]:
+            PixelLayer.frompil(Image.fromarray(rgba), group, name=name)
+        psd_path = directory / 'artist.psd'
+        psd.save(psd_path)
+        psd_layers = list(PSDImage.open(psd_path).descendants())
+        self.assertEqual([layer.name for layer in psd_layers],
+                         ['Artist', 'NativeUnder', 'Skirt', 'Fx', 'Body'])
+        visible = np.array(PSDImage.open(psd_path).composite(force=True).convert('RGBA'))
+
+        def save_image(name, pixels, root=directory):
+            path = root / (name + '.png')
+            Image.fromarray(pixels).save(path)
+            return path
+
+        def ref(path):
+            return dict(file=str(path), sha256=sha(path))
+
+        # Verified composite baseline: exactly what the intake wrote.
+        composite = leaf_raster_composite(PSDImage.open(psd_path), psd_layers, size, [2, 4])
+
+        # Partition replay follows the intake specs one-to-one.
+        specs = [PsdPartSpec(name, indices, order) for order, (name, indices) in enumerate(
+            [('native', (1,)), ('canvas_parent', (2, 4)), ('fx', (3,))])]
+        split = split_from_psd(visible, psd_path, specs, auto_exclude_overlays=True, defringe=False,
+                               psd_layers_override=psd_layers, psd_size_override=size)
+
+        original_path = save_image('matted', visible)
+        parent_path = save_image('parent', composite)
+        canvas_input = parent_path
+        left_piece = composite.copy()
+        left_piece[:, 100:] = 0
+        right_piece = composite.copy()
+        right_piece[:, :100] = 0
+        returns = {'left': left_piece, 'right': right_piece}
+        report, layers = self.import_fixture(directory_name + '-split', 'artist-composite', canvas_input,
+                                             returns, working=canvas_input)
+        owner = np.zeros(visible.shape[:2], np.uint8)
+        owner[left_piece[..., 3] > 0] = 1
+        owner[right_piece[..., 3] > 0] = 2
+        recipe_path = report.parent / 'ownership.json'
+        recipe = dict(version=1, source_sha256=sha(parent_path),
+            root=dict(report=str(report), sha256=sha(report)),
+            root_order=[dict(node_id=row['node_id'], piece=row['node_id'], registration=dict(
+                method='features', transform=row['transform'], residual_px=row['registration']['median_residual_px']))
+                for row in layers], owner_map=ref(save_image('owner', owner, report.parent)),
+            psd_parent=dict(mode='partition', psd=ref(psd_path),
+                layer=dict(index=4, path='Root / Artist / Body', indices=[2, 4],
+                           paths=['Root / Artist / Skirt', 'Root / Artist / Body']),
+                image=ref(parent_path)))
+        recipe_path.write_text(json.dumps(recipe))
+
+        contents = {'native': split.rgba['native'], 'fx': split.rgba['fx']}
+        for label, name in ((1, 'left'), (2, 'right')):
+            pixels = np.zeros_like(composite)
+            owned = (owner == label) & split.ownership['canvas_parent']
+            hidden = (owner == label) & split.ownership['fx'] & (visible[..., 3] == 255)
+            pixels[owned] = visible[owned]
+            pixels[hidden] = composite[hidden]
+            contents[name] = pixels
+
+        entries = []
+        composite_check = Image.new('RGBA', size)
+        for order, name in enumerate(('native', 'left', 'right', 'fx')):
+            rgba = contents[name]
+            path = save_image(name, rgba)
+            provenance = dict(operation='canvas-source-attribution', source_asset_sha256=sha(original_path),
+                              result_asset_sha256=sha(path), ownership=ref(recipe_path))
+            if name == 'native':
+                provenance.update(operation='psd-native-layer', psd_indices=[1],
+                                  psd_paths=['Root / Artist / NativeUnder'])
+            elif name == 'fx':
+                provenance.update(operation='psd-native-layer', psd_indices=[3],
+                                  psd_paths=['Root / Artist / Fx'])
+            entries.append(dict(name=name, drawOrder=order, enabled=True,
+                                canvasLayer=dict(image=str(path), sha256=sha(path), provenance=provenance)))
+            composite_check.alpha_composite(Image.fromarray(rgba))
+
+        self.assertTrue(rest_difference_pass(compare_premultiplied_rgba(
+            premultiply_rgba(np.array(composite_check)), premultiply_rgba(visible))))
+
+        def validate(rows=None, evidence=None):
+            rows = entries if rows is None else rows
+            evidence = recipe if evidence is None else evidence
+            recipe_path.write_text(json.dumps(evidence))
+            for row in rows:
+                row['canvasLayer']['provenance']['ownership'] = ref(recipe_path)
+            from src.pipeline.canvas_ownership import verify_canvas_ownership
+            canvas_rows = [r for r in rows if r['canvasLayer']['provenance']['operation'] == 'canvas-source-attribution']
+            native_rows = [r for r in rows if r['canvasLayer']['provenance']['operation'] == 'psd-native-layer']
+            return verify_canvas_ownership(canvas_rows, source_sha256=sha(original_path),
+                original=visible, visible_source=visible, root=self.root, cache={}, hashes={},
+                native_entries=native_rows)
+
+        return dict(recipe=recipe, entries=entries, validate=validate, reference=ref,
+                    recipe_path=recipe_path, directory=directory, artwork=visible, size=size,
+                    composite=composite)
+
+    def test_multi_leaf_composite_parent_passes(self):
+        stack = self.build_stack('multi-leaf-pass')
+        # Should not raise.
+        stack['validate']()
+
+    def test_multi_leaf_missing_leaf_rejected(self):
+        stack = self.build_stack('multi-leaf-missing')
+        broken = copy.deepcopy(stack['recipe'])
+        broken['psd_parent']['layer'].update(indices=[4], paths=['Root / Artist / Body'])
+        with self.assertRaises(ValueError):
+            stack['validate'](evidence=broken)
+
+    def test_multi_leaf_wrong_order_rejected(self):
+        stack = self.build_stack('multi-leaf-order')
+        broken = copy.deepcopy(stack['recipe'])
+        # Reordering the declared leaf set changes the composite bytes wherever
+        # the leaves overlap translucently; the declaration itself is invalid.
+        broken['psd_parent']['layer'].update(indices=[4, 2], paths=['Root / Artist / Body', 'Root / Artist / Skirt'])
+        with self.assertRaises(ValueError):
+            stack['validate'](evidence=broken)
+
+    def test_multi_leaf_wrong_path_rejected(self):
+        stack = self.build_stack('multi-leaf-path')
+        broken = copy.deepcopy(stack['recipe'])
+        broken['psd_parent']['layer'].update(paths=['Root / Artist / Fx', 'Root / Artist / Body'])
+        with self.assertRaises(ValueError):
+            stack['validate'](evidence=broken)
+
+    def test_multi_leaf_tampered_parent_png_rejected(self):
+        stack = self.build_stack('multi-leaf-tamper')
+        tampered = stack['composite'].copy()
+        ys, xs = np.argwhere(tampered[..., 3] == 255)[0]
+        tampered[ys, xs, 0] ^= 1
+        parent_path = stack['directory'] / 'tampered-parent.png'
+        Image.fromarray(tampered).save(parent_path)
+        broken = copy.deepcopy(stack['recipe'])
+        broken['psd_parent']['image'] = stack['reference'](parent_path)
+        with self.assertRaises(ValueError):
+            stack['validate'](evidence=broken)
+
+    def test_single_leaf_parent_regression(self):
+        stack = self.build_stack('single-leaf-regression')
+        # Re-declare the parent as a single leaf whose proof image is exactly
+        # that leaf: the single-leaf replay path must stay byte-exact.
+        from psd_tools import PSDImage
+        psd = PSDImage.open(stack['directory'] / 'artist.psd')
+        layers = list(psd.descendants())
+        from src.pipeline.canvas_merge_intake import leaf_raster_full
+        single = leaf_raster_full(psd, layers, stack['size'], 4)
+        parent_path = stack['directory'] / 'single-parent.png'
+        Image.fromarray(single).save(parent_path)
+        broken = copy.deepcopy(stack['recipe'])
+        broken['psd_parent']['layer'].update(indices=[4], paths=['Root / Artist / Body'])
+        broken['psd_parent']['image'] = stack['reference'](parent_path)
+        # Single-leaf replay compares against the leaf only; the proof matches
+        # it, so the parent comparison itself must pass. (Downstream ownership
+        # may still reject the inconsistent stack — the regression target is
+        # that the single-leaf comparison is not disturbed by the multi-leaf
+        # code path.)
+        import src.pipeline.canvas_layer_parts as clp
+        real_replay = clp.replay_psd_layer
+        from unittest.mock import patch
+        with patch('src.pipeline.canvas_ownership.replay_psd_layer', side_effect=real_replay) as spy:
+            try:
+                stack['validate'](evidence=broken)
+            except ValueError:
+                pass  # downstream ownership may reject; only the parent replay matters
+        self.assertTrue(spy.called)

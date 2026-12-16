@@ -52,6 +52,28 @@ def write(path, value, *, within):
     atomic_write_json(path, value, within=within)
 
 
+def _hinge_contact(child_mask, parent_mask, *, role=None, motion_type=None):
+    """Delegate to the shared hinge selector in the joint gate. Masks here are
+    the binder's uint8 union supports (alpha > 15); the gate works on boolean
+    masks, conversion is identity."""
+    from src.gates.joint_dislocation import select_hinge
+    return select_hinge(child_mask.astype(bool), parent_mask.astype(bool),
+                        motion_type=motion_type, role=role)
+
+
+def _nearest_support(coords, point, *, max_distance=24.0):
+    """Nearest solid-support pixel of the module to `point` when within
+    max_distance px, else None. A pivot must hang on real support, but the
+    anatomical hinge is routinely a few pixels inside the occluding parent."""
+    if not len(coords):
+        return None
+    distance = np.sum((coords - np.asarray(point, dtype=float)) ** 2, axis=1, dtype=float)
+    index = int(distance.argmin())
+    if float(np.sqrt(distance[index])) <= float(max_distance):
+        return coords[index]
+    return None
+
+
 STATIC_REASONS = {
     'ground': '原画地面投影',
     'background_effect': '原画背景幽影，静置残像',
@@ -193,9 +215,11 @@ def main():
                           [tuple(a) for a in m['anchors']], float(m.get('motion_scale', 1.0)), pieces)
 
     types = {}
+    solid_types = {}
     pieces_alpha = {}
     for name, (_, _, _, _, _, _, pieces) in specs.items():
         mask = np.zeros((H, W), np.uint8)
+        solid = np.zeros((H, W), np.uint8)
         for p in pieces:
             row = by_name.get(p)
             if row is None:
@@ -209,7 +233,9 @@ def main():
                 piece_mask = (arr[..., 3] > 15).astype(np.uint8)
                 pieces_alpha[p] = pieces_alpha.get(p, np.zeros((H, W), np.uint8)) | piece_mask
                 mask |= piece_mask
+                solid |= (arr[..., 3] >= 128).astype(np.uint8)
         types[name] = mask
+        solid_types[name] = solid
     validate_effect_piece_attachments(pieces_alpha, types, specs)
 
     modules = []
@@ -242,6 +268,57 @@ def main():
                     % (hip_ceiling, y_min, y_max))
         parent_dist = {parent: cv2.distanceTransform(1 - types[parent], cv2.DIST_L2, 5)} if parent and parent in types else {}
 
+        # Hinge-driven pivot (stage 2): a movable part must rotate around its
+        # contact junction with the parent, never around a mask-extent default
+        # (bottom end, bbox center). The hinge is the exit-seam cluster on the
+        # child contour — hip band for lower bodies, chain root for soft
+        # chains, centroid-side junction for limbs. When the contact band is
+        # too wide or the cluster too scattered to prove a single hinge, the
+        # semantic fallback fires and the plan records pivot_inferred for the
+        # human-review yellow; feet/edge/bbox defaults are never reinstated.
+        hinge_point = None
+        pivot_inferred = None
+        if kind != 'static' and parent and parent in types:
+            # Hinge contact is measured on the SOLID support (alpha >= 128,
+            # the same threshold the ownership/verifier chain uses): the
+            # semi-transparent fringe widens an anatomically narrow seam into
+            # hundreds of pixels (on the 18th portrait the leg/hip junction
+            # reads 671px at alpha>15 but 32px solid), which would bury every
+            # provable hinge behind the width gate. Support snapping and
+            # centerline geometry keep the full >15 support so the pivot
+            # still lands on real material.
+            parent_mask = solid_types[parent]
+            child_mask = solid_types[name]
+            if int((child_mask & cv2.dilate(parent_mask, np.ones((5, 5), np.uint8))).sum()):
+                hinge = _hinge_contact(child_mask, parent_mask, role=role, motion_type=kind)
+                if hinge is not None and hinge['contact_width_px'] <= 40 and hinge['p90_radius_px'] <= 40:
+                    snapped = _nearest_support(coords, (hinge['x'], hinge['y']))
+                    if snapped is not None:
+                        hinge_point = snapped
+                        if kind == 'soft' and len(anchors) > 1:
+                            # Pass-through chains (sashes, stoles, ribbons
+                            # threading across the torso) make the narrow
+                            # contact a body CROSSING, not the chain root:
+                            # overriding the artist anchor there swings the
+                            # whole free end around the crossing and measures
+                            # strictly worse (the 22nd portrait sash: 37.78 ->
+                            # 50.53px). A root hinge is only believable when it
+                            # sits near one end of the chain itself; a
+                            # mid-chain narrow contact keeps the anchor.
+                            anchor0 = np.asarray(anchors[0], dtype=float)
+                            ends = np.array([anchor0, np.asarray(anchors[-1], dtype=float)])
+                            end_distance = float(np.sqrt(((ends - np.asarray(snapped, dtype=float)) ** 2).sum(axis=1).min()))
+                            if end_distance > 96.0:
+                                hinge_point = None
+                                pivot_inferred = ('narrow contact {:.0f}px from chain ends — '
+                                                  'pass-through crossing, anchor kept'.format(end_distance))
+                elif hinge is not None:
+                    pivot_inferred = ('contact band {:.0f}px / spread {:.0f}px too wide '
+                                      'for a provable hinge'.format(
+                                          hinge['contact_width_px'], hinge['p90_radius_px']))
+        if hinge_point is None and kind != 'static' and parent and parent in types and pivot_inferred is None:
+            pivot_inferred = 'no shared boundary with parent or hinge outside support'
+
         def select(pt, last, support=None):
             if any(isinstance(v, float) for v in pt):
                 return pt
@@ -256,7 +333,12 @@ def main():
             # worse, toward the feet) — the exact failure mode this correction
             # exists to prevent. Other rigid extremities (arms gripping into
             # the torso silhouette is rare and usually wrong) keep the penalty.
-            if pt == anchors[0] and parent in parent_dist and role != 'lower_body':
+            # The parent-distance penalty is a fallback-only device: it exists
+            # to keep anchor-snapped pivots from digging into the occluding
+            # parent when no real hinge was found. Once the pivot comes from
+            # the measured hinge junction, penalizing parent-adjacent support
+            # would actively push limbs and chains OFF their true joint.
+            if pt == anchors[0] and parent in parent_dist and role != 'lower_body' and hinge_point is None:
                 hd = parent_dist[parent]
                 hx = np.clip(np.round(target[:, 0]).astype(int), 0, W - 1)
                 hy = np.clip(np.round(target[:, 1]).astype(int), 0, H - 1)
@@ -267,9 +349,50 @@ def main():
         for idx, pt in enumerate(anchors):
             support = pivot_coords if idx == 0 else None
             points.append(select(pt, points[-1] if points else None, support=support))
+        # Hinge pivot overrides the snapped first anchor for movable parts.
+        # Static parts keep their declared support untouched.
+        if hinge_point is not None and kind != 'static':
+            points[0] = hinge_point
+        elif kind != 'static' and pivot_inferred is not None and parent and parent in types:
+            # Semantic fallback when no provable hinge exists: lower bodies
+            # anchor at the top-center of their own support (the hip band),
+            # soft chains at the support end nearest the parent body. Never
+            # the bottom end, never a bbox default.
+            fallback = None
+            if role == 'lower_body' and kind == 'rigid':
+                y_min, y_max = int(coords[:, 1].min()), int(coords[:, 1].max())
+                band = coords[coords[:, 1] <= y_min + max(1, int((y_max - y_min) * 0.3))]
+                if len(band):
+                    mid_x = (float(band[:, 0].min()) + float(band[:, 0].max())) / 2.0
+                    nearest = band[np.abs(band[:, 0].astype(float) - mid_x).argmin()]
+                    fallback = nearest
+            # Soft chains (hair/tails/capes) deliberately get NO geometric
+            # fallback: wrap-around chains invalidate every centroid/direction
+            # heuristic — on the 17th portrait the cloth appendages wind around
+            # the torso, so the support pixel nearest the parent's centroid is
+            # the chain MIDDLE, 1100px away from the true root the artist
+            # anchored; on the 22nd portrait the wide-contact sash corrected
+            # the same way measures WORSE (37.78 -> 57.22px). Without a
+            # provable hinge, overriding the artist's anchor is pure invention:
+            # the anchor is kept verbatim and the joint is recorded as
+            # pivot_inferred for human review instead.
+            if fallback is not None:
+                # Fallback overrides are evidence-weak by definition (no
+                # provable hinge). Moving the pivot only a little gains
+                # nothing yet still risks regression on wide-contact garments
+                # whose anchor was already near the true root — so a fallback
+                # may only override when it corrects a MEANINGFUL pivot error.
+                delta = float(np.hypot(float(fallback[0]) - float(points[0][0]),
+                                       float(fallback[1]) - float(points[0][1])))
+                if delta < 48.0:
+                    pivot_inferred = None
+                else:
+                    points[0] = fallback
         normalized = [[float(px) / W, float(py) / H] for px, py in points]
         m = dict(id=name, role=role, motion_type=kind, parent=parent, motion=motion,
                  pivot=normalized[0], confidence=.9, motion_scale=scale)
+        if pivot_inferred is not None and hinge_point is None:
+            m['pivot_inferred'] = pivot_inferred
         if kind == 'soft':
             m['centerline'] = normalized
         if kind == 'static':

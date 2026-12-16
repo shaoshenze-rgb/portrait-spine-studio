@@ -36,6 +36,33 @@ def checked_asset(directory,node):
     return p
 
 
+def registration_acceptable(metrics):
+    """High-confidence SIFT acceptance contract.
+
+    Baseline gates (ratio/rotation/scale/extent) always apply. Twelve or more
+    inliers pass as before; ten or eleven inliers are only accepted under the
+    high-precision regime (inlier ratio >= 0.50 and median residual <= 1.5 px),
+    so genuinely degraded or misaligned registrations still fail closed.
+    """
+    count = metrics.get('inliers') or 0
+    matches = metrics.get('matches') or 0
+    ratio = count / matches if matches else 0.0
+    if not matches or ratio < .25:
+        return False
+    if abs(metrics.get('rotation_degrees') or 0) > 3:
+        return False
+    scale = metrics.get('scale') or 0
+    if not .03 < scale < 20:
+        return False
+    if (metrics.get('matched_extent_fraction') or 0) < .12:
+        return False
+    if count >= 12:
+        return True
+    if count >= 10:
+        return ratio >= .50 and (metrics.get('median_residual_px') or 999) <= 1.5
+    return False
+
+
 def register_layer(layer,source):
     """Existing optional vision stack, confined to tooling rather than src/."""
     import cv2
@@ -62,7 +89,7 @@ def register_layer(layer,source):
     metrics={'matches':len(matches),'inliers':count,'inlier_ratio':count/len(matches),
              'median_residual_px':float(np.median(residual[keep])/ss),'rotation_degrees':angle,
              'scale':scale,'matched_extent_fraction':extent}
-    if count<12 or count/len(matches)<.25 or abs(angle)>3 or not .03<scale<20 or extent<.12:
+    if not registration_acceptable(metrics):
         metrics['reason']='alignment confidence insufficient; return to Canvas/refinement, never hand-drag silently'
         return None,metrics
     matrix[:,:2]*=ls/ss;matrix[:,2]/=ss

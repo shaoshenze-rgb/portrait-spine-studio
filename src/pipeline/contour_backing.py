@@ -18,9 +18,9 @@ ANTIALIAS_PX = 2
 # least the dilate margin plus this many tangential pixels along the seam.
 CONTACT_DILATE_PX = 2
 MIN_CONTACT_RUN_PX = 6
-MAX_LOCAL_WIDTH_PX = 24
+MAX_LOCAL_WIDTH_PX = 16
 MAX_LOCAL_WIDTH_RATIO = 0.012
-MAX_LOCAL_WIDTH_CAP_PX = 48
+MAX_LOCAL_WIDTH_CAP_PX = 32
 # Surfacing-spread ceiling: a terminating underlap surfaces only near its
 # mouth, while pass-through and grazing pieces spread their visible contacts
 # across most of their hidden extent. Empirically terminating pieces stay
@@ -33,7 +33,7 @@ MAX_MOUTH_ENTRY_RATIO = 0.7
 
 
 def local_backing_limit_px(size) -> int:
-    """Resolution-adaptive backing width bound: 24px below 2000px, up to 48px at 4K+.
+    """Resolution-adaptive backing width bound: 16px below 2000px, up to 32px at 4K+.
 
     The width budget must cover legitimate silhouette swings of an animated
     part; on high-resolution artwork a hard-coded 24px is smaller than a
@@ -721,7 +721,11 @@ def extend_under_contour(rear, front_alpha, width, *, outline_inset_px=2):
             same_part = components[donor_y, donor_x] == components[inner_y, inner_x]
             use_inner = dark_donor & lighter_inner & nearby & in_band & same_part
             fill[use_inner] = inner_fill[use_inner]
-    rear[patch] = fill
+    donor_image = np.zeros_like(rear)
+    donor_image[patch] = fill
+    donor_image, _ = inpaint_narrow_band_fill(
+        rear, patch, donor_image, width, donor_mask=donors)
+    rear[patch] = donor_image[patch]
     return patch
 
 
@@ -786,8 +790,188 @@ def _verified_canvas_air(material, root, source_parts_dir):
                                    prepared_layers=prepared_layers)
 
 
+
+def _encode_patch_bitmap(mask):
+    """Serialize a boolean patch bitmap compactly for provenance receipts."""
+    import base64
+    import zlib
+    packed = np.packbits(mask.astype(np.uint8))
+    blob = zlib.compress(packed.tobytes(), 9)
+    return {'shape': list(mask.shape), 'encoding': 'packbits-zlib-b64',
+            'data': base64.b64encode(blob).decode('ascii')}
+
+
+def _decode_patch_bitmap(record):
+    """Inverse of _encode_patch_bitmap; validates shape and encoding."""
+    import base64
+    import zlib
+    if record.get('encoding') != 'packbits-zlib-b64' or not isinstance(record.get('data'), str):
+        raise ValueError('Unsupported patch bitmap encoding')
+    shape = record.get('shape')
+    if not (isinstance(shape, list) and len(shape) == 2
+            and all(type(v) is int and 0 < v <= 64_000 for v in shape)):
+        raise ValueError('Invalid patch bitmap shape')
+    blob = zlib.decompress(base64.b64decode(record['data']))
+    needed = (shape[0] * shape[1] + 7) // 8
+    if len(blob) < needed:
+        raise ValueError('Patch bitmap payload truncated')
+    packed = np.frombuffer(blob[:needed], dtype=np.uint8)
+    mask = np.unpackbits(packed, count=shape[0] * shape[1]).reshape(shape).astype(bool)
+    return mask
+
+
 def _exclude_reviewed_air(front_alpha, air_mask, box):
     return front_alpha if air_mask is None else np.where(air_mask[box], 0, front_alpha)
+
+
+def inpaint_narrow_band_fill(region, patch, donor_fill, width, donor_mask, inpaint_radius=None):
+    """Bounded Telea inpainting for narrow occluded backing bands.
+
+    Nearest-donor copying stretches whatever high-frequency run touches the
+    seam edge into parallel streaks across the whole band. Telea inpainting
+    instead propagates the donor surface smoothly along the band, so seams
+    stay continuous and detail decays instead of smearing. The fill obeys
+    strict provenance rules:
+
+    - inpainting samples strictly inside the rear layer: transparent pixels
+      carry RGB=0 bytes that Telea would otherwise treat as valid black
+      sources, so they are prefilled with nearest-donor colour as inpaint
+      background only — those bytes never leave the patch;
+    - dark outline shell donors are virtualised to their interior fill
+      colour inside the inpaint source (same semantics as the fill path), so
+      thin linework never bleeds black into the backing while wide dark
+      shading stays intact;
+    - pixels within 2px of the donor mass keep the verbatim nearest-donor
+      bytes the caller computed (including interior replacement), so the
+      seam edge stays byte-exact;
+    - deep band bytes come from the Telea solution, except where the result
+      stays within one quantization unit of the verbatim donor copy: uniform
+      palettes then remain byte-exact for provenance replay;
+    - when the caller curated the donor set, inpainting treats foreign blobs
+      as non-sources: their colours can never enter the band.
+
+    The fill remains strictly inside `patch`; opaque pixels outside it are
+    never touched, and alpha bytes are never modified.
+    """
+    if not patch.any():
+        return donor_fill, donor_mask & (region[..., 3] >= 240)
+    width = max(1.0, float(width))
+    rgb = region[..., :3].astype(np.float32)
+    donors = donor_mask & (region[..., 3] >= 240)
+    if not donors.any():
+        return donor_fill, donors
+    edge_distance = cv2.distanceTransform((~donors).astype(np.uint8), cv2.DIST_L2,
+                                          cv2.DIST_MASK_PRECISE)
+    edge_keep = patch & (edge_distance <= 2.0)
+    unk = patch & ~edge_keep
+    if not unk.any():
+        return donor_fill, donors
+
+    # The inpainting surface samples only the donor components that actually
+    # border the band: byte-copy backing only ever reads the single nearest
+    # donor, but propagation reaches across the whole window, so distant or
+    # foreign pieces would otherwise bleed colour into the band even though
+    # they are not the material the band continues. Components touching the
+    # dilated patch boundary survive; everything else is blanked from the
+    # inpaint source. The surviving set is exactly what the caller's receipt
+    # records and verification replays.
+    full_components = cv2.connectedComponents(donors.astype(np.uint8), connectivity=8)[1]
+    adjacent = cv2.dilate(patch.astype(np.uint8), np.ones((3, 3), np.uint8),
+                          iterations=1).astype(bool)
+    touching = set(int(c) for c in np.unique(full_components[adjacent & donors]) if c)
+    if touching:
+        keep = np.isin(full_components, list(touching))
+        donors = donors & keep
+    if not donors.any():
+        return donor_fill, donors
+
+    # Crop the inpaint window to the patch surroundings: Telea cost scales
+    # with image area and far content never influences a bounded fill.
+    ys, xs = np.nonzero(patch)
+    margin = int(max(16.0, math.ceil(width) + 8))
+    x0 = max(0, int(xs.min()) - margin)
+    y0 = max(0, int(ys.min()) - margin)
+    x1 = min(region.shape[1], int(xs.max()) + margin + 1)
+    y1 = min(region.shape[0], int(ys.max()) + margin + 1)
+    win = np.s_[y0:y1, x0:x1]
+
+    source = region[..., :3].astype(np.uint8)[win].copy()
+    alpha_sub = region[..., 3][win]
+    donors_sub = donors[win]
+    patch_sub = patch[win]
+    unk_sub = unk[win]
+
+    # Foreign blobs are excluded from the donor set: blank their RGB in the
+    # inpaint source so the propagator can never sample them, then let the
+    # nearest-donor prefill cover them like any other transparent area.
+    foreign = (alpha_sub >= 240) & ~donors_sub
+    if foreign.any():
+        source[foreign] = 0
+        alpha_sub = alpha_sub.copy()
+        alpha_sub[foreign] = 0
+
+    # Virtualise dark outline shell donors in the inpaint source only.
+    depth = cv2.distanceTransform(donors_sub.astype(np.uint8), cv2.DIST_L2,
+                                  cv2.DIST_MASK_PRECISE)
+    interior = depth >= 3
+    if interior.any():
+        shell = donors_sub & (depth <= 2.0)
+        dark = shell & (source[..., 0] < 96) & (source[..., 1] < 96) & (source[..., 2] < 96)
+        if dark.any():
+            inner_distance, inner_indices = distance_transform_edt(~interior, return_indices=True)
+            sy, sx = np.nonzero(dark)
+            iy = inner_indices[0][sy, sx]
+            ix = inner_indices[1][sy, sx]
+            components = cv2.connectedComponents(donors_sub.astype(np.uint8), connectivity=8)[1]
+            inner_rgb = source[iy, ix]
+            lighter = ~((inner_rgb[:, 0] < 96) & (inner_rgb[:, 1] < 96) & (inner_rgb[:, 2] < 96))
+            nearby = inner_distance[sy, sx] <= 8.0
+            same = components[sy, sx] == components[iy, ix]
+            adopt = lighter & nearby & same
+            source[sy[adopt], sx[adopt]] = inner_rgb[adopt]
+
+    # Prefill transparent RGB with nearest-donor colour: inpaint background
+    # only. Without it the zero bytes of transparent pixels leak black into
+    # the solution.
+    opaque = alpha_sub >= 240
+    if opaque.any():
+        transparent = ~opaque
+        _, nearest_bg = distance_transform_edt(~opaque, return_indices=True)
+        ty, tx = np.nonzero(transparent)
+        source[ty, tx] = source[nearest_bg[0][ty, tx], nearest_bg[1][ty, tx]]
+
+    # Inject the verbatim seam-edge bytes into the inpaint source so the
+    # Telea solution grows out of the true boundary colours (including
+    # interior replacement) instead of the raw transparent prefill.
+    edge_sub = edge_keep[win]
+    if edge_sub.any():
+        source[edge_sub] = donor_fill[..., :3][win][edge_sub]
+    radius = float(inpaint_radius) if inpaint_radius else max(3.0, width * 1.5)
+    mask = (patch_sub & unk_sub).astype(np.uint8) * 255
+    solved = cv2.inpaint(source, mask, radius, cv2.INPAINT_TELEA)
+
+    fill_rgb = donor_fill[..., :3].astype(np.float32)[win]
+    solved_rgb = solved.astype(np.float32)
+    dist_sub = edge_distance[win]
+    # Deep band: blend from verbatim donor bytes near the edge into the Telea
+    # continuation; the ramp keeps the seam transition continuous.
+    ramp = np.clip(dist_sub / max(2.0, width * 0.5), 0.0, 1.0) ** 1.5
+    mix = fill_rgb * (1.0 - ramp[..., None]) + solved_rgb * ramp[..., None]
+    solved_bytes = np.clip(np.rint(mix), 0, 255).astype(np.uint8)
+    # Byte-exact snapping: where the blended result stays within one unit of
+    # the verbatim donor copy, keep the copy. Uniform palettes survive
+    # byte-exact provenance replay, and one quantization unit never carries
+    # a visible stripe.
+    close = np.all(np.abs(solved_bytes.astype(np.int16)
+                          - donor_fill[..., :3][win].astype(np.int16)) <= 1, axis=2)
+    verbatim = donor_fill[..., :3][win]
+    solved_bytes[close] = verbatim[close]
+
+    blended = donor_fill.copy()
+    blended_win = blended[win].copy()
+    blended_win[..., :3][unk_sub] = solved_bytes[unk_sub]
+    blended[y0:y1, x0:x1] = blended_win
+    return blended, donors
 
 
 def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_travel=None, source_parts_dir=None,
@@ -807,6 +991,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
     parts = sorted(material['parts'], key=lambda part: part['drawOrder'])
     parents = module_parent_map(parts, contract_modules)
     patches, needs_review, backing_todo = [], [], []
+    receipts = {}
     for i, rear in enumerate(parts):
         name = rear['name']
         layer = rear['canvasLayer']
@@ -917,9 +1102,28 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                     dy = indices[0][py, px]
                     dx = indices[1][py, px]
                     fill = region[dy, dx].copy()
-                    updated[patch] = fill
+                    donor_fill = np.zeros_like(updated)
+                    donor_fill[patch] = fill
+                    # Inpainting samples exactly the seam-qualified donor pool
+                    # the verbatim fill uses. Hidden foreign pieces that never
+                    # qualified as terminating underlaps stay excluded, and the
+                    # recorded mask lets verification replay the same surface.
+                    donor_fill, inpaint_donors = inpaint_narrow_band_fill(
+                        updated, patch, donor_fill, width,
+                        donor_mask=donors)
+                    updated[patch] = donor_fill[patch]
                     texture.paste(Image.fromarray(updated), box[:2])
                     changed = True
+                    frame = np.zeros((size[1], size[0]), bool)
+                    frame[y0:y1, x0:x1] = patch
+                    donor_frame = np.zeros((size[1], size[0]), bool)
+                    donor_frame[y0:y1, x0:x1] = inpaint_donors
+                    receipts.setdefault(name, []).append({
+                        'front': front_name, 'width_px': int(width),
+                        'radius': max(3.0, float(width) * 1.5),
+                        'box': [int(x0), int(y0), int(x1), int(y1)],
+                        'patch': _encode_patch_bitmap(frame),
+                        'donors': _encode_patch_bitmap(donor_frame)})
                     row = {'front': front_name, 'rear': name, 'width_px': width,
                            'pixels': int(patch.sum()), 'backing_kind': patch_kind, **contact}
                     if patch_metrics is not None:
@@ -937,6 +1141,10 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                 texture.save(path)
                 digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
                 provenance['contour_backing_baseline_sha256'] = layer['sha256']
+                if name in receipts:
+                    provenance['contour_backing_receipts'] = {
+                        'version': 1, 'algorithm': 'telea-narrow-band-v1',
+                        'fills': receipts[name]}
                 if provenance.get('operation') in ('local-direct-split', 'canvas-source-attribution', 'psd-native-layer'):
                     provenance['result_asset_sha256'] = digest
         manifest['pieces'].append({

@@ -11,6 +11,7 @@ from src.gates.contact_motion import (InvalidGripContract, bake_two_hand_grip, e
     compare_premultiplied_rgba, original_rest_pass, premultiply_rgba,
                                       independent_motion_groups, inspect_contact_motion, select_non_transitive_pairs,
                                       synchronization_preserves_amplitude, try_sync_pair, two_hand_grips)
+from src.gates.human_preview import rest_fidelity_pass
 from src.gates.review_binding import ExportApprovalError
 from src.pipeline.canvas_layer_parts import reassign_line_art
 from src.studio.server import StudioJobManager
@@ -130,7 +131,18 @@ class ContactMotionTests(unittest.TestCase):
                     self.assertEqual(comparison['pixelsOver2'], int(amount > 2))
                     diagnostics = dict(good, **{key: comparison})
                     self.assertEqual(original_rest_pass(diagnostics), amount <= 2)
-                    self.assertEqual(StudioJobManager._canvas_motion_pass({'canvas_diagnostics': diagnostics}), amount <= 2)
+                    # The canonical rest verdict (H1/export, per M5) judges the
+                    # PSD chain by the rest composite alone; a degradation that
+                    # exists only in the material composite is an ownership/L2
+                    # signal, not a rest-fidelity failure. Both still block on
+                    # the rest composite itself.
+                    rest_canonical = rest_fidelity_pass(diagnostics)
+                    if key == 'original_rest_composite_diff':
+                        self.assertEqual(rest_canonical, amount <= 2)
+                        self.assertEqual(StudioJobManager._canvas_motion_pass({'canvas_diagnostics': diagnostics}), amount <= 2)
+                    else:
+                        self.assertTrue(rest_canonical)
+                        self.assertTrue(StudioJobManager._canvas_motion_pass({'canvas_diagnostics': diagnostics}))
             for invalid in ({'maxRGBA': True, 'pixelsOver2': 0}, {'maxRGBA': 2, 'pixelsOver2': 1}, None):
                 self.assertFalse(original_rest_pass(dict(good, **{key: invalid})))
 

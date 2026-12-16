@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from src.pipeline.canvas_merge_intake import (
-    compute_leaf_crop, leaf_raster_full, sha256_file, write_intake_crop,
+    compute_leaf_crop, leaf_raster_composite, leaf_raster_full, sha256_file, write_intake_crop,
     verify_and_merge_intake,
 )
 
@@ -103,7 +103,8 @@ class MergeVerificationTests(unittest.TestCase):
         self.normalized = np.array(comp)
 
     def _make_canvas_split(self, leaf_index, *, pieces=('head', 'limbs'), shift=0,
-                          intake_name='canvas-import', mutate_input=False):
+                          intake_name='canvas-import', mutate_input=False,
+                          overlap_cols=0):
         """Simulate a Canvas split import of the fused body leaf."""
         crop = compute_leaf_crop(self.body, self.size, pad=48)
         x0, y0, x1, y1 = crop
@@ -129,6 +130,12 @@ class MergeVerificationTests(unittest.TestCase):
         right = np.zeros_like(input_arr)
         left[:, :mid] = input_arr[:, :mid]
         right[:, mid:] = input_arr[:, mid:]
+        if overlap_cols:
+            # Both bands carry the same byte-exact content in the overlap
+            # zone: identical RGB evidence there is undecidable for z-order,
+            # exercising the undecided foreground-order lane end to end.
+            left[:, mid:mid + overlap_cols] = input_arr[:, mid:mid + overlap_cols]
+            right[:, mid - overlap_cols:mid] = input_arr[:, mid - overlap_cols:mid]
         node_layers[node_names[0]] = left
         node_layers[node_names[1]] = right
         if len(pieces) > 2:
@@ -255,6 +262,124 @@ class MergeVerificationTests(unittest.TestCase):
         result = check_material_source_policy(rows, artwork_sha, original=self.normalized,
                                               evidence_root=self.root)
         self.assertTrue(result['passed'], result.get('invalid'))
+
+    def test_foreground_order_evidence_lands_in_recipe_and_diagnostics_reader(self):
+        """C1: replay-time z-order evidence must be written back into the
+        on-disk ownership recipe (not only the replay copy), and the
+        production-tail reader must surface it into diagnostics."""
+        intake, crop, piece_map = self._make_canvas_split(1, overlap_cols=48)
+        merged = self._merge(intake, crop, piece_map)
+        recipe_path = Path(merged['recipe_path'])
+        recipe = json.loads(recipe_path.read_text())
+        self.assertIn('foreground_order', recipe,
+                      'z-order evidence must be persisted in the recipe file, not only in the replay copy')
+        rows = recipe['foreground_order']
+        self.assertTrue(rows)
+        undecided = [row for depth in rows for row in depth.get('undecided', [])]
+        self.assertTrue(undecided,
+                        'identical overlapping bands must produce undecidable z-order evidence')
+
+        # The production gate tail reads z-order rows back out of the recipe
+        # via parts provenance — the exact way canvas_to_spine collects them
+        # before evaluating the contract.
+        from src.gates.produce_tail import collect_zorder_evidence
+        material = {'parts': [dict(name='head', canvasLayer=dict(
+            provenance=dict(ownership=dict(
+                file=str(recipe_path.resolve()), sha256='unused'))))]}
+        collected = collect_zorder_evidence(material, self.root, recipe_path.parent)
+        self.assertTrue(collected, 'production diagnostics must receive the recipe z-order rows')
+        self.assertTrue(any(row.get('confidence') == 'undecided' for row in collected))
+
+    def _cropped_lane_fixture(self, intake, *, crop_window, tamper=None):
+        """Convert nodeA's row into a cropped-features recipe lane (the honest
+        intake state after a global SIFT mismatch was re-measured inside a
+        declared crop pair). Returns the recipe used."""
+        report_path = Path(intake) / 'import-report.json'
+        report = json.loads(report_path.read_text())
+        for row in report['layers']:
+            if row['node_id'] != 'nodeA':
+                continue
+            recipe = dict(row['registration'])
+            recipe['method'] = 'cropped-features'
+            recipe['transform'] = [list(r) for r in row['transform']]
+            recipe.update(raw_crop=list(crop_window['raw']),
+                          target_crop=list(crop_window['target']),
+                          residual_px=recipe.get('median_residual_px', 0.0))
+            if tamper == 'shift-transform':
+                recipe['transform'] = [list(r) for r in recipe['transform']]
+                recipe['transform'][0][2] += 25.0
+            if tamper == 'bad-residual':
+                recipe['residual_px'] = 99.0
+            row['registration'] = recipe
+            row['status'] = 'needs_canvas_registration'
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        return report
+
+    def _merge(self, intake, crop, piece_map, **extra):
+        native_dir = self.root / 'native'
+        native_dir.mkdir(exist_ok=True)
+        return verify_and_merge_intake(
+            import_dir=intake, leaf_index=1, leaf_path='Root / Body', crop=crop,
+            piece_map=piece_map, normalized=self.normalized, psd=self.psd,
+            layers=self.layers, size=self.size, out_dir=self.root,
+            native_dir=native_dir, leaf_png_path=self.root / 'leaf-proof.png',
+            recipe_path=self.root / 'ownership.json',
+            parent_owned=self._parent_ownership(), **extra)
+
+    def _crop_window_for(self, intake, crop):
+        """Crop pair covering the full input on both sides: enough features for
+        the re-measurement to reproduce the global transform exactly."""
+        x0, y0, x1, y1 = crop
+        input_arr = np.array(Image.open(Path(intake) / 'canvas-input.png').convert('RGBA'))
+        h, w = input_arr.shape[:2]
+        return dict(raw=[0, 0, w, h], target=[0, 0, x1 - x0, y1 - y0])
+
+    def test_cropped_features_recipe_lane_merges_and_verifies(self):
+        """Approved lane (2026-12-14, plan A): a layer whose global SIFT pass
+        mismatched but whose crop-pair re-measurement is complete must merge
+        through the cropped-features replay lane — and the merged rows must
+        pass the real ownership verifier end to end."""
+        intake, crop, piece_map = self._make_canvas_split(1)
+        self._cropped_lane_fixture(intake, crop_window=self._crop_window_for(intake, crop))
+        merged = self._merge(intake, crop, piece_map)
+        self.assertEqual(sorted(r['name'] for r in merged['rows']), ['head', 'limbs'])
+        # The merged recipe must carry the cropped-features registration, not
+        # a plain features one — proof the lane was actually exercised.
+        recipe = json.loads(Path(merged['recipe_path']).read_text())
+        lanes = {n['node_id']: n['registration']['method'] for n in recipe['root_order']}
+        self.assertEqual(lanes['nodeA'], 'cropped-features')
+        self.assertEqual(lanes['nodeB'], 'features')
+
+    def test_cropped_features_tampered_transform_fails_closed(self):
+        intake, crop, piece_map = self._make_canvas_split(1)
+        self._cropped_lane_fixture(intake, crop_window=self._crop_window_for(intake, crop),
+                                   tamper='shift-transform')
+        with self.assertRaises(ValueError):
+            self._merge(intake, crop, piece_map)
+
+    def test_cropped_features_absurd_residual_fails_closed(self):
+        intake, crop, piece_map = self._make_canvas_split(1)
+        self._cropped_lane_fixture(intake, crop_window=self._crop_window_for(intake, crop),
+                                   tamper='bad-residual')
+        with self.assertRaises(ValueError):
+            self._merge(intake, crop, piece_map)
+
+    def test_cropped_features_incomplete_recipe_rejected(self):
+        """Half-declared crop evidence (crop pair present but transform dropped)
+        must not smuggle the row past the gate."""
+        intake, crop, piece_map = self._make_canvas_split(1)
+        report_path = Path(intake) / 'import-report.json'
+        report = json.loads(report_path.read_text())
+        for row in report['layers']:
+            if row['node_id'] == 'nodeA':
+                row['registration'] = dict(method='cropped-features',
+                                           raw_crop=[0, 0, 10, 10],
+                                           target_crop=[0, 0, 10, 10])
+                row['status'] = 'needs_canvas_registration'
+                row.pop('transform', None)
+        report_path.write_text(json.dumps(report))
+        with self.assertRaises(ValueError):
+            self._merge(intake, crop, piece_map)
 
     def test_mutated_input_crop_rejected(self):
         intake, crop, piece_map = self._make_canvas_split(1, mutate_input=False)
@@ -529,5 +654,177 @@ class HiddenPaintClampTests(unittest.TestCase):
         self.assertFalse(bool(self._guarantee(below_a=0.5, above=0.5)))
 
 
+class MultiLeafCompositeTests(unittest.TestCase):
+    """Engine extension 1.A (approved 2026-12-11): a fused body spanning
+    several PSD leaves composites deterministically into the canvas baseline.
+    The canvas input must byte-equal the crop of that composite; missing or
+    extra leaf declarations fail closed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.size = (320, 210)
+        self._build_scene()
+
+    def _build_scene(self):
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        import cv2
+        rng = np.random.RandomState(7)
+        self.cape = _rgba(self.size, [30, 60, 200, 255], (10, 20, 100, 190))
+        self.body = np.zeros((self.size[1], self.size[0], 4), np.uint8)
+        noise = rng.randint(0, 255, (160, 150, 3), dtype=np.uint8)
+        fill = cv2.GaussianBlur(noise, (0, 0), 3).copy()
+        for _ in range(30):
+            ex, ey = rng.randint(0, 140), rng.randint(0, 150)
+            rx, ry = rng.randint(4, 18), rng.randint(4, 18)
+            color = tuple(int(c) for c in rng.randint(0, 255, 3))
+            cv2.ellipse(fill, (ex, ey), (rx, ry), 0, 0, 360, color, -1)
+        self.body[30:190, 150:300, :3] = fill
+        self.body[30:190, 150:300, 3] = 255
+        # Highlight leaf partially overlapping the body: semi-opaque strokes
+        # make the composite order-sensitive, so a correct composite differs
+        # from either leaf alone.
+        self.highlight = np.zeros((self.size[1], self.size[0], 4), np.uint8)
+        hnoise = rng.randint(120, 255, (100, 120, 3), dtype=np.uint8)
+        hfill = cv2.GaussianBlur(hnoise, (0, 0), 2).copy()
+        self.highlight[50:150, 170:290, :3] = hfill
+        self.highlight[50:150, 170:290, 3] = 180
+        psd = PSDImage.new('RGBA', self.size, color=(0, 0, 0, 0))
+        PixelLayer.frompil(Image.fromarray(self.cape), psd, name='Cape')
+        PixelLayer.frompil(Image.fromarray(self.body), psd, name='Body')
+        PixelLayer.frompil(Image.fromarray(self.highlight), psd, name='Highlight')
+        self.psd_path = self.root / 'artist-source.psd'
+        psd.save(self.psd_path)
+        self.psd = PSDImage.open(str(self.psd_path))
+        self.layers = list(self.psd.descendants())
+        comp = Image.new('RGBA', self.size)
+        comp.alpha_composite(Image.fromarray(self.cape))
+        comp.alpha_composite(Image.fromarray(self.body))
+        comp.alpha_composite(Image.fromarray(self.highlight))
+        self.normalized = np.array(comp)
+
+    def test_composite_matches_exact_premultiplied_reference(self):
+        composite = leaf_raster_composite(self.psd, self.layers, self.size, [1, 2])
+        ref = Image.new('RGBA', self.size)
+        ref.alpha_composite(Image.fromarray(self.body))
+        ref.alpha_composite(Image.fromarray(self.highlight))
+        reference = np.array(ref)
+        solid = (reference[..., 3] == 255) | (composite[..., 3] == 255)
+        np.testing.assert_array_equal(composite[solid], reference[solid])
+        body_only = leaf_raster_full(self.psd, self.layers, self.size, 1)
+        self.assertFalse(np.array_equal(composite, body_only))
+
+    def test_composite_leaf_order_matters(self):
+        forward = leaf_raster_composite(self.psd, self.layers, self.size, [1, 2])
+        backward = leaf_raster_composite(self.psd, self.layers, self.size, [2, 1])
+        overlap = (self.highlight[..., 3] > 0) & (self.body[..., 3] > 0)
+        self.assertTrue(overlap.any())
+        self.assertFalse(np.array_equal(forward[overlap], backward[overlap]))
+
+    def test_missing_or_extra_leaf_changes_composite(self):
+        correct = leaf_raster_composite(self.psd, self.layers, self.size, [1, 2])
+        missing = leaf_raster_composite(self.psd, self.layers, self.size, [1])
+        extra = leaf_raster_composite(self.psd, self.layers, self.size, [1, 2, 2])
+        self.assertFalse(np.array_equal(correct, missing))
+        self.assertFalse(np.array_equal(correct, extra))
+
+    def test_empty_composite_rejected(self):
+        with self.assertRaises(ValueError):
+            leaf_raster_composite(self.psd, self.layers, self.size, [])
+
+    def _make_composite_split(self, composite, pieces=('head', 'limbs')):
+        """Simulate a Canvas split whose input IS the multi-leaf composite crop."""
+        crop = compute_leaf_crop(composite, self.size, pad=48)
+        x0, y0, x1, y1 = crop
+        input_arr = composite[y0:y1, x0:x1].copy()
+        directory = self.root / 'composite-import'
+        assets = directory / 'assets'
+        assets.mkdir(parents=True)
+        input_path = directory / 'input.png'
+        Image.fromarray(input_arr).save(input_path)
+        node_names = ['node' + chr(ord('A') + i) for i in range(len(pieces))]
+        mid = 225 - x0
+        left = np.zeros_like(input_arr)
+        right = np.zeros_like(input_arr)
+        left[:, :mid] = input_arr[:, :mid]
+        right[:, mid:] = input_arr[:, mid:]
+        node_layers = {node_names[0]: left, node_names[1]: right}
+        for nid, arr in node_layers.items():
+            Image.fromarray(arr).save(assets / (nid + '.png'))
+        Image.fromarray(input_arr).save(assets / 'base.png')
+        receipt = dict(version=1, operation='split-layers', scene_id='scene-x',
+                       task_id='task-x', source_node_id='fused-body',
+                       source_sha256=sha256_file(input_path), base_node_id='base',
+                       nodes=[dict(node_id='base', asset_sha256=sha256_file(assets / 'base.png'))] +
+                             [dict(node_id=nid, asset_sha256=sha256_file(assets / (nid + '.png')))
+                              for nid in node_layers])
+        receipt_path = directory / 'receipt.json'
+        receipt_path.write_text(json.dumps(receipt))
+        import sys
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from scripts.canvas_handoff import import_layers
+        import_layers(receipt_path, input_path, input_path, assets, directory / 'verified')
+        ids = dict(zip(node_names, pieces))
+        return directory / 'verified', crop, ids
+
+    def _merge(self, leaf_indices, leaf_paths, import_dir, crop, piece_map):
+        native_dir = self.root / 'native'
+        native_dir.mkdir(exist_ok=True)
+        return verify_and_merge_intake(
+            import_dir=import_dir, leaf_index=1, leaf_path='Root / Body', crop=crop,
+            piece_map=piece_map, normalized=self.normalized, psd=self.psd,
+            layers=self.layers, size=self.size, out_dir=self.root,
+            native_dir=native_dir, leaf_png_path=self.root / 'leaf-proof.png',
+            recipe_path=self.root / 'ownership.json',
+            leaf_indices=leaf_indices, leaf_paths=leaf_paths)
+
+    def test_multi_leaf_input_merge_passes_and_records_provenance(self):
+        composite = leaf_raster_composite(self.psd, self.layers, self.size, [1, 2])
+        intake, crop, piece_map = self._make_composite_split(composite)
+        merged = self._merge([1, 2], ['Root / Body', 'Root / Highlight'], intake, crop, piece_map)
+        names = sorted(r['name'] for r in merged['rows'])
+        self.assertEqual(names, ['head', 'limbs'])
+        for row in merged['rows']:
+            owned_visible = row['mask'] & (self.normalized[..., 3] > 0)
+            tex = row['texture']
+            np.testing.assert_array_equal(tex[owned_visible], self.normalized[owned_visible])
+        recipe = json.loads(Path(merged['recipe_path']).read_text())
+        layer = recipe['psd_parent']['layer']
+        self.assertEqual(layer['indices'], [1, 2])
+        self.assertEqual(layer['paths'], ['Root / Body', 'Root / Highlight'])
+
+    def test_multi_leaf_missing_declaration_fails_closed(self):
+        composite = leaf_raster_composite(self.psd, self.layers, self.size, [1, 2])
+        intake, crop, piece_map = self._make_composite_split(composite)
+        with self.assertRaises(ValueError):
+            self._merge([1], ['Root / Body'], intake, crop, piece_map)
+
+    def test_multi_leaf_tampered_input_fails_closed(self):
+        composite = leaf_raster_composite(self.psd, self.layers, self.size, [1, 2])
+        intake, crop, piece_map = self._make_composite_split(composite)
+        input_png = Path(intake) / 'canvas-input.png'
+        arr = np.array(Image.open(input_png))
+        arr[0, 0] = [9, 9, 9, 9]
+        Image.fromarray(arr).save(input_png)
+        with self.assertRaises(ValueError):
+            self._merge([1, 2], ['Root / Body', 'Root / Highlight'], intake, crop, piece_map)
+
+    def test_primary_index_must_be_in_composite_set(self):
+        composite = leaf_raster_composite(self.psd, self.layers, self.size, [1, 2])
+        intake, crop, piece_map = self._make_composite_split(composite)
+        with self.assertRaises(ValueError):
+            verify_and_merge_intake(
+                import_dir=intake, leaf_index=0, leaf_path='Root / Cape', crop=crop,
+                piece_map=piece_map, normalized=self.normalized, psd=self.psd,
+                layers=self.layers, size=self.size, out_dir=self.root,
+                native_dir=self.root, leaf_png_path=self.root / 'leaf-proof.png',
+                recipe_path=self.root / 'ownership.json',
+                leaf_indices=[1, 2], leaf_paths=['Root / Body', 'Root / Highlight'])
+
+
 if __name__ == '__main__':
+    unittest.main()
     unittest.main()

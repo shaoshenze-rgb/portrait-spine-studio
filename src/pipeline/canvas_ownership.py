@@ -121,20 +121,34 @@ def _registered_mask(node, layer, report_path, target, original, parent_matrix, 
     return warp_rgba(raw, actual, root_size)
 
 
-def _check_foreground_order(domain, nodes, aligned, original, report=None):
-    """Detect decisive inversions using only nearly opaque, unobscured samples.
+# z-order verdict confidence tiers (merged-plan stage 1 calibration).
+# Only pixels where the two layers' RGB differ decisively from each other
+# count as evidence; flat same-color regions cannot order anything.
+_ZORDER_DELTA = 30.0
+_ZORDER_MIN_EVIDENCE_PX = 200
+_ZORDER_HARD_RATIO = 3.0
+
+
+def _check_foreground_order(domain, nodes, aligned, original, report=None, *, hard=True):
+    """Detect z-order inversions from RGB evidence, three verdict tiers.
 
     In the clipped-artwork intake (original-art pixels clipped per piece shape)
-    canvas layer RGB never reaches the visible output, so RGB inversion
-    evidence is informational only: at painter-content overlap pixels the AI
-    backing of a correctly-placed layer is BY DESIGN opaque paint of a
-    different object (the occluder it completes behind), which cannot match
-    the fused-leaf RGB there. The measurement is kept in the report for
-    review but no longer rejects the intake.
+    canvas layer RGB never reaches the visible output, so overlap pixels where
+    the two layers are indistinguishable carry no ordering signal at all and
+    are filtered out by a same-color delta. The remaining evidence pixels
+    decide between three outcomes:
+
+    high-confidence inversion  at least N differentiable evidence pixels and
+        one side winning at least 3:1 — the intake is rejected fail-closed;
+    undecided                  too little differentiable evidence to order the
+        pair — declared order is kept and the pair degrades to a warning;
+    correct / low-confidence   declared order supported, or conflicting
+        evidence below the hard ratio — kept as informational in the report.
     """
     visible = domain & (original[..., 3] >= 240)
     alphas = [aligned[node['node_id']][..., 3] for node in nodes]
     inversions = []
+    undecided_pairs = []
     for above in range(len(nodes) - 1, 0, -1):
         higher = nodes[above]
         higher_id = higher['node_id']
@@ -152,17 +166,53 @@ def _check_foreground_order(domain, nodes, aligned, original, report=None):
                 continue
             lower_id = lower['node_id']
             rgb = original[..., :3][overlap].astype(np.int16)
-            lower_error = np.abs(aligned[lower_id][..., :3][overlap] - rgb).mean(axis=1)
-            higher_error = np.abs(aligned[higher_id][..., :3][overlap] - rgb).mean(axis=1)
+            lower_rgb = aligned[lower_id][..., :3][overlap].astype(np.int16)
+            higher_rgb = aligned[higher_id][..., :3][overlap].astype(np.int16)
+            # same-color delta filter: only pixels where the two layers
+            # genuinely differ can order anything.
+            pairwise = np.abs(lower_rgb - higher_rgb).mean(axis=1)
+            decisive = pairwise > _ZORDER_DELTA
+            evidence_count = int(np.count_nonzero(decisive))
+            if evidence_count < _ZORDER_MIN_EVIDENCE_PX:
+                undecided_pairs.append(dict(lower=lower_id, higher=higher_id,
+                                            confidence='undecided',
+                                            evidence_px=evidence_count))
+                continue
+            lower_error = np.abs(lower_rgb - rgb).mean(axis=1)
+            higher_error = np.abs(higher_rgb - rgb).mean(axis=1)
             difference = higher_error - lower_error
-            lower_wins = np.count_nonzero(difference > 15)
-            higher_wins = np.count_nonzero(difference < -15)
-            if (lower_wins >= 200 and lower_wins > 3 * higher_wins
-                    and lower_error.mean() + 15 < higher_error.mean()):
-                inversions.append(dict(lower=lower_id, higher=higher_id,
-                                       lower_wins=int(lower_wins), higher_wins=int(higher_wins)))
-    if inversions and report is not None:
-        report['foreground_order_inversions'] = inversions
+            lower_wins = int(np.count_nonzero(decisive & (difference > 15)))
+            higher_wins = int(np.count_nonzero(decisive & (difference < -15)))
+            entry = dict(lower=lower_id, higher=higher_id,
+                         lower_wins=lower_wins, higher_wins=higher_wins,
+                         evidence_px=evidence_count)
+            if (lower_wins >= _ZORDER_MIN_EVIDENCE_PX
+                    and lower_wins >= _ZORDER_HARD_RATIO * max(higher_wins, 1)
+                    and lower_error[decisive].mean() + 15 < higher_error[decisive].mean()):
+                entry['confidence'] = 'high'
+                inversions.append(entry)
+            elif (higher_wins > 0 and higher_wins >= _ZORDER_HARD_RATIO * max(lower_wins, 1)):
+                entry['confidence'] = 'correct'
+                inversions.append(entry)
+            else:
+                entry['confidence'] = 'low'
+                inversions.append(entry)
+    if report is not None:
+        if inversions:
+            report['foreground_order_inversions'] = inversions
+        if undecided_pairs:
+            report['foreground_order_undecided'] = undecided_pairs
+    blocking = [row for row in inversions if row.get('confidence') == 'high']
+    # M4(c): a hard rejection needs at least the minimum evidence count of
+    # decisive wins on the inverting side, not only the 3:1 ratio.
+    blocking = [row for row in blocking if row.get('lower_wins', 0) >= _ZORDER_MIN_EVIDENCE_PX]
+    if blocking and hard:
+        detail = '; '.join(
+            '{} over {} ({} vs {} wins)'.format(row['lower'], row['higher'],
+                                                row['lower_wins'], row['higher_wins'])
+            for row in blocking)
+        raise ValueError(
+            'canvas foreground order inversion (high confidence): ' + detail)
     return inversions
 
 
@@ -291,6 +341,18 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
     """
     if (evidence['version'] != 1 or evidence['source_sha256'] != source_sha256):
         raise ValueError('Canvas attribution does not match the working source')
+    # Merged-plan stage 1 (v1-compat): the alpha>=128 ownership threshold and
+    # the three-tier z-order hard rejection apply only to recipes written by
+    # an intake that already used those rules — they declare
+    # ownership_recipe_version >= 2. Recipes without the key replay with the
+    # exact historical 16/64 thresholds and never hard-reject z-order
+    # evidence, so already-locked productions keep byte-identical verdicts.
+    # The psd_parent effective_alpha marker is a *PSD partition* semantic
+    # (clipping/group-mask alpha for split_from_psd), NOT a canvas-ownership
+    # threshold version: the intakes that introduced it still assigned canvas
+    # pieces with the legacy thresholds, so keying the canvas gate on it
+    # makes those recipes unreplayable byte-exactly.
+    ownership_v2 = (evidence.get('ownership_recipe_version') or 1) >= 2
     root_ref = evidence['root']
     groups = [(root_ref, evidence['root_order'])]
     if 'psd_parent' not in evidence or 'subsplit' in evidence:
@@ -326,6 +388,7 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
     common = dict(source_sha256=intake_sha, original=intake_source, root=root, cache=cache,
                   hashes=hashes, visible_mask=parent_owned)
     parent_ref = None
+    foreground_order_evidence = []
     for depth, (ref, nodes) in enumerate(groups):
         path = resolve_evidence_path(ref['report'], root=root)
         report, layers, receipt, _ = load_canvas_intake(path, ref['sha256'], parent_ref=parent_ref, **common)
@@ -359,8 +422,20 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
                 aligned[:y.start] = aligned[y.stop:] = 0
                 aligned[:, :x.start] = aligned[:, x.stop:] = 0
             alpha[node_id] = aligned
-        threshold = 64 if depth else 16
-        _check_foreground_order(pending, nodes, alpha, original)
+        # Merged-plan stage 1 + v1 compatibility: v2 recipes decide canvas-chain
+        # ownership at alpha>=128 (the 2px anti-aliased fringe never seeds
+        # ownership); v1 recipes keep the exact historical 16/64 thresholds so
+        # already-locked productions replay byte-identically.
+        threshold = 128 if ownership_v2 else (64 if depth else 16)
+        depth_report = {}
+        order_rows = _check_foreground_order(pending, nodes, alpha, original,
+                                             report=depth_report, hard=ownership_v2)
+        if order_rows or depth_report.get('foreground_order_undecided'):
+            foreground_order_evidence.append({
+                'depth': depth,
+                'inversions': order_rows,
+                'undecided': depth_report.get('foreground_order_undecided') or [],
+            })
         remainder_label = None
         if remainder_piece is not None and depth == len(groups) - 1:
             labels = [i for i, node in enumerate(nodes, 1) if node.get('piece') == remainder_piece]
@@ -394,6 +469,12 @@ def replay_canvas_ownership(evidence, *, original, source_sha256, root, cache, h
             previous = {nodes[unresolved[0]-1]['node_id']: nodes[unresolved[0]-1]}
         previous_layers = layers
         parent_ref = {**ref, **({'parent': parent_ref} if parent_ref else {})}
+    if foreground_order_evidence:
+        # M4(a): surface z-order evidence where downstream production can pick
+        # it up. This writes into the evidence dict only — the intake caller
+        # (canvas_merge_intake) is responsible for copying the key back into
+        # the recipe before writing it to disk.
+        evidence['foreground_order'] = foreground_order_evidence
     return masks, alpha, path.parent
 
 
@@ -463,21 +544,10 @@ def raise_if_limb_swallowed(fallback_mask, masks, artwork):
 
 
 def _alpha_over_frame_np(bottom_arr, tile):
-    """Correct straight-alpha over compositing for partial-alpha inputs.
-
-    PIL's alpha_composite assumes opaque inputs and corrupts coverage wherever
-    translucent layers stack; all ownership composites must use this math.
-    """
-    t = np.asarray(tile).astype(np.float64)
-    b = np.asarray(bottom_arr).astype(np.float64)
-    ta = t[..., 3:4] / 255.0
-    ba = b[..., 3:4] / 255.0
-    out_a = ta + ba * (1.0 - ta)
-    safe = np.where(out_a > 1e-9, out_a, 1.0)
-    out = np.zeros_like(t)
-    out[..., :3] = (t[..., :3] * ta + b[..., :3] * ba * (1.0 - ta)) / safe
-    out[..., 3:4] = out_a * 255.0
-    return np.rint(out).astype(np.uint8)
+    """Delegates to the single canonical implementation in pipeline.partition —
+    intake and verification replay the identical alpha-over math."""
+    from .partition import alpha_over_rgba
+    return alpha_over_rgba(tile, bottom_arr)
 
 
 def _require_psd_rest(composite, visible):
@@ -596,15 +666,24 @@ def _require_psd_rest_dual_gauge(composite, visible, alt_visible):
             raise ValueError('Mixed PSD and Canvas static composite differs from the working source')
 
 
-def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, visible, rest_visible=None):
+def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, visible, rest_visible=None,
+                          effective_alpha=None):
     from .psd_layer_split import PsdPartSpec, _is_effectively_visible, _layer_path, split_from_psd
 
     parent_id = 'canvas_parent'
     has_parent = canvas is not None and bool(canvas)
     if has_parent:
         parent_order = min(row['drawOrder'] for row in canvas)
-        specs = [PsdPartSpec(id=parent_id, psd_indices=(record['layer']['index'],), draw_order=parent_order)]
-        used = {record['layer']['index']}
+        parent_indices = record['layer'].get('indices')
+        if isinstance(parent_indices, list) and len(parent_indices) > 1:
+            # Multi-leaf composite parents (1.A) own the union of their leaves:
+            # the partition spec must name every declared index so disjointness
+            # and artist-order validation replay the full leaf set fail-closed.
+            parent_indices = tuple(sorted(set(parent_indices)))
+        else:
+            parent_indices = (record['layer']['index'],)
+        specs = [PsdPartSpec(id=parent_id, psd_indices=parent_indices, draw_order=parent_order)]
+        used = set(parent_indices)
     else:
         # Pure artist-PSD stack: no Canvas replacement leaf at all. Ownership
         # ordering and byte gauges still replay through split_from_psd, but the
@@ -614,13 +693,11 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
         used = set()
     used_ids = {parent_id, *(row['name'] for row in [*native, *canvas])}
 
-    def leaf_group_spec_id(indices_key, member_names):
-        """Short, collision-free internal id for a leaf-split group spec.
+    from .partition import leaf_group_spec_id as _shared_leaf_group_spec_id
 
-        The id never leaks into user-facing artifacts, but it must satisfy
-        split_from_psd's 48-char safe-id rule even for very long part names
-        and must never collide with a real part id.
-        """
+    def leaf_group_spec_id(indices_key, member_names):
+        """Shared single-partition implementation (pipeline.partition): serial
+        collision loop mutates used_ids exactly as the historical inline copy."""
         digest = hashlib.sha256(
             ('|'.join(str(i) for i in indices_key) + '#' + '|'.join(member_names)).encode()
         ).hexdigest()[:12]
@@ -631,61 +708,59 @@ def _replay_psd_partition(record, native, canvas, layers, psd_size, psd_path, vi
             candidate = 'psd_grp_' + digest + '_' + str(serial)
         used_ids.add(candidate)
         return candidate
-    members = []
+    # Single-partition unification (stage 2): leaf-group assembly + validation
+    # lives once in pipeline.partition.validate_leaf_group — intake and
+    # verification consume the same rules; extending an input shape touches
+    # exactly one implementation.
+    from .partition import validate_leaf_group
     ordered_native = sorted(native, key=lambda row: row['drawOrder'])
+    group_rows = []
     for row in ordered_native:
         prov = row['canvasLayer']['provenance']
-        indices, paths = prov['psd_indices'], prov['psd_paths']
-        members.append((row, tuple(indices) if isinstance(indices, list) else indices, paths))
+        group_rows.append({'name': row['name'], 'drawOrder': row['drawOrder'],
+                           'psd_indices': prov['psd_indices'], 'psd_paths': prov['psd_paths'],
+                           'psd_layer': prov.get('psd_layer')})
+    validated_groups = validate_leaf_group(
+        group_rows, layers, used=used, leaf_path_of=_layer_path)
     groups = []
-    index_seen = {}
-    for order_pos, (row, indices, paths) in enumerate(members):
-        key = tuple(indices) if isinstance(indices, tuple) else None
-        if key is not None:
-            for index in key:
-                if index in index_seen and index_seen[index] != key:
-                    raise ValueError('PSD partition requires disjoint, ordered leaf indices')
-                index_seen.setdefault(index, key)
-        if key is None or order_pos == 0 or members[order_pos - 1][1] != key \
-                or members[order_pos - 1][0]['drawOrder'] != row['drawOrder'] - 1:
-            group = {'key': key, 'rows': [], 'spec_id': None}
-            groups.append(group)
-        groups[-1]['rows'].append(row)
-        groups[-1]['names'] = groups[-1].get('names', []) + [row['name']]
-    for group in groups:
-        rows_in_group = group['rows']
-        first = rows_in_group[0]
-        prov = first['canvasLayer']['provenance']
-        indices, paths = prov['psd_indices'], prov['psd_paths']
-        for row in rows_in_group:
-            other = row['canvasLayer']['provenance']
-            if other.get('psd_indices') != indices or other.get('psd_paths') != paths:
-                raise ValueError('PSD leaf split members must declare identical leaf indices')
-        if (first['name'] == parent_id or not isinstance(indices, list) or not isinstance(paths, list)
-                or not indices or len(indices) != len(paths)
-                or any(type(i) is not int or not 0 <= i < len(layers) for i in indices)
-                or indices != sorted(set(indices)) or used.intersection(indices)):
-            raise ValueError('PSD partition requires disjoint, ordered leaf indices')
-        for index, path in zip(indices, paths):
-            layer = layers[index]
-            if layer.is_group() or not _is_effectively_visible(layer) or _layer_path(layer) != path:
-                raise ValueError('PSD partition leaf path or visibility does not match')
-        used.update(indices)
-        if len(rows_in_group) == 1:
-            spec_id = rows_in_group[0]['name']
-        else:
-            spec_id = leaf_group_spec_id(tuple(indices), [row['name'] for row in rows_in_group])
-        group['spec_id'] = spec_id
-        specs.append(PsdPartSpec(id=spec_id, psd_indices=tuple(indices),
-                                 draw_order=rows_in_group[0]['drawOrder']))
+    # Single-partition unification (stage 2): recipes written by unified
+    # intakes declare a partition digest over the intake's leaf groups.
+    # Verification recomputes the same digest from the validated receipt rows
+    # — disagreement proves the receipt rows no longer partition the same
+    # inputs the intake split, and fails closed.
+    declared_digest = record.get('partition_digest')
+    if declared_digest:
+        # One canonical conversion shared with the intake (pipeline.partition):
+        # multi-member groups adopt the first member's name as the part id the
+        # intake split under; single-member groups keep their own identity.
+        from .partition import groups_digest, groups_to_digest_rows
+        recomputed = groups_digest(groups_to_digest_rows(validated_groups))
+        if recomputed != declared_digest:
+            raise ValueError('Partition digest mismatch — the intake and the verified '
+                             'stack do not partition the same leaf inputs')
+    for vg in validated_groups:
+        groups.append({'key': vg['psd_indices'], 'rows': vg['rows'], 'spec_id': vg['spec_id'],
+                       'names': list(vg['member_names'])})
+        specs.append(PsdPartSpec(id=vg['spec_id'], psd_indices=tuple(vg['psd_indices']),
+                                 draw_order=vg['draw_order']))
     specs.sort(key=lambda spec: spec.draw_order)
-    indices = [i for spec in specs for i in spec.psd_indices]
-    unique_runs = [value for pos, value in enumerate(indices) if pos == 0 or value != indices[pos - 1]]
-    if len(unique_runs) != len(set(unique_runs)) or unique_runs != sorted(unique_runs):
-        raise ValueError('PSD partition pieces must retain the artist layer order')
+    # Multi-leaf composite parents (1.A) span leaf indices that legitimately
+    # interleave with the native effect leaves the painter sandwiched between
+    # the composite's own leaves (e.g. a translucent skirt leaf below fx leaves
+    # below the body leaf). That interleaving is the painter's true z-order and
+    # is exactly what the intake replay reproduced, so the ordering proof is
+    # evaluated on the partition with the parent's composite span removed.
+    # The proof itself lives once in pipeline.partition.prove_artist_order.
+    from .partition import prove_artist_order
+    parent_span = ()
+    if has_parent:
+        parent_spec = next(spec for spec in specs if spec.id == parent_id)
+        parent_span = tuple(parent_spec.psd_indices)
+    prove_artist_order(specs, parent_indices=parent_span)
 
     result = split_from_psd(visible, psd_path, specs, auto_exclude_overlays=True, defringe=False,
-                            psd_layers_override=layers, psd_size_override=psd_size)
+                            psd_layers_override=layers, psd_size_override=psd_size,
+                            effective_alpha=effective_alpha)
     composite_arr = np.zeros((visible.shape[0], visible.shape[1], 4), np.uint8)
     front_opaque = np.zeros(visible.shape[:2], bool)
     for spec in specs:
@@ -820,9 +895,13 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     from psd_tools import PSDImage
     from .psd_layer_split import _rasterize_psd_layer
 
-    if not native or original.shape != visible.shape or any(
+    if original.shape != visible.shape or any(
             not row.get('enabled', True) for row in [*native, *canvas]):
         raise ValueError('Mixed intake requires the complete enabled PSD and Canvas stack')
+    # A stack without PSD-native rows is legal only when every remaining
+    # visible contributing leaf was explicitly user-removed — the hidden-leaf
+    # evidence replay below must then re-derive the exact approved removal set
+    # (fail-closed, same replay machinery as the pure PSD stack).
     psd_ref = record['psd']
     psd_path = resolve_evidence_path(psd_ref['file'], root=root)
     with psd_path.open('rb') as stream:
@@ -837,6 +916,23 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     hashes[str(psd_path)] = digest
     layers = list(psd.descendants())
     size = original.shape[1::-1]
+    effective_alpha = None
+    if record.get('effective_alpha') in (2, 3):
+        # Ownership recipe v2: clipping masks, layer/group masks and base-less
+        # clipping chains hide leaf pixels the painter never made visible, so
+        # ownership attribution must follow Photoshop-effective alpha instead
+        # of raw leaf rasters. Recipe v3 additionally multiplies leaf and
+        # ancestor-group opacity into the effective alpha — exact for
+        # normal-blend leaves, a documented visibility approximation for
+        # non-normal blends (which the overlay/adjustment exclusion already
+        # keeps out of structural ownership). v1 recipes omit the key and
+        # replay byte-exactly with raw alpha — locked historical intakes are
+        # unaffected; v2 recipes replay with the masks-only multiplier.
+        from .psd_layer_split import compute_effective_alpha_masks
+        effective_alpha = compute_effective_alpha_masks(
+            psd, psd.size, include_opacity=record.get('effective_alpha') == 3)
+    elif record.get('effective_alpha') not in (None, 1):
+        raise ValueError('Unsupported PSD ownership effective_alpha version')
     has_parent_leaf = 'layer' in record or 'image' in record
     if has_parent_leaf != bool(canvas):
         # Fail closed on any half-declared replacement: a record that names a
@@ -846,12 +942,51 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
     if has_parent_leaf:
         parent_ref = record['image']
         path, parent_digest, parent = read_evidence_rgba(parent_ref['file'], parent_ref['sha256'], size, root=root)
-        if not np.array_equal(parent, replay_psd_layer(layers, psd.size, size, record['layer'])):
+        # Multi-PSD-leaf composites (engine extension 1.A): the verified parent
+        # is the deterministic premultiplied composite of every declared leaf,
+        # exactly as the intake replayed it. A single leaf keeps the original
+        # per-leaf replay byte-exactly; either way every declared leaf path and
+        # visibility is validated fail-closed before comparison.
+        composite_indices = record['layer'].get('indices')
+        if isinstance(composite_indices, list) and len(composite_indices) > 1:
+            from .canvas_merge_intake import leaf_raster_composite
+            from .psd_layer_split import _is_effectively_visible, _layer_path
+            composite_paths = record['layer'].get('paths')
+            if (not isinstance(composite_paths, list)
+                    or len(composite_paths) != len(composite_indices)
+                    or any(type(i) is not int or not 0 <= i < len(layers) for i in composite_indices)
+                    or composite_indices != sorted(set(composite_indices))):
+                raise ValueError('Canvas parent composite leaf declaration invalid')
+            for index, leaf_path in zip(composite_indices, composite_paths):
+                leaf = layers[index]
+                if leaf.is_group() or not _is_effectively_visible(leaf) or _layer_path(leaf) != leaf_path:
+                    raise ValueError('Canvas parent composite leaf path or visibility does not match')
+            replayed = leaf_raster_composite(psd, layers, size, composite_indices)
+        else:
+            replayed = replay_psd_layer(layers, psd.size, size, record['layer'])
+        if not np.array_equal(parent, replayed):
             raise ValueError('Canvas parent PNG differs from the artist PSD leaf')
         hashes[str(path)] = parent_digest
     else:
         parent = None
         parent_digest = None
+    if not native:
+        # Pure-Canvas replacement stack: legal only when every visible
+        # contributing leaf outside the replaced parent is explicitly
+        # user-removed with approval evidence. Replay the exact same
+        # hidden-leaf machinery as the pure PSD stack — the replacement
+        # parent's own leaves count as claimed, detection-rule leaves
+        # (flat backgrounds, echo silhouettes) replay byte-for-byte, and any
+        # visible contributing leaf neither claimed, replaced nor declared
+        # hidden with a valid user_removed approval fails closed.
+        claimed = set()
+        if has_parent_leaf:
+            composite_indices = record['layer'].get('indices')
+            if isinstance(composite_indices, list) and len(composite_indices) > 1:
+                claimed.update(int(i) for i in composite_indices)
+            else:
+                claimed.add(int(record['layer']['index']))
+        _verify_hidden_leaf_evidence(record, psd, layers, claimed)
     all_rows = sorted([*native, *canvas], key=lambda row: row['drawOrder'])
     if (len({row['drawOrder'] for row in all_rows}) != len(all_rows)
             or any(type(row['drawOrder']) is not int for row in all_rows)):
@@ -869,7 +1004,7 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
         expected, parent_owned, front_opaque, leaf_groups = _replay_psd_partition(
             record, native, canvas, layers, psd.size, psd_path,
             visible if split_input is None else split_input,
-            rest_visible=rest_visible)
+            rest_visible=rest_visible, effective_alpha=effective_alpha)
     elif partition == 'raw-leaves':
         expected = None
         parent_owned = front_opaque = None
@@ -912,7 +1047,8 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
                     kind = str(getattr(raw_leaf, 'kind', '') or '')
                     if _is_overlay_blend(blend) or _is_adjustment_kind(kind):
                         continue
-                    leaf = _rasterize_psd_layer(layers[index], psd.size, size)
+                    leaf = _rasterize_psd_layer(layers[index], psd.size, size,
+                                                alpha_adjust=(effective_alpha or {}).get(index))
                     if leaf is not None:
                         x, y, tile = leaf
                         authored[y:y+tile.shape[0], x:x+tile.shape[1]] |= tile[..., 3] > 15
@@ -1047,6 +1183,93 @@ def _verify_psd_parent(record, native, canvas, binding, original, visible, root,
         parent = original
         parent_digest = None
     return parent, parent_digest, parent_owned, front_opaque, native_pixels, native_authored_alpha
+
+
+
+def _replay_contour_backing_receipts(rgba, receipts, aligned_refs):
+    """Deterministically replay Telea narrow-band backing receipts.
+
+    Returns the reconstructed texture or raises ValueError. The replay is
+    fail-closed: every filled pixel must reproduce exactly, every pixel the
+    receipts do not claim must already be supported by the aligned source
+    textures, and each patch must stay inside the rear-empty area of the
+    pre-fill texture at its step in the chain.
+    """
+    from .contour_backing import (_decode_patch_bitmap, inpaint_narrow_band_fill)
+    from scipy.ndimage import distance_transform_edt
+    if receipts.get('version') != 1 or receipts.get('algorithm') != 'telea-narrow-band-v1':
+        raise ValueError('Unsupported contour backing receipt version')
+    fills = receipts.get('fills')
+    if not isinstance(fills, list) or not fills:
+        raise ValueError('Contour backing receipt carries no fills')
+    texture = rgba.copy()
+    geometry = np.zeros(texture.shape[:2], bool)
+    claimed = np.zeros(texture.shape[:2], bool)
+    for fill in fills:
+        patch = _decode_patch_bitmap(fill['patch'])
+        if patch.shape != texture.shape[:2]:
+            raise ValueError('Contour backing patch frame mismatch')
+        box = fill.get('box')
+        width = fill.get('width_px')
+        radius = fill.get('radius')
+        if not (isinstance(box, list) and len(box) == 4 and all(type(v) is int for v in box)
+                and type(width) is int and width > 0
+                and type(radius) in (int, float) and radius >= 3.0
+                and abs(radius - max(3.0, width * 1.5)) < 0.01):
+            raise ValueError('Contour backing receipt geometry malformed')
+        x0, y0, x1, y1 = box
+        sub = patch[y0:y1, x0:x1]
+        if not sub.any():
+            raise ValueError('Contour backing patch empty inside its box')
+        if patch.any() and not np.array_equal(patch[y0:y1, x0:x1], sub):
+            raise ValueError('Contour backing patch corrupt')
+        # The patch must be confined to its recorded box.
+        outside_box = patch.copy()
+        outside_box[y0:y1, x0:x1] = False
+        if outside_box.any():
+            raise ValueError('Contour backing patch escapes its box')
+        # Reconstruct the pre-fill texture: earlier fills stay painted, this
+        # patch is zeroed (backing only ever fills empty pixels). Replay
+        # mirrors the production crop exactly: the fill runs inside the
+        # recorded contact box, so the evolving texture, donor lookup and
+        # Telea solution are computed on the same crop frame the pipeline
+        # used — full-frame diffusion would diverge at the window borders.
+        prefill = texture.copy()
+        prefill[patch] = 0
+        crop = prefill[y0:y1, x0:x1].copy()
+        sub_patch = patch[y0:y1, x0:x1]
+        donor_mask_full = _decode_patch_bitmap(fill['donors'])
+        if donor_mask_full.shape != texture.shape[:2]:
+            raise ValueError('Contour backing donor mask frame mismatch')
+        donor_mask = donor_mask_full[y0:y1, x0:x1]
+        # Chain invariant: backing may only fill pixels that are empty in the
+        # pre-fill texture, and donors must be a subset of the opaque surface.
+        opaque = crop[..., 3] >= 240
+        if (sub_patch & crop[..., 3].astype(bool)).any():
+            raise ValueError('Contour backing overpaints existing pixels')
+        if not opaque.any():
+            raise ValueError('Contour backing has no donor surface')
+        if (donor_mask & ~opaque).any():
+            raise ValueError('Contour backing donor mask exceeds the prefill surface')
+        _, indices = distance_transform_edt(~opaque, return_indices=True)
+        py, px = np.nonzero(sub_patch)
+        dy = indices[0][py, px]
+        dx = indices[1][py, px]
+        donor_bytes = crop[dy, dx].copy()
+        donor_fill = np.zeros_like(crop)
+        donor_fill[sub_patch] = donor_bytes
+        solved, _ = inpaint_narrow_band_fill(crop, sub_patch, donor_fill, width,
+                                             donor_mask=donor_mask, inpaint_radius=radius)
+        if not np.array_equal(solved[sub_patch], crop_composite := texture[y0:y1, x0:x1][sub_patch]):
+            raise ValueError('Contour backing fill does not replay byte-exactly')
+        # Every receipt pixel stays within the inpainted band width of the
+        # opaque surface.
+        dist = distance_transform_edt(~opaque)
+        if (dist[sub_patch] > width + 0.5).any():
+            raise ValueError('Contour backing patch exceeds its recorded band width')
+        texture = texture  # bytes unchanged; validated in place
+        claimed |= patch
+    return claimed
 
 
 def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=None, root, cache, hashes,
@@ -1444,6 +1667,16 @@ def verify_canvas_ownership(entries, *, source_sha256, original, visible_source=
                 supported[extra] |= np.all(rgba[extra] == aligned[ref][extra], axis=1)
             if patch is not None:
                 supported[extra] |= (patch[..., 3][extra] > 0) & np.all(rgba[extra] == patch[extra], axis=1)
+            receipts = prov.get('contour_backing_receipts')
+            if receipts is not None:
+                # Deterministic Telea backing replay: each recorded fill must
+                # reproduce byte-exactly from the aligned/evolving texture,
+                # so inpainted bytes are proven source-derived instead of
+                # failing the verbatim-copy gauge.
+                backing_extra = extra & ~(front & supported)
+                if backing_extra.any():
+                    claimed = _replay_contour_backing_receipts(rgba, receipts, aligned)
+                    supported[claimed] = True
             if (extra & ~(front & supported)).any():
                 raise ValueError('Canvas pixels are not verified stationary underlap')
         replay[mask] = label

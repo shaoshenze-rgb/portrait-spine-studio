@@ -698,6 +698,79 @@ class ZeroCanvasIntegrationTests(unittest.TestCase):
         sha = hashlib.sha256(src_png.read_bytes()).hexdigest()
         return check_material_source_policy(rows, sha, original=original, evidence_root=out_dir)
 
+    def test_end_to_end_anatomy_members_pass_digest_verification(self):
+        """Multi-member anatomy spec: the receipt rows carry consecutive
+        member draw orders sharing one leaf declaration; verification must
+        merge them into one leaf group, recompute the same partition digest
+        the intake declared, and pass. Tampering any member row's leaf
+        indices must fail closed through the digest."""
+        import tempfile, hashlib
+        from src.pipeline.psd_zero_canvas import prepare_zero_canvas
+        with tempfile.TemporaryDirectory(dir=ROOT / '.studio-work') as tmp:
+            directory = Path(tmp)
+            psd_path = self.build_fixture(tmp)
+            # move the fixture psd into the temp directory properly
+            fig_rows = (8, 40)
+            xs = list(range(12, 44))
+            ys = [24 + int(3 * np.sin((x - 12) / 31 * np.pi)) for x in xs]
+            arc = list(zip(xs, ys))
+            top = [(12, 0), (43, 0)] + list(reversed(arc))
+            bottom = arc + [(43, 48), (12, 48)]
+            spec = self.write_spec(tmp, [{'id': 'body', 'psd_indices': [1], 'draw_order': 0,
+                                          'anatomy': {'members': {'torso': [top], 'legs': [bottom]}},
+                                          'polygon_scale': 1.0}])
+            # polygon_scale belongs at the spec root, not per part — rewrite
+            spec.write_text(json.dumps({'version': 1, 'polygon_scale': 1.0, 'parts': [
+                {'id': 'body', 'psd_indices': [1], 'draw_order': 0,
+                 'anatomy': {'members': {'torso': [top], 'legs': [bottom]}}}]}))
+            out = Path(tmp) / 'out'
+            report = prepare_zero_canvas(psd_path, spec, out)
+            rows = json.loads(Path(report['candidate_parts']).read_text())
+            names = [r['name'] for r in rows]
+            self.assertEqual(set(names), {'torso', 'legs'})
+            self.assertEqual(sorted(r['drawOrder'] for r in rows), list(range(len(rows))))
+            # the recipe declares the partition digest
+            recipe = json.loads((out / 'ownership.json').read_text())
+            self.assertTrue(recipe['psd_parent'].get('partition_digest'), 'intake must declare a partition digest')
+            # verification passes — the digest recomputation inside matched
+            policy = self.validate_rows(report['candidate_parts'], out)
+            self.assertTrue(policy['passed'], policy['invalid_layers'])
+            # tampered leaf indices on one member row: fail closed
+            tampered = json.loads(Path(report['candidate_parts']).read_text())
+            for row in tampered:
+                if row['name'] == 'torso':
+                    row['canvasLayer']['provenance']['psd_indices'] = [0]
+            tampered_path = Path(tmp) / 'tampered-parts.json'
+            tampered_path.write_text(json.dumps(tampered))
+            policy_bad = self.validate_rows(tampered_path, out)
+            self.assertFalse(policy_bad['passed'])
+
+    def test_tampered_partition_digest_fails_closed(self):
+        """A recipe carrying a foreign partition digest must be rejected:
+        the recomputed digest over the receipt's validated leaf groups no
+        longer matches the declaration."""
+        import tempfile, hashlib
+        from src.pipeline.psd_zero_canvas import prepare_zero_canvas
+        with tempfile.TemporaryDirectory(dir=ROOT / '.studio-work') as tmp:
+            psd_path = self.build_fixture(tmp)
+            spec = self.write_spec(tmp, [{'id': 'figure', 'psd_indices': [1], 'draw_order': 0}])
+            out = Path(tmp) / 'out'
+            report = prepare_zero_canvas(psd_path, spec, out)
+            recipe_path = out / 'ownership.json'
+            recipe = json.loads(recipe_path.read_text())
+            self.assertTrue(recipe['psd_parent'].get('partition_digest'))
+            recipe['psd_parent']['partition_digest'] = 'f' * 64
+            recipe_path.write_text(json.dumps(recipe))
+            rows = json.loads(Path(report['candidate_parts']).read_text())
+            digest = hashlib.sha256(recipe_path.read_bytes()).hexdigest()
+            for row in rows:
+                row['canvasLayer']['provenance']['ownership'] = dict(
+                    file=str(recipe_path), sha256=digest)
+            tampered = Path(tmp) / 'tampered-parts.json'
+            tampered.write_text(json.dumps(rows))
+            policy = self.validate_rows(tampered, out)
+            self.assertFalse(policy['passed'])
+
     def test_end_to_end_prepare_passes_ownership_verification(self):
         import tempfile
         from src.pipeline.psd_zero_canvas import prepare_zero_canvas

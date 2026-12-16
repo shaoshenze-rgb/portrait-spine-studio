@@ -370,14 +370,18 @@ class AirborneHipPivotTest(unittest.TestCase):
             self.assertLessEqual(pivot_y, 30.5,
                                  'airborne legs pivot must stay in the hip band, got y=%.1f' % pivot_y)
 
-    def test_grounded_pivot_may_snap_near_feet(self):
+    def test_grounded_pivot_also_hinges_at_the_hip(self):
+        # Stage-2 hinge-driven pivots: grounded legs rotate around the hip
+        # junction too, never around the nearest anchor. The leg column starts
+        # at y=8 immediately below the torso block, so the measured hinge sits
+        # at the top of the leg — the anatomically correct rotation center.
         tmp, run = self._workspace('grounded', [(8, 58)])
         with tmp:
             plan = self._run_bind(run)
             legs = next(m for m in plan['modules'] if m['id'] == 'legs')
             pivot_y = legs['pivot'][1] * 64
-            self.assertGreater(pivot_y, 30.5,
-                               'grounded legs keep the nearest-anchor snap, got y=%.1f' % pivot_y)
+            self.assertLessEqual(pivot_y, 12.0,
+                                 'grounded legs pivot must hinge at the hip junction, got y=%.1f' % pivot_y)
 
     def test_airborne_pivot_crosses_mask_gap_to_hip_cluster(self):
         # Legs mask has a hip cluster (y 8..19) and a separate foot cluster

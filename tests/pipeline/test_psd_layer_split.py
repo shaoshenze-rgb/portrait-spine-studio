@@ -180,3 +180,328 @@ class PsdLayerSplitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EffectiveAlphaV2Tests(unittest.TestCase):
+    """Ownership recipe v2: Photoshop-effective alpha (clipping masks, group
+    masks, base-less clipping chains) must gate ownership attribution; v1
+    replay without the dict must stay byte-exact."""
+
+    def _solid(self, h, w, color, box=None):
+        arr = np.zeros((h, w, 4), dtype=np.uint8)
+        if box is None:
+            arr[:] = color
+        else:
+            x0, y0, x1, y1 = box
+            arr[y0:y1, x0:x1] = color
+        return arr
+
+    def test_effective_alpha_excludes_clipped_pixels_from_ownership(self):
+        # Base leaf occupies the full canvas; the clipping leaf on top would
+        # steal ownership of the entire subject with raw alpha. Photoshop shows
+        # the clip content only inside its base silhouette — the effective
+        # multiplier must make the clipped-invisible share fall through to the
+        # leaf underneath (exactly the 27 sword/braid mechanism).
+        h, w = 20, 40
+        base_rgba = self._solid(h, w, [200, 30, 30, 255], box=(0, 0, 40, 20))
+        clip_rgba = self._solid(h, w, [30, 30, 200, 255], box=(0, 0, 40, 20))
+        base = _FakePsdLayer('base', base_rgba)
+        clip = _FakePsdLayer('clip', clip_rgba, clipping=True)
+
+        # visible art: blue where the clip truly shows (x<20), red elsewhere
+        source = np.zeros((h, w, 4), dtype=np.uint8)
+        source[:, :20] = [30, 30, 200, 255]
+        source[:, 20:] = [200, 30, 30, 255]
+        specs = [PsdPartSpec('back', (0,), 0), PsdPartSpec('front', (1,), 1)]
+
+        # v1 replay: the clipping leaf is above and solid everywhere — it owns
+        # even the x>=20 share of the subject (ghost attribution).
+        result_v1 = split_from_psd(source, 'unused.psd', specs, defringe=False,
+                                   psd_layers_override=[base, clip], psd_size_override=(w, h))
+        self.assertTrue((result_v1.ownership['front'][:, 20:]).any(),
+                        'v1 without effective alpha keeps raw clipping ownership')
+
+        # v2 replay: multiplier zero outside the base silhouette — ownership of
+        # x>=20 falls through to the base leaf; x<20 still belongs to the clip.
+        mult = np.zeros((h, w), np.float32)
+        mult[:, :20] = 1.0
+        result_v2 = split_from_psd(source, 'unused.psd', specs, defringe=False,
+                                   psd_layers_override=[base, clip], psd_size_override=(w, h),
+                                   effective_alpha={1: mult})
+        self.assertFalse((result_v2.ownership['front'][:, 20:]).any(),
+                         'clipped-invisible pixels must drop out of ownership')
+        self.assertTrue((result_v2.ownership['back'][:, 20:]).any(),
+                        'freed pixels must fall through to the leaf underneath')
+        self.assertTrue((result_v2.ownership['front'][:, 5:15]).any(),
+                        'clipped-visible pixels keep ownership')
+
+    def test_effective_alpha_wrong_type_rejected(self):
+        h, w = 10, 10
+        leaf = _FakePsdLayer('a', self._solid(h, w, [9, 9, 9, 255]))
+        source = self._solid(h, w, [9, 9, 9, 255])
+        specs = [PsdPartSpec('a', (0,), 0)]
+        with self.assertRaises(ValueError):
+            split_from_psd(source, 'unused.psd', specs, defringe=False,
+                           psd_layers_override=[leaf], psd_size_override=(w, h),
+                           effective_alpha=[0])  # must be dict
+
+    def test_compute_effective_alpha_masks_clipping_chain(self):
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+
+        class FakeGroup:
+            def __init__(self, children):
+                self._children = list(children)
+                self.visible = True
+                self.opacity = 255
+                self.mask = None
+            def is_group(self):
+                return True
+            def __iter__(self):
+                return iter(self._children)
+
+        class FakePsd:
+            def __init__(self, children):
+                self._children = list(children)
+                self.width = 40
+                self.height = 20
+            def __iter__(self):
+                return iter(self._children)
+            def descendants(self):
+                out = []
+                def walk(group):
+                    for layer in group:
+                        out.append(layer)
+                        if layer.is_group():
+                            walk(list(layer))
+                walk(self._children)
+                return out
+
+        h, w = 20, 40
+        base_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        base_rgba[:, :20] = [200, 30, 30, 255]
+        clip_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        clip_rgba[:] = [30, 30, 200, 255]
+        # fake leaves need .mask attribute
+        base = _FakePsdLayer('base', base_rgba)
+        base.mask = None
+        base.opacity = 255
+        clip = _FakePsdLayer('clip', clip_rgba, clipping=True)
+        clip.mask = None
+        clip.opacity = 255
+        group = FakeGroup([base, clip])
+        psd = FakePsd([group])
+
+        mults = compute_effective_alpha_masks(psd, (w, h))
+        # descendants order: group(0), base(1), clip(2)
+        self.assertIn(2, mults)
+        mult = mults[2]
+        self.assertGreater(float(mult[:, 5].mean()), 0.9, 'inside base silhouette multiplier ~1')
+        self.assertLess(float(mult[:, 30].mean()), 0.1, 'outside base silhouette multiplier ~0')
+
+    def test_compute_effective_alpha_masks_baseless_clip_zeroed(self):
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+
+        class FakeGroup:
+            def __init__(self, children):
+                self._children = list(children)
+                self.visible = True
+                self.opacity = 255
+                self.mask = None
+            def is_group(self):
+                return True
+            def __iter__(self):
+                return iter(self._children)
+
+        class FakePsd:
+            def __init__(self, children):
+                self._children = list(children)
+                self.width = 20
+                self.height = 20
+            def __iter__(self):
+                return iter(self._children)
+            def descendants(self):
+                out = []
+                def walk(group):
+                    for layer in group:
+                        out.append(layer)
+                        if layer.is_group():
+                            walk(list(layer))
+                walk(self._children)
+                return out
+
+        rgba = np.zeros((20, 20, 4), dtype=np.uint8)
+        rgba[:] = [50, 50, 50, 255]
+        orphan = _FakePsdLayer('orphan', rgba, clipping=True)
+        orphan.mask = None
+        orphan.opacity = 255
+        psd = FakePsd([FakeGroup([orphan])])
+        mults = compute_effective_alpha_masks(psd, (20, 20))
+        # descendants include groups: index 0 is the group, 1 is the orphan leaf
+        self.assertIn(1, mults)
+        self.assertEqual(float(mults[1].max()), 0.0, 'clipping leaf without a base must be fully invisible')
+
+
+class EffectiveAlphaV3OpacityTests(unittest.TestCase):
+    """Recipe v3: leaf and ancestor-group opacity multiplies into the
+    effective-alpha ownership multiplier. v2 (default) must remain
+    masks-only so locked v2 productions replay byte-exactly."""
+
+    class FakeGroup:
+        def __init__(self, children, opacity=255):
+            self._children = list(children)
+            self.visible = True
+            self.opacity = opacity
+            self.mask = None
+        def is_group(self):
+            return True
+        def __iter__(self):
+            return iter(self._children)
+
+    class FakePsd:
+        def __init__(self, children, w=20, h=20):
+            self._children = list(children)
+            self.width = w
+            self.height = h
+        def __iter__(self):
+            return iter(self._children)
+        def descendants(self):
+            out = []
+            def walk(group):
+                for layer in group:
+                    out.append(layer)
+                    if layer.is_group():
+                        walk(list(layer))
+            walk(self._children)
+            return out
+
+    def _leaf(self, name, opacity=255, shape=(20, 20)):
+        rgba = np.zeros((shape[0], shape[1], 4), dtype=np.uint8)
+        rgba[:] = [80, 80, 200, 255]
+        leaf = _FakePsdLayer(name, rgba)
+        leaf.mask = None
+        leaf.opacity = opacity
+        return leaf
+
+    def test_v3_leaf_opacity_scales_multiplier(self):
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+        leaf = self._leaf('dim', opacity=128)
+        psd = self.FakePsd([self.FakeGroup([leaf])])
+        mults = compute_effective_alpha_masks(psd, (20, 20), include_opacity=True)
+        # descendants: group(0), leaf(1)
+        self.assertIn(1, mults)
+        self.assertAlmostEqual(float(mults[1].mean()), 128 / 255.0, places=3)
+
+    def test_v2_default_ignores_opacity(self):
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+        leaf = self._leaf('dim', opacity=128)
+        psd = self.FakePsd([self.FakeGroup([leaf])])
+        mults = compute_effective_alpha_masks(psd, (20, 20))
+        self.assertNotIn(1, mults, 'v2 masks-only multiplier must ignore opacity')
+
+    def test_v3_ancestor_group_opacity_chain_multiplies(self):
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+        leaf = self._leaf('deep', opacity=255)
+        inner = self.FakeGroup([leaf], opacity=128)
+        outer = self.FakeGroup([inner], opacity=204)
+        psd = self.FakePsd([outer])
+        mults = compute_effective_alpha_masks(psd, (20, 20), include_opacity=True)
+        # descendants: outer(0), inner(1), leaf(2)
+        self.assertIn(2, mults)
+        expected = (128 / 255.0) * (204 / 255.0)
+        self.assertAlmostEqual(float(mults[2].mean()), expected, places=3)
+
+    def test_v3_zero_opacity_leaf_is_fully_invisible(self):
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+        leaf = self._leaf('hidden', opacity=0)
+        psd = self.FakePsd([self.FakeGroup([leaf])])
+        mults = compute_effective_alpha_masks(psd, (20, 20), include_opacity=True)
+        self.assertIn(1, mults)
+        self.assertEqual(float(mults[1].max()), 0.0)
+
+    def test_v3_full_opacity_everywhere_stays_mask_only(self):
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+        leaf = self._leaf('opaque', opacity=255)
+        psd = self.FakePsd([self.FakeGroup([leaf])])
+        mults = compute_effective_alpha_masks(psd, (20, 20), include_opacity=True)
+        self.assertEqual(mults, {}, 'fully opaque chains add no multiplier')
+
+    def test_v3_opacity_combines_with_clipping(self):
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+        h, w = 20, 40
+        base_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        base_rgba[:, :20] = [200, 30, 30, 255]
+        clip_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        clip_rgba[:] = [30, 30, 200, 255]
+        base = _FakePsdLayer('base', base_rgba)
+        base.mask = None
+        base.opacity = 255
+        clip = _FakePsdLayer('clip', clip_rgba, clipping=True)
+        clip.mask = None
+        clip.opacity = 128
+        psd = self.FakePsd([self.FakeGroup([base, clip])], w=w, h=h)
+        mults = compute_effective_alpha_masks(psd, (w, h), include_opacity=True)
+        self.assertIn(2, mults)
+        mult = mults[2]
+        inside = float(mult[:, 5].mean())
+        outside = float(mult[:, 30].mean())
+        self.assertAlmostEqual(inside, 128 / 255.0, places=3,
+                               msg='clip multiplier inside base ~ opacity only')
+        self.assertLess(outside, 0.1, 'outside base silhouette stays invisible')
+
+    def test_v3_opacity_multiplier_moves_ownership_to_underlying_part(self):
+        """End-to-end ownership effect: a normal-blend leaf dimmed below the
+        solid cutoff by its opacity chain must not steal ownership from the
+        opaque part underneath it — exactly what the painter shows."""
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+        h, w = 20, 20
+        bottom_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        bottom_rgba[:] = [40, 40, 40, 255]
+        top_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        top_rgba[:] = [200, 60, 60, 255]
+        bottom = _FakePsdLayer('bottom', bottom_rgba)
+        bottom.mask = None
+        bottom.opacity = 255
+        top = _FakePsdLayer('top', top_rgba)
+        top.mask = None
+        top.opacity = 76  # 76/255 * 255 ≈ 76 effective alpha — below the 96 cutoff
+        group = self.FakeGroup([bottom, top])
+        psd = self.FakePsd([group], w=w, h=h)
+        mults = compute_effective_alpha_masks(psd, (w, h), include_opacity=True)
+        # descendants: group(0), bottom(1), top(2)
+        self.assertIn(2, mults)
+        source = np.zeros((h, w, 4), dtype=np.uint8)
+        source[:] = [90, 90, 90, 255]
+        # split_from_psd receives the raw leaf list (no groups), so leaf
+        # indices here are 0/1 in leaf-list order while the multiplier dict
+        # keys follow the leaf-list positions too.
+        leaf_list = [psd.descendants()[1], psd.descendants()[2]]
+        keyed_mults = {1: mults[2]}  # top leaf: leaf-list index 1
+        specs = [PsdPartSpec('part_bottom', (0,), 0), PsdPartSpec('part_top', (1,), 1)]
+        result = split_from_psd(source, 'unused.psd', specs, defringe=False,
+                                psd_layers_override=leaf_list,
+                                psd_size_override=(w, h), effective_alpha=keyed_mults)
+        idx = {name: i for i, name in enumerate(('part_bottom', 'part_top'))}
+        own_bottom = result.ownership['part_bottom']
+        own_top = result.ownership['part_top']
+        self.assertTrue(bool(own_bottom[10, 10]),
+                        'dimmed leaf must not steal the overlapping pixel from the part below')
+        self.assertFalse(bool(own_top[10, 10]))
+        # Without the multiplier the dimmed top leaf would claim the overlap.
+        result_raw = split_from_psd(source, 'unused.psd', specs, defringe=False,
+                                    psd_layers_override=leaf_list,
+                                    psd_size_override=(w, h))
+        self.assertTrue(bool(result_raw.ownership['part_top'][10, 10]),
+                        'control: raw alpha claims the overlap for the top part')
+
+    def test_v1_v2_compat_opacity_never_leaks_into_legacy_replays(self):
+        """Compatibility pin: a recipe replayed at v2 (masks-only, default
+        include_opacity=False) must produce byte-identical multipliers
+        regardless of leaf opacity — locked v2 productions (27/25) never
+        turn red because a painter happened to dim a shadow layer."""
+        from src.pipeline.psd_layer_split import compute_effective_alpha_masks
+        leaf = self._leaf('dim', opacity=100)
+        psd = self.FakePsd([self.FakeGroup([leaf], opacity=140)])
+        replay1 = compute_effective_alpha_masks(psd, (20, 20))
+        replay2 = compute_effective_alpha_masks(psd, (20, 20), include_opacity=False)
+        self.assertEqual(replay1, {})
+        self.assertEqual(replay2, {})
