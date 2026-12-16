@@ -454,27 +454,51 @@ def _location(detail, **extra):
     return row
 
 
+HARD_GATE_LABELS = {
+    'H1_rest_fidelity': '静帧重组保留原画',
+    'H2_ownership_purity': '归属纯度',
+    'H3_backing_integrity': '补底合法',
+    'H4_motion_integrity': '运动成立',
+    'H5_export_contract': '导出合同',
+}
+
+
+def export_gate_verdict(diagnostics: dict, *, canvas_size=None, joint_report=None) -> dict:
+    """Canonical export hard-gate verdict — the single computation point shared
+    by sign-off rechecks, locks and export. Red lights come ONLY from the H1-H5
+    hard gates in gates.contract; everything the merged stage-1 plan demoted to
+    L2 (motion floor amplitude, visible holes, backing width overruns, exposure
+    pressure, soft-island coherence, unmeasured joints) can only ever be a
+    yellow disclosure, never a block. Machine gate failures the old six-gate
+    format expressed (no_gaps/deformation/independent-motion) are subsumed by
+    H4; the human-visual gates (effect cuts, one-object-per-part judgement)
+    belong to final human review and are L2 by contract."""
+    from src.gates.contract import evaluate
+    return evaluate(diagnostics or {}, joint_report=joint_report, canvas_size=canvas_size)
+
+
 def hard_check_failures(diagnostics: dict) -> list:
-    strict = _strict_review_policy(diagnostics)
-    gates = diagnostics.get('general_rig_gates')
-    if strict and (not isinstance(gates, dict) or any(key not in gates for key in _GENERAL_GATES)):
-        return [{
-            'gate': 'general_rig_gates',
-            'label': '六项硬门槛不完整',
-            'locations': [_location('合同未能重算完整六门')],
-        }]
-    if not isinstance(gates, dict):
-        gates = diagnostics.get('review_gates') if isinstance(diagnostics.get('review_gates'), dict) else {}
+    """Hard blocks for sign-off, lock and export: exactly the canonical H1-H5
+    red lights. L2 items never appear here — they are disclosed in the export
+    package instead of silently dropped or falsely blocking."""
+    verdict = export_gate_verdict(diagnostics)
     failures = []
-    for key, value in gates.items():
-        if value is not False:
+    for key, row in (verdict.get('hard') or {}).items():
+        if row.get('pass') is not False:
             continue
         failures.append({
             'gate': key,
-            'label': GATE_LABELS.get(key, key),
+            'label': HARD_GATE_LABELS.get(key, key),
             'locations': _locations(diagnostics, key)[:4],
         })
     return failures
+
+
+def export_disclosures(diagnostics: dict, *, canvas_size=None) -> list:
+    """The canonical L2 disclosure list: every yellow item the export package
+    must carry into media.json so nothing is silently dropped."""
+    verdict = export_gate_verdict(diagnostics, canvas_size=canvas_size)
+    return [dict(row) for row in (verdict.get('warn') or [])]
 
 
 def format_hard_check_failure(failures: list) -> str:
@@ -499,6 +523,30 @@ def _locations(diagnostics: dict, gate: str) -> list:
     dynamic = diagnostics.get('dynamic_checks') or {}
     cleanup = diagnostics.get('cleanup') or {}
     rows = []
+    # Canonical H1-H5 gates share the location evidence of their legacy parts.
+    canonical = {'H1_rest_fidelity': 'original_rest', 'H4_motion_integrity': 'no_deformation',
+                 'H5_export_contract': 'original_rest', 'H2_ownership_purity': 'one_object_per_part',
+                 'H3_backing_integrity': 'original_rest'}
+    if gate in canonical:
+        gate = canonical[gate]
+        if gate == 'no_deformation':
+            rows = []
+            where = dynamic.get('rigid_max_singular_where') or {}
+            dev = dynamic.get('rigid_max_singular_deviation')
+            if dev is not None and dev >= 1e-5:
+                rows.append(_location(f"刚体形变 {dev}", part=where.get('part'),
+                                      time=where.get('time'), bbox=where.get('bbox')))
+            floor = diagnostics.get('motion_floor') or {}
+            groups = floor.get('independent_motion_groups') or {}
+            if type(groups.get('review_moving_count')) is int and groups['review_moving_count'] < 2:
+                rows.append(_location('独立运动组不足 2 组', detail_status=floor.get('status')))
+            seam = diagnostics.get('loop_seam_max_diff')
+            if isinstance(seam, (int, float)) and seam > 2:
+                rows.append(_location(f'循环首尾差 {seam}'))
+            gap = dynamic.get('new_gap') or {}
+            if (gap.get('area_px') or 0) and not rows:
+                rows.append(_location(f"新裂缝 {gap['area_px']} px", time=gap.get('time'), bbox=gap.get('bbox')))
+            return rows or [_location('运动完整性未达标')]
     if gate == 'no_gaps':
         gap = dynamic.get('new_gap') or {}
         if gap.get('area_px'):
@@ -730,6 +778,14 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
         apply_gate_contract(report, refreshed)
         contract = report.get('moduleContract') if isinstance(report.get('moduleContract'), dict) else {}
         if not had_floor and contract.get('generalRig') is not True and not refreshed.get('review_policy'):
+            # Non-general rigs drop the amplitude floor (motion_floor is an L2
+            # general-rig concept), but H4.1 still needs the measured motion
+            # grouping: a rig that animates nothing can never sign off as green.
+            # Preserve the grouping measurement at a floor-independent key.
+            groups = ((refreshed.get('motion_floor') or {}).get('independent_motion_groups')
+                      or (diagnostics.get('independent_motion_groups') if isinstance(diagnostics.get('independent_motion_groups'), dict) else None))
+            if isinstance(groups, dict):
+                refreshed['independent_motion_groups'] = groups
             refreshed.pop('motion_floor', None)
         if _remeasure_hard_gates_pass(refreshed):
             # Every machine-verifiable hard gate passed: republish this

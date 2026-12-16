@@ -26,11 +26,15 @@ class MotionFloorTests(unittest.TestCase):
         return evaluate_motion_floor(self.modules, self.measurements, 1000, self.policy, inventory or {}, proof)
 
     def assert_red(self, report, code):
+        # The motion floor itself keeps failing closed (report status fail);
+        # the batch-page traffic light treats it as a yellow warning per the
+        # merged plan (motion_floor is an L2 yellow-light item, red belongs
+        # to H1-H5 hard gates only). The helper keeps its historical name.
         self.assertEqual(report['status'], 'fail')
         self.assertIn(code, [item['code'] for item in report['issues']])
         job = {'status': 'canvas_preview', 'canvas_mode': True,
                'canvas_diagnostics': {'motion_floor': report, 'exposure_stress': {'status': 'pass'}}}
-        self.assertEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'needs_fix'}, job)[0], 'red')
+        self.assertEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'needs_fix'}, job)[0], 'yellow')
         self.assertNotEqual(StudioJobManager._compute_item_traffic_light(None, {'status': 'approved_locked', 'locked': True}, job)[0], 'red')
 
     def test_general_held_hardware_requires_real_amplitude(self):

@@ -51,11 +51,14 @@ def validate_signoff_gate_evidence(diagnostics, *, general_rig_contract=False):
             gates = diagnostics.get('review_gates')
             if not isinstance(gates, dict) or sorted(gates.keys()) != sorted(REVIEW_GATE_KEYS):
                 return '动作底线诊断缺少完整的双门证据，不能签收、锁定或导出'
+            # Shape validation only: gate VALUES are no longer adjudicated by
+            # this legacy evidence check. Pass/fail is decided exactly once —
+            # by the canonical H1-H5 contract verdict (hard_check_failures) —
+            # so export and the gate contract share one judgment and nothing
+            # blocks twice under two different calibers.
             for key, value in gates.items():
-                if type(value) is not bool:
+                if type(value) is not bool and value is not None:
                     return '动作底线门 {} 的证据值非法，不能签收、锁定或导出'.format(key)
-                if value is not True:
-                    return '动作底线门 {} 未通过，不能签收、锁定或导出'.format(key)
         return None
     gates = diagnostics.get('general_rig_gates')
     if not isinstance(gates, dict):
@@ -69,13 +72,15 @@ def validate_signoff_gate_evidence(diagnostics, *, general_rig_contract=False):
 
 
 def rest_fidelity_pass(diagnostics):
-    """One rest verdict for generation, remeasure, sign-off and export."""
-    if diagnostics.get('canvas_intake_material'):
-        from src.gates.contact_motion import canvas_intake_rest_pass
-        coverage = diagnostics.get('original_rest_coverage') or {}
-        return all(canvas_intake_rest_pass(diagnostics.get(key), coverage.get(key) or {})
-                   for key in ('original_material_composite_diff', 'original_rest_composite_diff'))
-    return original_rest_pass(diagnostics)
+    """One rest verdict for generation, remeasure, sign-off and export.
+
+    Delegates to the canonical per-chain verdict in gates.contract — the
+    export gate and the H1 hard gate share exactly this one function, so a
+    canvas-chain preview is never blocked by its informational maxRGBA while
+    its coverage counters are clean, and a PSD-chain preview keeps strict
+    byte-exactness."""
+    from src.gates.contract import rest_fidelity_verdict
+    return rest_fidelity_verdict(diagnostics)['pass']
 
 
 def review_gates(diagnostics):

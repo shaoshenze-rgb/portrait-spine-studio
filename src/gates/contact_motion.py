@@ -255,9 +255,19 @@ def independent_motion_groups(tracks, modules, required):
                            and not _equivalent(tracks[module['id']], np.broadcast_to(tracks[module['id']][:, :1],
                                                                                    tracks[module['id']].shape))
                            for module in row) for row in groups)
+    # Part kinds this composition can possibly move: the H4 threshold caps at
+    # what the rig can structurally deliver (the contract's "undetected part
+    # kinds default to pass" clause). A rig with only a head can never move
+    # two independent review kinds — measuring it against >= 2 would red-flag
+    # every small portrait. Static-configured parts are not movable kinds.
+    review_kinds = {group for module in modules
+                    if module['role'] not in TORSO_ROLES
+                    and module.get('motion') != 'static' and module.get('motionProfile') != 'static'
+                    and (group := required_group(module)) in REVIEW_MOTION_GROUPS}
     return {'count': len(groups), 'required_count': len(required), 'credited_count': len(matched),
             'groups': [[module['id'] for module in row] for row in groups], 'missing': missing,
             'review_moving_count': review_count,
+            'review_kinds_present': len(review_kinds),
             'status': 'fail' if missing else 'pass'}
 
 

@@ -130,6 +130,17 @@ class TestCompleteModuleFlow(unittest.TestCase):
         self.assertTrue(any(n.endswith('.zip') for n in names))
         self.assertTrue(any(n.endswith('.html') for n in names))
 
+    def test_motion_floor_scope_never_blocks_legacy_visual_signoff(self):
+        # Merged stage-1 contract: motion_floor amplitude is canonical L2 —
+        # floor scoping controls measurement and disclosure only. The legacy
+        # non-canvas visual sign-off path must not be hard-blocked for
+        # floor-scoped jobs either.
+        job = self.generate()
+        with patch.object(self.manager, '_motion_floor_required', return_value=True):
+            approved = self.manager.review_job(job['job_id'], self.decision(job))
+        self.assertEqual(approved['status'], 'ready')
+        self.assertTrue(approved['quality']['overall']['exportAllowed'])
+
     def test_module_comparison_links_require_current_source_and_contract(self):
         job = self.prepare()
         bound = self.manager.apply_analysis_job(job['job_id'], {'job_id': job['job_id'], 'analysis': self.plan})

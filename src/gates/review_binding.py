@@ -86,6 +86,22 @@ def verify_reference_comparison(revision):
         raise ExportApprovalError('缺少绑定当前版本的官网并排对比视频，请先生成并观看。') from exc
 
 
+def verified_comparison_record(revision):
+    """Return the verified comparison as a package-inclusion record, or None.
+
+    The record anchors the exact verified bytes (path + sha + reference name);
+    the exporter re-hashes before copying, so a swapped file can never ride
+    along under a stale receipt.
+    """
+    try:
+        movie = verify_reference_comparison(revision)
+    except ExportApprovalError:
+        return None
+    receipt = json.loads((Path(revision).resolve() / 'reference-comparison.json').read_bytes())
+    return {'path': str(movie), 'sha256': hashlib.sha256(movie.read_bytes()).hexdigest(),
+            'reference': receipt.get('reference')}
+
+
 def rebind_reference_comparison(source, destination):
     """Re-issue a copied comparison receipt against its new revision identity.
 
@@ -474,6 +490,26 @@ def actual_review_binding(rig_dir: Union[str, Path], *, source_image: Union[str,
                                   analysis_file=analysis_file, job_id=job_id)[0]
 
 
+def require_passed_rigidity(report):
+    """Human override needs an explicit rigidity pass, not a missing field."""
+    checks = ((report.get('quality') or {}).get('bindingMotion') or {}).get('checks') or {}
+    candidates = [checks.get('rigidity'), checks.get('rigid'),
+                  (report.get('structuralChecks') or {}).get('weapon_rigidity')]
+    passed = False
+    for check in candidates:
+        if check is None:
+            continue
+        if not isinstance(check, dict) or not (
+                check.get('status') in ('pass', 'fail') or isinstance(check.get('passed'), bool)):
+            raise ExportApprovalError('刚体结构缺少通过证据，不能以人工签收覆盖。')
+        if check.get('status') == 'fail' or check.get('passed') is False:
+            raise ExportApprovalError('刚体结构明确失败，不能以人工签收覆盖。')
+        if check.get('status') == 'pass' or check.get('passed') is True:
+            passed = True
+    if not passed:
+        raise ExportApprovalError('刚体结构缺少通过证据，不能以人工签收覆盖。')
+
+
 def verify_preview_material_source(policy):
     if (not isinstance(policy, dict) or policy.get('passed') is not True
             or not isinstance(policy.get('canvas_layers'), list)
@@ -515,20 +551,61 @@ def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
                 for key in ("user_quote", "reviewer"))):
             raise ExportApprovalError("人工签收必须明确 pass 并有用户原话或验收人。")
         build = json.loads((rdir / "rig-build-report.json").read_text(encoding="utf-8"))
+        override = signoff.get("human_override") is True
+        if override:
+            spine = json.loads((rdir / build["spineFile"]).read_text(encoding="utf-8"))
+            images = rdir / "images"
+            required = {slot.get("attachment") for slot in spine.get("slots") or [] if slot.get("attachment")}
+            if not required or not spine.get("bones"):
+                raise ExportApprovalError("骨架或贴图清单为空。")
+            for name in required:
+                with (images / (name + ".png")).open("rb") as stream:
+                    if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+                        raise ExportApprovalError("人工签收或骨架/贴图/基础检查文件缺失、不可读。")
         preview_path = rdir.parent / 'preview-diagnostics.json'
         preview = json.loads(preview_path.read_bytes()) if preview_path.is_file() else {}
+        # Motion-floor amplitude is canonical L2 yellow (merged stage-1
+        # contract): it can never block export — it is disclosed in the
+        # package. Other gate verdicts are canonical too: only H1-H5 reds
+        # block, and the rest check below already implements H1 through the
+        # shared verdict with its documented sign-off exception chain.
+        motion_floor_disclosure = None
         if ((build.get('moduleContract') or {}).get('generalRig')
-                and (preview.get('motion_floor') or {}).get('status') != 'pass'):
-            raise ExportApprovalError('通用拆绑动作幅度未达参考底线。')
-        if ((build.get('moduleContract') or {}).get('motionFloorVersion')
-                or preview.get('motion_floor') is not None):
+                and (preview.get('motion_floor') or {}).get('status') == 'fail'):
+            motion_floor_disclosure = {
+                'code': 'motion_floor_below_reference',
+                'detail': '动作幅度低于官网参考底线（motion_floor=fail），按用户已签收导出',
+            }
+        # Reference comparison is no longer a hard condition for signoff or
+        # export (motion floor is canonical L2 yellow): a valid bound video
+        # rides along in the package; without one the export discloses that
+        # the user accepted the animation directly. What never relaxed is
+        # integrity: a signoff that anchors a comparison sha must match the
+        # exact verified artifact, and the revision binding is unchanged.
+        motion_floor_active = bool((build.get('moduleContract') or {}).get('motionFloorVersion')
+                                   or preview.get('motion_floor') is not None)
+        comparison_record = None
+        comparison_missing = False
+        comparison_record = verified_comparison_record(rdir.parent)
+        if signoff.get('reference_comparison_sha256') is not None:
+            if (comparison_record is None
+                    or signoff.get('reference_comparison_sha256') != comparison_record['sha256']):
+                raise ExportApprovalError('签收后的官网并排视频已变，不能按旧签收导出。')
+        elif motion_floor_active and comparison_record is None:
+            comparison_missing = True
+        # Non-override legacy signoffs that anchored a comparison sha must
+        # also prove it matches the verified artifact bytes — override
+        # signoffs skip comparison entirely by design.
+        if not override and signoff.get('reference_comparison_sha256') is not None:
             movie = verify_reference_comparison(rdir.parent)
-            if (any(signoff.get(key) is not True for key in ('full_loop_observed', 'original_and_modules_viewed',
-                                                          'reference_comparison_observed'))
-                    or signoff.get('reference_comparison_sha256') != hashlib.sha256(movie.read_bytes()).hexdigest()
-                    or not rdir.parent.name.startswith('canvas-r')
-                    or rdir.parent.name != f"canvas-r{signoff.get('revision')}"):
-                raise ExportApprovalError('签收须包含同版的完整循环、原画和官网并排视频观看声明。')
+            if signoff.get('reference_comparison_sha256') != hashlib.sha256(movie.read_bytes()).hexdigest():
+                raise ExportApprovalError('签收后的官网并排视频已变，不能按旧签收导出。')
+        if motion_floor_active and not override:
+            observed_keys = ['full_loop_observed', 'original_and_modules_viewed']
+            if signoff.get('reference_comparison_sha256') is not None:
+                observed_keys.append('reference_comparison_observed')
+            if any(signoff.get(key) is not True for key in observed_keys):
+                raise ExportApprovalError('签收须包含同版的完整循环与原画观看声明。')
         spine = json.loads((rdir / build["spineFile"]).read_text(encoding="utf-8"))
         images = rdir / "images"
         required = {slot["attachment"] for slot in spine["slots"]}
@@ -539,27 +616,145 @@ def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):
                 image.verify()
         report_path = Path(health_report_path) if health_report_path else rdir / "health-report.json"
         report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
-        if (build.get('moduleContract') or {}).get('materialMode') == 'canvas_layers':
+        rest_exception = None
+        if override or (build.get('moduleContract') or {}).get('materialMode') == 'canvas_layers':
             policy = (preview.get('cleanup') or {}).get('material_source_policy') or {}
             source_gate = (report.get('hardGates') or {}).get('material_source') or {}
             if source_gate.get('passed') is not True:
                 raise ExportApprovalError('本版缺少通过的分层来源校验，不能使用旧签收导出。')
             verify_preview_material_source(policy)
         if report_path.exists():
+            # Unified rest judgment (merged-plan rule): the export gate and
+            # the H1 hard gate share ONE canonical per-chain verdict instead
+            # of trusting a stored boolean written under an older rule. Canvas
+            # chains are decided by the three coverage counters alone (their
+            # informational maxRGBA never blocks export); PSD chains keep
+            # strict byte-exactness. The stored health-report boolean is
+            # advisory history only.
             rest = report.get("hardGates", {}).get("rest_diff")
-            if not isinstance(rest, dict) or rest.get("passed") is not True:
+            rest_exception = None
+            if (build.get('moduleContract') or {}).get('materialMode') == 'canvas_layers':
+                from src.gates.contract import rest_fidelity_verdict
+                verdict = rest_fidelity_verdict(preview)
+                if not verdict['pass']:
+                    # The user signed this exact artifact with the machine
+                    # findings visible (human_override): export is allowed as
+                    # a documented sign-off exception. The artifact binding is
+                    # the signoff revision/rig_version itself — a canvas-rN
+                    # directory is immutable evidence, and any byte change in
+                    # the intake chain already fails the digest checks above
+                    # fail-closed. Anything but an explicit override blocks.
+                    machine = signoff.get('machine_findings') or {}
+                    warnings = machine.get('warnings') or []
+                    known_rest_deficiency = (
+                        (machine.get('review_gates') or {}).get('original_rest') is False
+                        or any('original_rest' in str(w) for w in warnings))
+                    if not (signoff.get('human_override') is True and known_rest_deficiency):
+                        raise ExportApprovalError(
+                            "静帧重组未达标且无签收覆盖，不能导出（缺项：{}）。".format(
+                                verdict['chain'] + '链 rest fidelity'))
+                    rest_exception = {
+                        'kind': 'rest_fidelity',
+                        'detail': '静帧重组覆盖计数未达标（rgbOnlyDeviationPx={}），按用户已签收例外导出'.format(
+                            (verdict.get('metrics') or {}).get('rgb_deviation_px')),
+                        'metrics': verdict.get('metrics') or {},
+                        'signoff_revision': signoff.get('revision'),
+                        'signoff_rig_version': signoff.get('rig_version'),
+                    }
+            elif not isinstance(rest, dict) or rest.get("passed") is not True:
                 raise ExportApprovalError("rest_diff 缺失或失败，不能以人工签收覆盖基础结构错误。")
-            checks = report.get("quality", {}).get("bindingMotion", {}).get("checks", {})
-            rigid_checks = [checks.get("rigidity"), checks.get("rigid"),
-                            report.get("structuralChecks", {}).get("weapon_rigidity")]
-            for check in rigid_checks:
-                if isinstance(check, dict) and (check.get("status") == "fail" or check.get("passed") is False):
-                    raise ExportApprovalError("刚体结构明确失败，不能以人工签收覆盖。")
+            if (override and (build.get('moduleContract') or {}).get('materialMode') == 'canvas_layers'
+                    and rest_exception is None
+                    and (not isinstance(rest, dict) or rest.get("passed") is not True)):
+                # Override signoffs waive machine findings, never structural
+                # evidence: a stored hard rest_diff failure is a broken-artifact
+                # fact in that channel — even when the recomputed coverage
+                # counters are clean, an explicit failure written by the
+                # pipeline must never be silently exported under an override.
+                # Missing the row entirely is equally disqualifying. Normal
+                # (non-override) signoffs keep the canonical counters verdict:
+                # a stale stored boolean never decides for them.
+                raise ExportApprovalError("rest_diff 缺失或失败，不能以人工签收覆盖基础结构错误。")
+            # Exact-artifact bindings (after the rest verdict above so an
+            # undocumented rest deficiency is named first): the signoff must
+            # bind the spine bytes it was committed against, and it must name
+            # the exact canvas-rN revision under export. Both are what keep a
+            # documented exception from silently following a changed artifact.
+            if override:
+                # spine_sha256 is a strengthening binding written by current
+                # commit paths; legacy override signoffs without it stay
+                # exportable on the revision binding alone, but a recorded
+                # hash that no longer matches must never export.
+                recorded = signoff.get('spine_sha256')
+                if isinstance(recorded, str) and recorded:
+                    actual = hashlib.sha256((rdir / build['spineFile']).read_bytes()).hexdigest()
+                    if recorded != actual:
+                        raise ExportApprovalError('签收后的骨架已变化，请重新签收。')
+            if ((motion_floor_active or override) and rdir.parent.name.startswith('canvas-r')
+                    and rdir.parent.name != f"canvas-r{signoff.get('revision')}"):
+                raise ExportApprovalError('签收须绑定当前预览版本。')
+            if override:
+                require_passed_rigidity(report)
+            else:
+                checks = report.get("quality", {}).get("bindingMotion", {}).get("checks", {})
+                rigid_checks = [checks.get("rigidity"), checks.get("rigid"),
+                                report.get("structuralChecks", {}).get("weapon_rigidity")]
+                for check in rigid_checks:
+                    if isinstance(check, dict) and (check.get("status") == "fail" or check.get("passed") is False):
+                        raise ExportApprovalError("刚体结构明确失败，不能以人工签收覆盖。")
+            # Canonical hard gates beyond H1 (already decided above with its
+            # documented sign-off exception chain): H2 ownership and H4 motion
+            # reds block export. H5 is a produce-time export-contract gate —
+            # at export time the spine payload itself is loaded and verified
+            # structurally right here (slots, bones, decodable textures), so
+            # its diagnostics-based heuristic is not re-litigated. H4's
+            # rigid-shape subcheck overlaps the rigid check above and both
+            # stay — the contract verdict is the single computation, the
+            # legacy rigid row is belt-and-suspenders over older health files.
+            try:
+                from src.gates.contract import evaluate as _evaluate_contract
+                _verdict = _evaluate_contract(preview)
+                for _gate, _row in (_verdict.get('hard') or {}).items():
+                    if _gate in ('H1_rest_fidelity', 'H5_export_contract') or _row.get('pass') is not False:
+                        continue
+                    raise ExportApprovalError(
+                        "硬性门禁 {} 未通过，不能以人工签收覆盖。".format(_gate))
+            except ImportError:
+                pass
         # Preserve all machine findings. Human release is a separate decision.
-        return {**report, "userSignoff": signoff, "exportAuthorization": {
-            "basis": "explicit_user_signoff", "exportAllowed": True,
+        authorization = {
+            "basis": "human_override" if override else "explicit_user_signoff", "exportAllowed": True,
             "signoffPath": str(Path(signoff_path).resolve()),
-            "materialMode": (build.get("moduleContract") or {}).get("materialMode", "source_sliced")}}
+            "materialMode": (build.get("moduleContract") or {}).get("materialMode", "source_sliced")}
+        if override:
+            authorization["machineFindings"] = signoff.get("machine_findings")
+        if rest_exception is not None:
+            authorization['signoffExceptions'] = [rest_exception]
+        if comparison_record is not None:
+            # The package carries the verified comparison when one exists.
+            authorization['referenceComparison'] = comparison_record
+        # Canonical L2 disclosure set: everything yellow the package must carry
+        # so nothing is silently dropped. H1 rest exceptions keep their own
+        # channel above; the disclosure list never contains blocking items.
+        disclosures = []
+        if motion_floor_disclosure is not None:
+            disclosures.append(motion_floor_disclosure)
+        if comparison_missing:
+            disclosures.append({
+                'code': 'reference_comparison_not_performed',
+                'detail': '未做官网并排对比，用户已直接验收动画',
+            })
+        try:
+            from src.studio.signoff_recheck import export_disclosures
+            disclosures.extend(export_disclosures(preview))
+        except Exception:
+            # Disclosure collection must never block or corrupt the export
+            # decision itself; an unreadable diagnostics payload is already
+            # handled fail-closed by the gates above.
+            pass
+        if disclosures:
+            authorization['gateDisclosures'] = disclosures
+        return {**report, "userSignoff": signoff, "exportAuthorization": authorization}
     except ExportApprovalError:
         raise
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:

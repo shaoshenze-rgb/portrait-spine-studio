@@ -69,7 +69,9 @@
       "foreground_sha256": "3d4ebc2463c74c03a13ff274475092588621e2ddfd56832e759c5a3f0c84db07"
     },
     "25": {
-      "foreground_sha256": "6077006c593cee84e2881382fbb27d6bc51579ceaddfc4cafe7e0c62ebf6ad6c"
+      "foreground_sha256": "e42b41d279511755e83997d939f6013979c15295bbd17ab4503d4720a6e9aa43",
+      "replaced_sha256": "6077006c593cee84e2881382fbb27d6bc51579ceaddfc4cafe7e0c62ebf6ad6c",
+      "reason": "user_removed fx_bits 装饰碎片 叶7,8,11（散碎拷贝已烘进融合叶6，叠印致裙摆双影；lead 2026-12-14 传达用户批准方案A剔除重出）"
     }
   }
 }

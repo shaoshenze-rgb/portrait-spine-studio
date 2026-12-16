@@ -44,7 +44,7 @@
 
 # Portrait Spine Studio
 
-将立绘制作成 8 秒 Spine 待机动画：保留 PSD 原层，本机按真实边缘细拆，经动作和接缝检查后，在 Studio 预览并等待人工审核。
+将立绘制作成 8 秒 Spine 待机动画：优先保留 PSD 原层，合成图经授权用画布 AI 拆层，经动作和接缝检查后，在 Studio 预览并等待人工审核。
 
 Cindy 对话负责看图和规划图层；本机工具负责分层、净化、骨架、渲染与获批后的导出。不是全自动语义拆分服务。仓库附有[项目流程](.agents/skills/portrait-spine-idle/SKILL.md)。
 
@@ -74,7 +74,7 @@ python3 scripts/canvas_to_spine.py --parts-dir <parts目录> --plan <plan.json> 
 
 ## 已验证与交付
 
-逐星暗影第 2 版、爆破新星完整手臂且无火焰残丝版均已获用户视觉签收并导出四件套（Spine 4.2 ZIP、深浅底 30fps MP4、单文件 HTML）。时空幻象（遮挡武器 + 站立 `grounded` 双足锚链）已打通作品库读取、单次 Canvas 三层粗拆、17 层后层桥接补全、自然待机幅度及 100%/150% 满滑块全身压力门禁，Studio 实时预览就绪，待人工签收导出正式包。
+火炬之光无限 31 张立绘（01–31）已完成全流程并交付官网规格五件套（`poster.webp` + 桌面/手机 AV1 WebM 与 H.264 MP4，60 fps、8 秒 480 帧整循环、左彩右灰预乘拼接、BT.709）：01–09 初批已锁定，10–31 待用户过目（18 号已按用户拍板换胯部支点新版、22 号为已签收例外）。导出链为 `scripts/torchlight_spec_batch.py` / `torchlight_spec_export.py` / `torchlight_spec_verify.py`，批次门禁与验收合同见 [门禁合同](docs/contracts/p4-batch-manifest.json) 与 Studio 批量工作台。
 
 - [使用指南](docs/usage.md)：原件交接、parts 物化、预览、Studio API、签收导出。
 - [验收状态](docs/acceptance-summary.md)：当前产物、真实限制和历史记录。

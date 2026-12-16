@@ -73,35 +73,35 @@ class AdaptiveBackingLimitTests(unittest.TestCase):
 
     def test_limit_scales_with_resolution_and_stays_capped(self):
         self.assertEqual(local_backing_limit_px((64, 64)), MAX_LOCAL_WIDTH_PX)
-        self.assertEqual(local_backing_limit_px((2000, 2000)), MAX_LOCAL_WIDTH_PX)
-        self.assertEqual(local_backing_limit_px((3000, 2000)), 36)
-        self.assertEqual(local_backing_limit_px((4096, 4096)), MAX_LOCAL_WIDTH_CAP_PX)
+        self.assertEqual(local_backing_limit_px((1333, 1333)), MAX_LOCAL_WIDTH_PX)
+        self.assertEqual(local_backing_limit_px((2000, 2000)), 24)
+        self.assertEqual(local_backing_limit_px((2667, 2667)), MAX_LOCAL_WIDTH_CAP_PX)
         self.assertEqual(local_backing_limit_px((8192, 8192)), MAX_LOCAL_WIDTH_CAP_PX)
 
-    def test_small_canvas_keeps_hard_24px_bound(self):
+    def test_small_canvas_keeps_hard_16px_bound(self):
         parts = self.materialize((64, 64), 'small')
-        # 64px canvas -> limit 24; width 25 must stay in needs_review.
-        report_dir = self.root / 'small-24'
-        _, report = prepare_contour_backing(parts, {'head': 23.0, 'body': 0.0}, report_dir,
+        # 64px canvas -> limit 16; width 17 must stay in needs_review.
+        report_dir = self.root / 'small-16'
+        _, report = prepare_contour_backing(parts, {'head': 15.0, 'body': 0.0}, report_dir,
                                             evidence_root=self.root)
         self.assertEqual(report['limit_px'], MAX_LOCAL_WIDTH_PX)
         self.assertEqual(len(report['needs_review']), 1)
-        self.assertEqual(report['needs_review'][0]['required_width_px'], 25)
+        self.assertEqual(report['needs_review'][0]['required_width_px'], 17)
         self.assertFalse(report['patches'])
 
-    def test_large_canvas_extends_backing_within_48px(self):
+    def test_large_canvas_extends_backing_within_32px(self):
         parts = self.materialize((4096, 4096), 'large')
-        _, report = prepare_contour_backing(parts, {'head': 34.0, 'body': 0.0},
-                                            self.root / 'large-36', evidence_root=self.root)
+        _, report = prepare_contour_backing(parts, {'head': 22.0, 'body': 0.0},
+                                            self.root / 'large-24', evidence_root=self.root)
         self.assertEqual(report['limit_px'], MAX_LOCAL_WIDTH_CAP_PX)
         self.assertFalse(report['needs_review'])
         self.assertTrue(report['patches'])
         self.assertEqual(report['material_delta']['maxRGBA'], 0)
-        # width 51 > cap must still be rejected on the same 4K canvas.
-        _, wide = prepare_contour_backing(parts, {'head': 49.0, 'body': 0.0},
-                                          self.root / 'large-51', evidence_root=self.root)
+        # width 35 > cap must still be rejected on the same 4K canvas.
+        _, wide = prepare_contour_backing(parts, {'head': 33.0, 'body': 0.0},
+                                          self.root / 'large-35', evidence_root=self.root)
         self.assertEqual(len(wide['needs_review']), 1)
-        self.assertEqual(wide['needs_review'][0]['required_width_px'], 51)
+        self.assertEqual(wide['needs_review'][0]['required_width_px'], 35)
 
 
 
@@ -171,6 +171,116 @@ class FlushContinuousSeamBackingTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InpaintNarrowBandFillTests(unittest.TestCase):
+    """Narrow-band membrane smoothing over nearest-donor backing fills."""
+
+    def fixture(self):
+        """64x64 region: opaque donor mass x in [0,20), transparent elsewhere.
+
+        The donor mass carries a hard vertical stripe at x == 14 so a naive
+        nearest-donor fill stretches the stripe across the whole band.
+        """
+        from src.pipeline.contour_backing import inpaint_narrow_band_fill
+
+        def fill_fn(region, patch, donor_fill, width):
+            donors = region[..., 3] >= 240
+            out, _ = inpaint_narrow_band_fill(region, patch, donor_fill, width,
+                                              donor_mask=donors)
+            return out
+
+        region = np.zeros((64, 64, 4), np.uint8)
+        region[:, :20, 0] = 120
+        region[:, :20, 1] = 120
+        region[:, :20, 2] = 120
+        region[24:30, 19, :3] = (240, 40, 40)  # red run on the seam edge column
+        region[:, :20, 3] = 255
+        patch = np.zeros((64, 64), bool)
+        patch[:, 20:36] = True  # 16px wide backing band
+        return fill_fn, region, patch
+
+    def make_hard_fill(self, region, patch):
+        """Reference: pure nearest-donor fill without smoothing."""
+        from scipy.ndimage import distance_transform_edt
+        donors = region[..., 3] >= 240
+        _, indices = distance_transform_edt(~donors, return_indices=True)
+        py, px = np.nonzero(patch)
+        fill = region[indices[0][py, px], indices[1][py, px]].copy()
+        hard = np.zeros_like(region)
+        hard[patch] = fill
+        return hard
+
+    def test_deep_band_gradient_is_attenuated_versus_hard_fill(self):
+        smooth_fn, region, patch = self.fixture()
+        hard = self.make_hard_fill(region, patch)
+        donor_fill = hard.copy()
+        # The hard fill stretches the red seam-edge run across the whole band:
+        # confirm the artifact exists in the reference before testing removal.
+        self.assertGreater(int(hard[27, 33, 0]), 200)
+        smooth = smooth_fn(region, patch, donor_fill, width=16)
+        # Deep band: vertical gradient inside the band (the stripe borders).
+        deep = np.s_[20:40, 28:34]
+        def grad_energy(img):
+            rgb = img[..., :3].astype(np.float32)
+            gy = np.abs(np.diff(rgb, axis=0))
+            return float(gy[deep[0], :].mean()) if False else float(np.abs(
+                np.diff(rgb[deep], axis=0)).mean())
+        self.assertLess(grad_energy(smooth), grad_energy(hard) * 0.7)
+        # The red streak must not reach the deep end of the band at full strength.
+        self.assertLess(int(smooth[27, 33, 0]), int(hard[27, 33, 0]) - 40)
+
+    def test_edge_pixels_keep_donor_bytes(self):
+        smooth_fn, region, patch = self.fixture()
+        hard = self.make_hard_fill(region, patch)
+        smooth = smooth_fn(region, patch, hard.copy(), width=16)
+        # Columns 20-21 are within 2px of the donor mass: byte-identical continuation.
+        np.testing.assert_array_equal(smooth[:, 20:22], hard[:, 20:22])
+
+    def test_alpha_bytes_are_never_modified(self):
+        smooth_fn, region, patch = self.fixture()
+        hard = self.make_hard_fill(region, patch)
+        smooth = smooth_fn(region, patch, hard.copy(), width=16)
+        np.testing.assert_array_equal(smooth[..., 3], hard[..., 3])
+
+    def test_nothing_written_outside_patch(self):
+        smooth_fn, region, patch = self.fixture()
+        hard = self.make_hard_fill(region, patch)
+        smooth = smooth_fn(region, patch, hard.copy(), width=16)
+        outside = ~patch
+        self.assertEqual(int(smooth[outside].sum()), 0)
+
+    def test_empty_patch_is_passthrough(self):
+        smooth_fn, region, _ = self.fixture()
+        patch = np.zeros((64, 64), bool)
+        donor_fill = np.zeros_like(region)
+        out = smooth_fn(region, patch, donor_fill, width=16)
+        np.testing.assert_array_equal(out, donor_fill)
+
+    def test_no_donors_is_passthrough(self):
+        smooth_fn, region, patch = self.fixture()
+        blank = np.zeros_like(region)  # fully transparent region: no donors
+        hard = self.make_hard_fill(region, patch)
+        out = smooth_fn(blank, patch, hard.copy(), width=16)
+        np.testing.assert_array_equal(out, hard)
+
+    def test_uniform_donor_edge_stays_smoothly_continuous(self):
+        """Uniform donor edge: the band must stay a flat continuation of the
+        donor colour at every depth — no darkening from empty initialisation,
+        no artificial interior structure."""
+        from src.pipeline.contour_backing import inpaint_narrow_band_fill
+        region = np.zeros((64, 64, 4), np.uint8)
+        region[:, :20, :3] = 120
+        region[:, :20, 3] = 255
+        patch = np.zeros((64, 64), bool)
+        patch[:, 20:36] = True
+        hard = self.make_hard_fill(region, patch)
+        smooth, _ = inpaint_narrow_band_fill(region, patch, hard.copy(), width=16,
+                                             donor_mask=region[..., 3] >= 240)
+        band = smooth[4:60, 20:34, :3].astype(np.float32)
+        # Every band pixel stays within a small tolerance of the donor colour.
+        self.assertLess(float(np.abs(band - 120).max()), 6.0)
+
 
 
 class KinematicEligibilityTests(unittest.TestCase):

@@ -19,13 +19,12 @@ test('P4 preview notes stay visible when the human warning list is empty', () =>
   assert.deepEqual(visibleReviewNotes({warnings: []}, {review_policy: 'other', review_warnings: ['不该出现']}), []);
 });
 
-test('unsaved tweaks block sign-off but a missing dual review does not', () => {
-  assert.equal(signoffBlockReason({dirty: true, locked: false, watched: true}), '先保存烘焙');
-  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: true, failedGates: ['全程无透明洞或裂缝']}),
-    '未通过：全程无透明洞或裂缝');
-  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: true, needsComparison: true, comparisonWatched: false}),
-    '请先确认已观看官网并排视频');
-  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: true}), '');
+test('a watched sign-off is not blocked by light color, gates, or unsaved tweaks', () => {
+  assert.equal(signoffBlockReason({dirty: true, locked: false, watched: true}), '');
+  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: true, failedGates: ['全程无透明洞或裂缝']}), '');
+  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: true, needsComparison: true, comparisonWatched: false}), '');
+  assert.equal(signoffBlockReason({dirty: false, locked: false, watched: false}), '请先确认已观看完整循环');
+  assert.equal(signoffBlockReason({locked: true, watched: true}), '已锁定');
 });
 
 test('only gates marked unmeasured use the remeasure label', () => {

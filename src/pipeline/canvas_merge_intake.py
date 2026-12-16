@@ -62,6 +62,34 @@ def compute_leaf_crop(leaf_rgba, size, pad=48):
     return [int(x0), int(y0), int(x1), int(y1)]
 
 
+def alpha_over_premultiplied(top, bottom):
+    """Delegates to the single canonical implementation in pipeline.partition —
+    intake and verification replay the identical alpha-over math."""
+    from .partition import alpha_over_rgba
+    return alpha_over_rgba(top, bottom)
+
+
+def leaf_raster_composite(psd, layers, size, indices):
+    """Deterministic full-frame composite of several PSD leaves at working size.
+
+    Document order in psd.descendants() is back-to-front: leaves paint in
+    ascending index order with exact premultiplied compositing, matching the
+    over_rgba_acc accumulation the piece-texture solve replays. A single
+    index degenerates to leaf_raster_full byte-exactly only when that leaf is
+    opaque everywhere it has coverage — for multi-leaf inputs this composite
+    IS the verified baseline the canvas input is compared against.
+    """
+    if not indices:
+        raise ValueError('canvas composite requires at least one psd leaf index')
+    acc = None
+    for index in indices:
+        raster = leaf_raster_full(psd, layers, size, index)
+        if raster is None:
+            raise ValueError(f'canvas composite leaf {index} rasterizes empty at the working size')
+        acc = raster if acc is None else alpha_over_premultiplied(raster, acc)
+    return acc
+
+
 def write_intake_crop(leaf_raster, crop, out_dir):
     """Slice the PSD leaf raster crop as the Canvas intake input image.
 
@@ -94,7 +122,9 @@ def verify_and_merge_intake(*, import_dir, leaf_index, leaf_path, crop, piece_ma
                             normalized, psd, layers, size, out_dir, native_dir,
                             leaf_png_path, recipe_path, parent_owned=None, piece_order=None,
                             rest_piece=None, drop_nodes=None,
-                            contour_support=None, native_stacks=None, fused_owned=None):
+                            contour_support=None, native_stacks=None, fused_owned=None,
+                            leaf_indices=None, leaf_paths=None, hidden_leaves=None,
+                            effective_alpha_v2=False, partition_digest=None):
     """Verify a Canvas split import against this preparation and emit piece rows.
 
     Returns dict(rows=[{name, drawOrder_offset_fill_later, image, sha256,
@@ -143,7 +173,22 @@ def verify_and_merge_intake(*, import_dir, leaf_index, leaf_path, crop, piece_ma
     # never the matted composite, whose visible bytes stop at occlusion
     # borders. The downstream verifier replays exactly the same comparison
     # inside replay_canvas_ownership against the verified parent leaf.
-    leaf_full = leaf_raster_full(psd, layers, size, leaf_index)
+    # Multi-PSD-leaf composites (engine extension 1.A, approved 2026-12-11):
+    # when the painter's fused body spans several PSD leaves, the canvas
+    # input is the deterministic premultiplied composite of the declared leaf
+    # set — never a hand-matted figure. Every declared index and leaf path is
+    # recorded in the provenance recipe; a missing or extra leaf declaration
+    # mismatches the input crop byte comparison and fails closed.
+    if leaf_indices is not None:
+        composite_indices = [int(i) for i in leaf_indices]
+        if leaf_index not in composite_indices:
+            raise ValueError('canvas composite indices must include the primary leaf_index')
+    else:
+        composite_indices = [int(leaf_index)]
+    if len(composite_indices) > 1:
+        leaf_full = leaf_raster_composite(psd, layers, size, composite_indices)
+    else:
+        leaf_full = leaf_raster_full(psd, layers, size, leaf_index)
     if leaf_full is None:
         raise ValueError('canvas leaf rasterizes empty')
     x0, y0, x1, y1 = crop
@@ -176,6 +221,26 @@ def verify_and_merge_intake(*, import_dir, leaf_index, leaf_path, crop, piece_ma
     for row in report['layers']:
         if row['node_id'] in dropped:
             continue
+        # Cropped-features rows are replayed through the recipe lane below:
+        # their crop pair, transform and residual are re-measured verbatim by
+        # the ownership verifier, so the merge must not treat them as ordinary
+        # aligned rows (the global SIFT transform they would carry never
+        # converged — that is exactly why the crop pair exists).
+        recipe_probe = row.get('registration') or {}
+        cropped_lane = (isinstance(recipe_probe.get('raw_crop'), list)
+                        and len(recipe_probe['raw_crop']) == 4
+                        and isinstance(recipe_probe.get('target_crop'), list)
+                        and len(recipe_probe['target_crop']) == 4
+                        and type(recipe_probe.get('residual_px')) in (int, float)
+                        and isinstance(recipe_probe.get('transform'), list))
+        if cropped_lane and row.get('status') == 'aligned_pending_review':
+            # The import wrote a trial global-match status before the crop pair
+            # was re-measured; the honest intake status is the unmatched one.
+            row = dict(row, status='needs_canvas_registration')
+            row['registration'] = dict(recipe_probe, method='cropped-features')
+        elif cropped_lane and row.get('status') == 'needs_canvas_registration':
+            row = dict(row)
+            row['registration'] = dict(recipe_probe, method='cropped-features')
         if row.get('status') != 'aligned_pending_review':
             # Alpha-template registration exists exactly for featureless layers
             # that SIFT cannot anchor: they keep their unmatched intake status
@@ -184,12 +249,19 @@ def verify_and_merge_intake(*, import_dir, leaf_index, leaf_path, crop, piece_ma
             # else must return to the canvas.
             recipe = row.get('registration') or {}
             if not (row.get('status') == 'needs_canvas_registration'
-                    and recipe.get('method') == 'alpha-template'
-                    and isinstance(recipe.get('search'), list)
-                    and type(recipe.get('scale')) in (int, float)
-                    and type(recipe.get('residual_px')) in (int, float)):
+                    and recipe.get('method') in ('alpha-template', 'cropped-features')
+                    and (recipe.get('method') != 'alpha-template'
+                         or (isinstance(recipe.get('search'), list)
+                             and type(recipe.get('scale')) in (int, float)
+                             and type(recipe.get('residual_px')) in (int, float)))
+                    and (recipe.get('method') != 'cropped-features'
+                         or (isinstance(recipe.get('raw_crop'), list) and len(recipe['raw_crop']) == 4
+                             and isinstance(recipe.get('target_crop'), list) and len(recipe['target_crop']) == 4
+                             and type(recipe.get('residual_px')) in (int, float)
+                             and isinstance(recipe.get('transform'), list)))):
                 raise ValueError(
                     f"canvas layer {row['node_id']} is not accepted for review: {row.get('status')}")
+        report['layers'][report['layers'].index(next(r for r in report['layers'] if r['node_id'] == row['node_id']))] = row
     # Rewrite evidence paths into the copied intake: the import report stores
     # absolute paths of the original import directory, but verification must
     # replay the evidence copy inside this preparation's root.
@@ -272,17 +344,37 @@ def verify_and_merge_intake(*, import_dir, leaf_index, leaf_path, crop, piece_ma
                 f'canvas rest_piece {rest_piece!r} must name one of the mapped pieces '
                 f'{sorted(set(piece_map.values()))} — the remainder host must be a real piece')
     recipe = dict(version=1, source_sha256=sha256_file(leaf_png_path),
+                  # Canvas-ownership semantics version: intakes written now
+                  # already assign pieces with the stage-1 rules (alpha>=128
+                  # ownership threshold, three-tier z-order hard rejection),
+                  # so the recipe declares them; recipes without the key are
+                  # historical intakes and replay with the legacy thresholds.
+                  ownership_recipe_version=2,
                   root=dict(report=str(report_path), sha256=sha256_file(report_path)),
                   root_order=nodes,
                   remainder_piece=rest_piece,
                   drop_nodes=sorted(dropped),
                   psd_parent=dict(
                       mode='partition',
+                      **({'partition_digest': partition_digest} if partition_digest else {}),
                       psd=dict(file=str((out_dir / 'artist-source.psd').resolve()),
                                sha256=sha256_file(out_dir / 'artist-source.psd')),
-                      layer=dict(index=int(leaf_index), path=leaf_path),
+                      layer=dict(index=int(leaf_index), path=leaf_path,
+                                 indices=composite_indices,
+                                 paths=list(leaf_paths) if leaf_paths is not None else [leaf_path]),
                       image=dict(file=str(leaf_png_path), sha256=sha256_file(leaf_png_path)),
-                      input_crop=[int(x0), int(y0), int(x1), int(y1)]))
+                      input_crop=[int(x0), int(y0), int(x1), int(y1)],
+                      # Hidden-leaf evidence of the artwork's foreground
+                      # composite (detection rules + approved user_removed
+                      # removals) — required for any stack without native PSD
+                      # rows, recorded fail-closed for every mixed stack.
+                      **({'hidden': [dict(h) for h in hidden_leaves]} if hidden_leaves else {}),
+                      # Effective-alpha recipe v3: ownership replay applies
+                      # Photoshop clipping/group-mask effective alpha plus
+                      # leaf/ancestor opacity instead of raw leaf alpha.
+                      # effective_alpha=2 replays the historical masks-only v2
+                      # multiplier; v1 recipes replay byte-exactly without it.
+                      **({'effective_alpha': 3} if effective_alpha_v2 else {})))
     recipe_path = Path(recipe_path)
 
     def replay(parent_owned):
@@ -297,12 +389,14 @@ def verify_and_merge_intake(*, import_dir, leaf_index, leaf_path, crop, piece_ma
             # Matches the downstream verifier: pixels the approved contour
             # clip discards never require ownership attribution.
             domain &= contour_support
-        return replay_canvas_ownership(
+        result = replay_canvas_ownership(
             evidence, original=leaf_full, source_sha256=recipe['source_sha256'],
             root=out_dir, cache={}, hashes={},
             ownership_domain=domain,
             parent_owned=parent_owned,
             remainder_fallback_out=fallback_box)
+        replay.last_evidence = evidence
+        return result
 
     # Collect the unclaimed remainder-fallback pixels so the silent-swallow
     # guard can tell them apart from explicitly claimed torso support.
@@ -335,6 +429,12 @@ def verify_and_merge_intake(*, import_dir, leaf_index, leaf_path, crop, piece_ma
             f'canvas pieces fail to cover {missing_px} visible leaf pixels — the '
             'split is incomplete; with a declared canvas_leaf.rest_piece every '
             'unclaimed visible pixel must already be attributed to it')
+
+    # C1: the replay works on a copy of the recipe; z-order evidence recorded
+    # inside it must be copied back before the recipe is written to disk, or
+    # the preview-time contract can never see undecided or inverted rows.
+    if getattr(replay, 'last_evidence', None) is not None and replay.last_evidence.get('foreground_order'):
+        recipe['foreground_order'] = replay.last_evidence['foreground_order']
 
     # Owner map consistent with downstream replay labels.
     owner = np.zeros(normalized.shape[:2], np.uint8)

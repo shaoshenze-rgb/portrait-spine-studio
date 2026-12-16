@@ -633,6 +633,9 @@ def export_torchlight_web_package(
     max_frames: Optional[int] = None,
     user_signoff_path: Optional[Union[str, Path]] = None,
     require_approved: bool = True,
+    signoff_exceptions: Optional[List[Dict[str, Any]]] = None,
+    gate_disclosures: Optional[List[Dict[str, Any]]] = None,
+    reference_comparison: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Export official Torchlight web 4-piece package with multi-core parallel 60fps rendering."""
     prof = normalize_export_profile(profile)
@@ -837,9 +840,33 @@ def export_torchlight_web_package(
             "note": f"{total_frames} independent bone evaluations at {fps}Hz, {duration}s; no duplication, no repeated endpoint.",
         },
     }
+    comparison_copy = None
+    if reference_comparison:
+        # The comparison bytes were verified at approval time; re-hash at copy
+        # so a swapped file can never ride along under a stale receipt.
+        source = Path(reference_comparison["path"])
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() == reference_comparison.get("sha256"):
+            comparison_copy = odir / "reference-comparison.mp4"
+            comparison_copy.write_bytes(data)
+            media_json["referenceComparison"] = {
+                "file": comparison_copy.name,
+                "sha256": reference_comparison["sha256"],
+                "reference": reference_comparison.get("reference"),
+                "note": "官网并排对比视频（本版绑定，供核对）",
+            }
+    if signoff_exceptions:
+        # Documented sign-off exceptions must be visible inside the package
+        # itself: a downstream consumer reading only media.json sees exactly
+        # which machine finding the user knowingly accepted.
+        media_json["signoffExceptions"] = list(signoff_exceptions)
+    if gate_disclosures:
+        # Canonical L2 disclosures: every yellow item the user accepted. Never
+        # silently dropped — the package is honest about what it ships.
+        media_json["gateDisclosures"] = list(gate_disclosures)
     media_path.write_text(json.dumps(media_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    return {
+    result = {
         "high_mp4": str(high_path),
         "mobile_mp4": str(mob_path),
         "poster_webp": str(poster_path),
@@ -850,6 +877,9 @@ def export_torchlight_web_package(
         "workers_used": workers,
         "media": media_json,
     }
+    if comparison_copy is not None:
+        result["reference_comparison_mp4"] = str(comparison_copy)
+    return result
 
 
 def _scale_mesh_vertices(vertices: List[float], uv_len: int, scale: float) -> List[float]:
@@ -1070,6 +1100,79 @@ def _export_transparent_frames(
     }
 
 
+class _OutputTransaction:
+    """Rollback only this export's declared output paths on failure.
+
+    Video encoders open their destination with ``-y`` and can truncate an
+    existing file before reporting an error.  A name-only snapshot cannot
+    restore that file and a directory-wide cleanup can remove another export's
+    concurrent output, so keep backups for the exact paths each operation may
+    write and restore them atomically on failure.
+
+    A declared output path that is already a symbolic link is rejected up
+    front: writers such as ``ffmpeg -y`` and ``Image.save`` follow the link
+    and truncate its target, which this transaction could never restore.  This
+    fail-closed refusal happens before any rendering or encoding work starts.
+    """
+
+    def __init__(self, directory: Path, relative_paths: Iterable[str]) -> None:
+        self.directory = directory.resolve()
+        self._relative_paths = tuple(relative_paths)
+        for relative in self._relative_paths:
+            target = self.directory / relative
+            if target.is_symlink():
+                raise ValueError(
+                    f"导出输出路径是符号链接，拒绝覆盖以免破坏链接目标：{target}"
+                )
+        self._tmp = tempfile.TemporaryDirectory(prefix="cindy-export-backup-")
+        self._backup_root = Path(self._tmp.name)
+        self._backups: Dict[Path, Path] = {}
+        for relative in self._relative_paths:
+            target = self.directory / relative
+            if not target.is_file():
+                continue
+            backup = self._backup_root / relative
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, backup)
+            self._backups[target] = backup
+
+    def rollback(self) -> None:
+        for target in self._backups:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Restore through os.replace on the target filesystem so a crash
+            # mid-rollback cannot leave the original file missing entirely.
+            # mkstemp creates the staging file exclusively with a unique name,
+            # so a leftover ``*.cindy-restore-tmp`` or any unrelated file can
+            # never be truncated or moved away by the restore.
+            fd, staged_name = tempfile.mkstemp(
+                prefix=target.name + ".", suffix=".cindy-restore-tmp", dir=str(target.parent)
+            )
+            staged = Path(staged_name)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    with open(self._backups[target], "rb") as source:
+                        shutil.copyfileobj(source, stream)
+                shutil.copystat(self._backups[target], staged)
+                os.replace(staged, target)
+            except Exception:
+                try:
+                    staged.unlink()
+                except OSError:
+                    pass
+                raise
+        declared = set(self._backups)
+        for relative in self._relative_paths:
+            target = self.directory / relative
+            if target in declared:
+                continue
+            if target.exists() or target.is_symlink():
+                target.unlink()
+
+    def close(self) -> None:
+        self._tmp.cleanup()
+
+
+
 def export_job_with_profile(
     rig_dir: Union[str, Path],
     out_dir: Union[str, Path],
@@ -1089,9 +1192,15 @@ def export_job_with_profile(
     prof = normalize_export_profile(profile)
     rdir = Path(rig_dir).resolve()
     odir = Path(out_dir).resolve()
+    authorization = None
     if require_approved:
-        ensure_export_approved(rdir, health_report_path=health_report_path, user_signoff_path=user_signoff_path)
+        approval_report = ensure_export_approved(rdir, health_report_path=health_report_path,
+                                                 user_signoff_path=user_signoff_path)
+        authorization = approval_report.get('exportAuthorization') or {}
     odir.mkdir(parents=True, exist_ok=True)
+    signoff_exceptions = list((authorization or {}).get('signoffExceptions') or [])
+    gate_disclosures = list((authorization or {}).get('gateDisclosures') or [])
+    reference_comparison = (authorization or {}).get('referenceComparison')
 
     rep = json.loads((rdir / "rig-build-report.json").read_text(encoding="utf-8"))
     char_name = str(character or rep.get("character") or "character")
@@ -1111,51 +1220,82 @@ def export_job_with_profile(
         )
 
     torchlight_meta: Optional[Dict[str, Any]] = None
+    video_errors: List[str] = []
     if "torchlight_web" in formats:
-        tl_res = export_torchlight_web_package(
-            rdir,
-            odir,
-            character=char_name,
-            label=label or char_name,
-            profile=prof,
-            ffmpeg_bin=ffmpeg_bin,
-            max_frames=max_frames,
-            user_signoff_path=user_signoff_path,
-            require_approved=False,
-        )
-        torchlight_meta = tl_res
-        for flabel, key in (
-            ("PC 高清 60帧预乘透明视频 (idle-high-packed.mp4)", "high_mp4"),
-            ("手机 60帧预乘透明视频 (idle-mobile-packed.mp4)", "mobile_mp4"),
-            ("透明无损首帧封面 (poster.webp)", "poster_webp"),
-            ("官网标准元数据 (media.json)", "media_json"),
-        ):
-            fp = tl_res[key]
-            files.append({"format": "torchlight_web", "label": flabel, "path": fp, "filename": Path(fp).name})
+        torchlight_outputs = [
+            "idle-high-packed.mp4", "idle-mobile-packed.mp4", "poster.webp",
+            "media.json", "reference-comparison.mp4",
+        ]
+        transaction = _OutputTransaction(odir, torchlight_outputs)
+        try:
+            tl_res = export_torchlight_web_package(
+                rdir,
+                odir,
+                character=char_name,
+                label=label or char_name,
+                profile=prof,
+                ffmpeg_bin=ffmpeg_bin,
+                max_frames=max_frames,
+                user_signoff_path=user_signoff_path,
+                require_approved=False,
+                signoff_exceptions=signoff_exceptions,
+                gate_disclosures=gate_disclosures,
+                reference_comparison=reference_comparison,
+            )
+            torchlight_meta = tl_res
+            for flabel, key in (
+                ("PC 高清 60帧预乘透明视频 (idle-high-packed.mp4)", "high_mp4"),
+                ("手机 60帧预乘透明视频 (idle-mobile-packed.mp4)", "mobile_mp4"),
+                ("透明无损首帧封面 (poster.webp)", "poster_webp"),
+                ("官网标准元数据 (media.json)", "media_json"),
+            ):
+                fp = tl_res[key]
+                files.append({"format": "torchlight_web", "label": flabel, "path": fp, "filename": Path(fp).name})
+            if tl_res.get("reference_comparison_mp4"):
+                fp = tl_res["reference_comparison_mp4"]
+                files.append({"format": "torchlight_web",
+                              "label": "官网并排对比视频 (reference-comparison.mp4)",
+                              "path": fp, "filename": Path(fp).name})
+        except Exception as exc:
+            transaction.rollback()
+            video_errors.append(f"视频未生成，不影响工程包：{exc}")
+        finally:
+            transaction.close()
 
     need_frames = bool(formats & {"transparent_web", "preview_mp4"})
+    fitted_frames = None
+    ff = None
     if need_frames:
-        ff = ffmpeg_bin or find_ffmpeg()
-        if not ff:
-            raise RuntimeError("未找到 ffmpeg，无法导出视频格式。")
-        total = max(1, int(round(duration * fps)))
-        if max_frames is not None:
-            total = min(total, int(max_frames))
-        workers = _resolve_worker_count(int(prof.get("render_workers", 0)), total)
-        if workers <= 1:
-            fitted_frames = [
-                fit_frame_to_profile(renderer.frame((idx / float(fps)) % duration), prof)[0]
-                for idx in range(total)
-            ]
-        else:
-            _ensure_repo_in_pythonpath()
-            tasks = [(idx, (idx / float(fps)) % duration, prof) for idx in range(total)]
-            fitted_frames = [None] * total  # type: ignore[list-item]
-            with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init_renderer, initargs=(str(rdir),)) as pool:
-                for idx, fitted in pool.map(_worker_render_fitted_frame, tasks):
-                    fitted_frames[idx] = fitted
-
-        if "transparent_web" in formats:
+        try:
+            ff = ffmpeg_bin or find_ffmpeg()
+            if not ff:
+                raise RuntimeError("未找到 ffmpeg，无法导出视频格式。")
+            total = max(1, int(round(duration * fps)))
+            if max_frames is not None:
+                total = min(total, int(max_frames))
+            workers = _resolve_worker_count(int(prof.get("render_workers", 0)), total)
+            if workers <= 1:
+                fitted_frames = [
+                    fit_frame_to_profile(renderer.frame((idx / float(fps)) % duration), prof)[0]
+                    for idx in range(total)
+                ]
+            else:
+                _ensure_repo_in_pythonpath()
+                tasks = [(idx, (idx / float(fps)) % duration, prof) for idx in range(total)]
+                fitted_frames = [None] * total  # type: ignore[list-item]
+                with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init_renderer, initargs=(str(rdir),)) as pool:
+                    for idx, fitted in pool.map(_worker_render_fitted_frame, tasks):
+                        fitted_frames[idx] = fitted
+        except Exception as exc:
+            video_errors.append(f"视频未生成，不影响工程包：{exc}")
+            fitted_frames = None
+    if fitted_frames is not None and "transparent_web" in formats:
+        transparent_outputs = [
+            f"{char_name}-poster.webp", f"{char_name}-alpha-vp9.webm",
+            f"{char_name}-packed-h264.mp4", f"{char_name}-packed-av1.mp4",
+        ]
+        transaction = _OutputTransaction(odir, transparent_outputs)
+        try:
             web_res = _export_transparent_frames(
                 fitted_frames,
                 odir,
@@ -1174,8 +1314,15 @@ def export_job_with_profile(
                 fp = web_res.get(key)
                 if fp:
                     files.append({"format": "transparent_web", "label": flabel, "path": fp, "filename": Path(fp).name})
-
-        if "preview_mp4" in formats:
+        except Exception as exc:
+            transaction.rollback()
+            video_errors.append(f"视频未生成，不影响工程包：{exc}")
+        finally:
+            transaction.close()
+    if fitted_frames is not None and "preview_mp4" in formats:
+        preview_outputs = [f"{char_name}-preview-dark.mp4", f"{char_name}-preview-light.mp4"]
+        transaction = _OutputTransaction(odir, preview_outputs)
+        try:
             dark_mp4 = write_preview_mp4(
                 fitted_frames, odir / f"{char_name}-preview-dark.mp4", bg=(17, 17, 17), fps=fps, ffmpeg_bin=ff
             )
@@ -1184,6 +1331,15 @@ def export_job_with_profile(
             )
             files.append({"format": "preview_mp4", "label": "深底预览视频 (.mp4)", "path": str(dark_mp4), "filename": dark_mp4.name})
             files.append({"format": "preview_mp4", "label": "浅底预览视频 (.mp4)", "path": str(light_mp4), "filename": light_mp4.name})
+        except Exception as exc:
+            transaction.rollback()
+            video_errors.append(f"视频未生成，不影响工程包：{exc}")
+        finally:
+            transaction.close()
+
+    if video_errors and "spine_package" not in formats and "standalone_html" not in formats:
+        raise RuntimeError(video_errors[0])
+    notices.extend(video_errors)
 
     if "spine_package" in formats or "standalone_html" in formats:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1236,4 +1392,11 @@ def export_job_with_profile(
             "workers_used": torchlight_meta["workers_used"],
             "media_json": torchlight_meta["media_json"],
         }
+    if signoff_exceptions:
+        # Signed-off deficiencies travel with the export record so the batch
+        # manifest and the operator both see exactly which items shipped as
+        # documented exceptions rather than clean passes.
+        result["signoff_exceptions"] = signoff_exceptions
+    if gate_disclosures:
+        result["gate_disclosures"] = list(gate_disclosures)
     return result

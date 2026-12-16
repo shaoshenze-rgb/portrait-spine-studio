@@ -938,6 +938,51 @@ def _assign_lateral_signs(modules: Sequence[dict]) -> Tuple[Dict[str, int], Dict
     return signs, slots
 
 
+def _assign_lateral_spreads(modules: Sequence[dict]) -> Dict[str, float]:
+    """Normalized spatial slot offsets in [-0.5, 0.5] per (parent, family) sibling
+    group, replacing count-dependent raw slot indices. A lone member gets 0.0."""
+    groups: Dict[Any, List[dict]] = {}
+    for module in modules:
+        groups.setdefault((module.get("parent"), _motion_family(module.get("role") or "")), []).append(module)
+    spreads: Dict[str, float] = {}
+    for siblings in groups.values():
+        ordered = sorted(siblings, key=_module_axis_x)
+        count = len(ordered)
+        for index, module in enumerate(ordered):
+            if count <= 1:
+                spreads[module["id"]] = 0.0
+            else:
+                spreads[module["id"]] = index / (count - 1) - 0.5
+    return spreads
+
+
+def _soft_chain_link_fracs(rig: dict, mid: str, nlinks: int) -> Tuple[float, List[float]]:
+    """Cumulative arc-length fractions of a soft chain's links and the total
+    chain length in body heights. Falls back to equal fractions when chain
+    geometry is absent (legacy or synthetic rigs), which preserves only uniform
+    spacing — never count-dependent total travel time."""
+    body_h = float(rig.get("body_height_px") or 1080.0) or 1080.0
+    pts = ((rig.get("chains") or {}).get("bend_" + mid) or {}).get("pts") or []
+    if len(pts) >= nlinks + 1:
+        segs = []
+        total = 0.0
+        for i in range(nlinks):
+            try:
+                seg = math.dist((float(pts[i][0]), float(pts[i][1])), (float(pts[i + 1][0]), float(pts[i + 1][1])))
+            except (TypeError, IndexError):
+                seg = 0.0
+            segs.append(max(seg, 1.0))
+            total += segs[-1]
+        if total > 0.0:
+            cumulative = []
+            acc = 0.0
+            for seg in segs:
+                acc += seg / total
+                cumulative.append(acc)
+            return total / body_h, cumulative
+    return 0.0, [(i + 1) / nlinks for i in range(nlinks)]
+
+
 def canvas_motion_policy(plan, tweaks=None):
     tweaks = tweaks or {}
     overall = tweaks.get('global_motion_scale', 1.)
@@ -1018,6 +1063,7 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
     sway_weapons = integrated_sway_weapons(rig["moduleContract"])
     articulated_hosts = articulated_grounded_hosts(rig["moduleContract"], pose_type=rig.get("pose_type"))
     signs, slots = _assign_lateral_signs(modules)
+    spreads = _assign_lateral_spreads(modules)
     torso_mod = next((m for m in modules if m.get("parent") is None and _motion_family(m.get("role") or "") == "torso"), None)
     if torso_mod is None:
         torso_mod = next((m for m in modules if m.get("parent") is None), None)
@@ -1088,7 +1134,7 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
                 }
             continue
         if m.get("parent") is None and not locked and role in ("prop", "pet") and profile != "soft_bend":
-            lag = 0.22 + (0.35 if sign > 0 else 0.0) + 0.14 * slot_idx
+            lag = 0.22 + (0.35 if sign > 0 else 0.0) + 0.28 * spreads.get(m['id'], 0.0)
             motion[bn] = {
                 "rotate": terms((sign * amp * 1.05, 2, lag), (-sign * amp * 0.45, 3, lag + 0.18)),
                 "tx": terms((sign * 6.5, 1, lag + 0.15), (sign * 3.0, 2, lag + 0.30)),
@@ -1096,7 +1142,7 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
             }
             continue
         if m.get("parent") is None and not locked and role == "effect_group" and profile != "soft_bend":
-            lag = 0.18 + (0.40 if sign > 0 else 0.0) + 0.16 * slot_idx
+            lag = 0.18 + (0.40 if sign > 0 else 0.0) + 0.32 * spreads.get(m['id'], 0.0)
             motion[bn] = {
                 "rotate": terms((sign * amp * 1.15, 2, lag), (sign * amp * 0.50, 3, lag + 0.20)),
                 "tx": terms((sign * 6.5, 1, lag + 0.12), (-sign * 3.0, 3, lag + 0.25)),
@@ -1135,23 +1181,23 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
             continue
         if profile == "soft_bend" or family == "soft":
             if role == "cape":
-                lag = 0.70 + (0.22 if sign > 0 else 0.0) + 0.08 * slot_idx
+                lag = 0.70 + (0.22 if sign > 0 else 0.0) + 0.16 * spreads.get(m['id'], 0.0)
                 k3, k2amp = amp * 0.91, amp * 0.286
                 k2_sign = sign
                 chain_k2, chain_k4 = 0.18, 0.0
-                chain_delay = 0.13
+                chain_slowness = 0.65
             elif role in ("cloth", "soft_accessory"):
-                lag = 0.32 + (0.22 if sign > 0 else 0.0) + 0.10 * slot_idx
+                lag = 0.32 + (0.22 if sign > 0 else 0.0) + 0.20 * spreads.get(m['id'], 0.0)
                 k3, k2amp = amp * 1.10, amp * 0.42
                 k2_sign = -sign
                 chain_k2, chain_k4 = 0.24, 0.10
-                chain_delay = 0.26
+                chain_slowness = 1.95
             else:
-                lag = 0.45 + (0.24 if sign > 0 else 0.0) + 0.10 * slot_idx
+                lag = 0.45 + (0.24 if sign > 0 else 0.0) + 0.20 * spreads.get(m['id'], 0.0)
                 k3, k2amp = amp * 0.98, amp * 0.36
                 k2_sign = -sign
                 chain_k2, chain_k4 = 0.24, 0.10
-                chain_delay = 0.26
+                chain_slowness = 3.55
             links = list(m.get("softBones") or [])
             if links and not locked:
                 # Chain-rigged soft cloth: the whole-body sway must originate
@@ -1167,14 +1213,17 @@ def resolve_module_motion(rig: dict, preset: str, *, duration: float=8.0) -> dic
                 motion[bn] = {"rotate": terms((sign * amp, 3, lag))}
             else:
                 motion[bn] = {"rotate": terms((sign * k3, 3, lag), (k2_sign * k2amp, 2, lag + 0.16))}
+            chain_bh, link_fracs = _soft_chain_link_fracs(rig, m["id"], len(links)) if links else (0.0, [])
+            travel = chain_slowness * chain_bh if chain_bh > 0.0 else chain_slowness * 0.40
+            chain_delay_i = [travel * frac for frac in link_fracs]
             for i, soft_bone in enumerate(links):
                 link_amp = soft_bend_deg_for_link(i, locked_root=locked, scale=scale)
                 if i == 0 and not locked:
                     # Fold the suppressed module-level sway into the root link so
                     # the cloth keeps its overall swing without rigid shear.
                     link_amp = min(link_amp + amp * 0.45, 6.0)
-                delay = chain_delay + 0.02 * (i % 2)
-                link_lag = lag + delay * (i + 1)
+                delay = chain_delay_i[i]
+                link_lag = lag + delay
                 if locked and i == 0:
                     motion[soft_bone] = {"rotate": terms((sign * link_amp, 3, link_lag))}
                     continue

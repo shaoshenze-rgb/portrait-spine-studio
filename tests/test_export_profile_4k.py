@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -214,6 +215,137 @@ class TestExportProfile4K(unittest.TestCase):
             self.assertEqual(f0.shape, (1920, 1080, 4))
             self.assertTrue((f0[..., 3] > 200).any())
 
+    def test_failed_video_files_are_removed_when_the_package_still_exports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rig_dir = _make_minimal_rig(root / "work", width=120, height=160, character="hero4k")
+            signoff = root / "user-signoff.json"
+            signoff.write_text(json.dumps({"decision": "pass", "reviewer": "tester"}), encoding="utf-8")
+            out_dir = root / "export"
+            out_dir.mkdir(parents=True)
+            (out_dir / "hero4k-preview-dark.mp4").write_bytes(b"old-dark")
+            (out_dir / "hero4k-preview-light.mp4").write_bytes(b"old-light")
+
+            def fail_preview(frames, path, **kwargs):
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_bytes(b"partial-mp4")
+                raise RuntimeError("ffmpeg failed")
+
+            with patch("src.export.export_profile.find_ffmpeg", return_value="ffmpeg"), \
+                    patch("src.export.export_profile.write_preview_mp4", side_effect=fail_preview):
+                res = export_job_with_profile(
+                    rig_dir, out_dir,
+                    {"size_preset": "1080p_portrait", "formats": ["preview_mp4", "spine_package"], "fps": 30},
+                    character="hero4k", user_signoff_path=signoff, max_frames=1, require_approved=True,
+                )
+            self.assertEqual((out_dir / "hero4k-preview-dark.mp4").read_bytes(), b"old-dark")
+            self.assertEqual((out_dir / "hero4k-preview-light.mp4").read_bytes(), b"old-light")
+            self.assertTrue((out_dir / "hero4k-spine42.zip").is_file())
+            self.assertTrue(any("视频未生成" in note for note in res["notices"]))
+
+            def fail_torchlight(rig_dir, out_dir, **kwargs):
+                target = Path(out_dir)
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "idle-high-packed.mp4").write_bytes(b"partial-mp4")
+                raise RuntimeError("torchlight failed")
+
+            torch_dir = root / "torch"
+            torch_dir.mkdir(parents=True)
+            (torch_dir / "idle-high-packed.mp4").write_bytes(b"old-high")
+            with patch("src.export.export_profile.export_torchlight_web_package", side_effect=fail_torchlight):
+                res = export_job_with_profile(
+                    rig_dir, torch_dir,
+                    {"size_preset": "torchlight_web_60", "formats": ["torchlight_web", "spine_package"], "fps": 60},
+                    character="hero4k", user_signoff_path=signoff, max_frames=1, require_approved=True,
+                )
+            self.assertEqual((torch_dir / "idle-high-packed.mp4").read_bytes(), b"old-high")
+            self.assertTrue((torch_dir / "hero4k-spine42.zip").is_file())
+            self.assertTrue(any("视频未生成" in note for note in res["notices"]))
+
+            def fail_transparent(frames, out_dir, **kwargs):
+                target = Path(out_dir)
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "hero4k-alpha-vp9.webm").write_bytes(b"partial-webm")
+                raise RuntimeError("vp9 failed")
+
+            def keep_preview(frames, path, **kwargs):
+                Path(path).write_bytes(b"ok-mp4")
+                return Path(path)
+
+            both_dir = root / "both"
+            both_dir.mkdir(parents=True)
+            (both_dir / "hero4k-alpha-vp9.webm").write_bytes(b"old-vp9")
+            with patch("src.export.export_profile.find_ffmpeg", return_value="ffmpeg"), \
+                    patch("src.export.export_profile._export_transparent_frames", side_effect=fail_transparent), \
+                    patch("src.export.export_profile.write_preview_mp4", side_effect=keep_preview):
+                res = export_job_with_profile(
+                    rig_dir, both_dir,
+                    {"size_preset": "1080p_portrait",
+                     "formats": ["transparent_web", "preview_mp4", "spine_package"], "fps": 30},
+                    character="hero4k", user_signoff_path=signoff, max_frames=1, require_approved=True,
+                )
+            self.assertEqual((both_dir / "hero4k-alpha-vp9.webm").read_bytes(), b"old-vp9")
+            self.assertTrue((both_dir / "hero4k-preview-dark.mp4").is_file())
+            self.assertTrue((both_dir / "hero4k-preview-light.mp4").is_file())
+            self.assertTrue((both_dir / "hero4k-spine42.zip").is_file())
+            self.assertTrue(any("视频未生成" in note for note in res["notices"]))
+
+    def test_failed_video_rollback_restores_already_overwritten_predecessors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rig_dir = _make_minimal_rig(root / "work", width=120, height=160, character="hero4k")
+            signoff = root / "user-signoff.json"
+            signoff.write_text(json.dumps({"decision": "pass", "reviewer": "tester"}), encoding="utf-8")
+            out_dir = root / "export"
+            out_dir.mkdir(parents=True)
+            (out_dir / "hero4k-preview-dark.mp4").write_bytes(b"old-dark")
+            (out_dir / "hero4k-preview-light.mp4").write_bytes(b"old-light")
+
+            def overwrite_then_fail(frames, path, **kwargs):
+                # The dark preview write fully succeeds (clobbering old-dark);
+                # only the light preview write fails afterwards, so rollback
+                # must restore dark as well as light.
+                if str(path).endswith("preview-light.mp4"):
+                    raise RuntimeError("ffmpeg failed")
+                Path(path).write_bytes(b"new-dark")
+                return Path(path)
+
+            with patch("src.export.export_profile.find_ffmpeg", return_value="ffmpeg"), \
+                    patch("src.export.export_profile.write_preview_mp4", side_effect=overwrite_then_fail):
+                res = export_job_with_profile(
+                    rig_dir, out_dir,
+                    {"size_preset": "1080p_portrait", "formats": ["preview_mp4", "spine_package"], "fps": 30},
+                    character="hero4k", user_signoff_path=signoff, max_frames=1, require_approved=True,
+                )
+            self.assertEqual((out_dir / "hero4k-preview-dark.mp4").read_bytes(), b"old-dark")
+            self.assertEqual((out_dir / "hero4k-preview-light.mp4").read_bytes(), b"old-light")
+            self.assertTrue((out_dir / "hero4k-spine42.zip").is_file())
+            self.assertTrue(any("视频未生成" in note for note in res["notices"]))
+            self.assertFalse(list(out_dir.glob("*.cindy-restore-tmp")))
+
+    def test_symlink_output_path_is_rejected_before_video_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rig_dir = _make_minimal_rig(root / "work", width=120, height=160, character="hero4k")
+            signoff = root / "user-signoff.json"
+            signoff.write_text(json.dumps({"decision": "pass", "reviewer": "tester"}), encoding="utf-8")
+
+            precious = root / "precious-target.webm"
+            precious.write_bytes(b"precious-bytes")
+            out_dir = root / "export"
+            out_dir.mkdir(parents=True)
+            (out_dir / "hero4k-alpha-vp9.webm").symlink_to(precious)
+
+            with patch("src.export.export_profile.find_ffmpeg", return_value="ffmpeg"):
+                with self.assertRaises(ValueError):
+                    export_job_with_profile(
+                        rig_dir, out_dir,
+                        {"size_preset": "1080p_portrait",
+                         "formats": ["transparent_web", "spine_package"], "fps": 30},
+                        character="hero4k", user_signoff_path=signoff, max_frames=1, require_approved=True,
+                    )
+            self.assertEqual(precious.read_bytes(), b"precious-bytes")
+            self.assertTrue((out_dir / "hero4k-alpha-vp9.webm").is_symlink())
 
     def test_export_torchlight_web_60_dual_tier_bt709_and_multicore_parity(self):
         ff = find_ffmpeg()

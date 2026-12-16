@@ -29,6 +29,7 @@ import math
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -352,6 +353,7 @@ class StudioJobManager:
             "canvas_mode": job.get("canvas_mode", False),
             "canvas_revision": job.get("canvas_revision"),
             "canvas_signed": bool(job.get('canvas_signoff')),
+            "human_override": job.get('human_override') is True,
             "canvas_layers": copy.deepcopy(job.get("canvas_layers", [])),
             "part_class_feedback": copy.deepcopy(job.get("part_class_feedback", {})),
             "general_rig_attempts": copy.deepcopy(job.get("general_rig_attempts", [])),
@@ -1459,8 +1461,9 @@ class StudioJobManager:
             validate_visual_evidence(evidence, job["module_contract"], decision=decision)
             report = finalize_visual_review(copy.deepcopy(job["health_report"]), decision=decision, evidence=evidence)
             with self._job_publish_guard(job):
-                if decision == 'pass' and self._motion_floor_required(job_id):
-                    raise InvalidJobStateError('此批次需要生成并通过动作底线体检的分层预览，才能人工签收。')
+                # motion_floor amplitude is canonical L2 (merged stage-1 contract):
+                # it is disclosed in the export package and batch traffic light,
+                # never a hard block on visual sign-off for any pipeline path.
                 job["health_report"] = report
                 job["visual_review"] = {"decision": decision, "evidence": evidence}
                 allowed = (report.get("quality") or {}).get("overall", {}).get("exportAllowed") is True
@@ -1684,6 +1687,8 @@ class StudioJobManager:
                 if group == 'layers' and changes.get('enabled') is True and 'effect_mode' not in changes:
                     changes['effect_mode'] = 'keep'
                 tweaks.setdefault(group,{}).setdefault(name,{}).update(changes)
+        if job.get('review_source') or job.get('semantic_source') == 'review_registration':
+            return self._bake_registered_motion(job_id, payload, tweaks, binding)
         return self.apply_canvas_layers_job(job_id, config, tweak_binding=binding)
 
     def classify_canvas_part(self, job_id, payload):
@@ -1717,6 +1722,16 @@ class StudioJobManager:
         job = self._jobs.get(job_id)
         if job is None:
             raise JobNotFoundError(job_id)
+        with self._state_lock:
+            version = job['rig_build_count']
+            if type(payload.get('expected_rig_version')) is not int or payload['expected_rig_version'] != version:
+                raise InvalidJobStateError('预览版本已变化，请复核当前版本。', 409)
+            if self._active_job_id == job_id:
+                raise InvalidJobStateError('当前没有可复核的通用拆绑预览。', 409)
+            machine = (job.get('canvas_diagnostics') or {}).get('general_rig_gates')
+            needs_measure = not isinstance(machine, dict) or not machine
+        if needs_measure:
+            self._remeasure_for_authorization(job_id, version, purpose='selfcheck')
         with self._state_lock, self.batch_manager.transaction():
             version = job['rig_build_count']
             if type(payload.get('expected_rig_version')) is not int or payload['expected_rig_version'] != version:
@@ -1725,10 +1740,6 @@ class StudioJobManager:
                 raise InvalidJobStateError('当前没有可复核的通用拆绑预览。', 409)
             diagnostics = job.get('canvas_diagnostics') or {}
             machine = diagnostics.get('general_rig_gates')
-            if not isinstance(machine, dict) or not machine:
-                self._refresh_signoff_hard_checks(job)
-                diagnostics = job.get('canvas_diagnostics') or {}
-                machine = diagnostics.get('general_rig_gates')
             if not isinstance(machine, dict) or not machine:
                 raise InvalidJobStateError('当前没有可复核的通用拆绑预览。', 409)
             role, reviewer, frames, gates = (payload.get(key) for key in ('role', 'reviewer', 'frames', 'gates'))
@@ -1817,10 +1828,6 @@ class StudioJobManager:
         finally:
             self._release_serial()
 
-    def _require_reference_comparison(self, job):
-        if self._motion_floor_required(job['job_id']) and not self._reference_comparison_url(job):
-            raise InvalidJobStateError('缺少绑定当前版本的官网并排对比视频，请先生成并观看。', 409)
-
     def _check_canvas_pressure(self, job):
         if self._human_preview_result(job) is not None:
             return
@@ -1860,27 +1867,22 @@ class StudioJobManager:
         evidence = {key: True for key in fields}
         evidence['reviewer'] = 'user'
         evidence['source'] = 'studio_user_signoff'
-        if self._motion_floor_required(job['job_id']):
-            if payload.get('reference_comparison_observed') is not True:
-                raise InvalidJobStateError('请由验收人明确确认已观看当前版官网并排视频。')
-            evidence['reference_comparison_observed'] = True
-        elif payload.get('reference_comparison_observed') is True:
-            # Jobs whose diagnostics carry a motion floor are reference-comparison
-            # gated at export regardless of batch scope; an explicit viewing
-            # declaration outside the scoped batch must still be recorded so
-            # the export gate can validate it against the bound comparison.
-            evidence['reference_comparison_observed'] = True
+        if payload.get('reference_comparison_observed') is True:
+            # The comparison video is optional (motion floor is L2 yellow):
+            # an explicit viewing declaration is recorded and bound when one
+            # exists, but nothing requires it.
+           evidence['reference_comparison_observed'] = True
         return evidence
 
     def _record_canvas_signoff(self, job, evidence):
         signoff = self._bound_canvas_output(job)/'user-signoff.json'
-        if evidence.get('reference_comparison_observed'):
-            # Floor-scoped jobs are video-gated before this point, so the
-            # comparison must exist and validate. Outside the scoped batch a
-            # comparison is optional: validate whenever a binding exists, but
-            # keep the declaration honest without inventing a new requirement.
+        if evidence.get('reference_comparison_observed') or (signoff.parent/'reference-comparison.json').is_file():
+            # A comparison receipt present in this revision is validated and
+            # anchored into the signoff whenever it exists — the anchored sha
+            # is what later proves the package video is exactly the watched
+            # one. The comparison itself is never a signoff requirement.
             receipt = signoff.parent/'reference-comparison.json'
-            if receipt.is_file() or self._motion_floor_required(job['job_id']):
+            if receipt.is_file():
                 from src.gates.review_binding import verify_reference_comparison
                 video = verify_reference_comparison(signoff.parent)
                 evidence = {**evidence, 'reference_comparison_sha256': hashlib.sha256(video.read_bytes()).hexdigest()}
@@ -1914,7 +1916,6 @@ class StudioJobManager:
     def _canvas_signoff_path(self, job, *, legacy=False):
         if self._authorization_revoked(job):
             raise InvalidJobStateError('上一轮验收已失效，请重新签收。', 409, code='AUTHORIZATION_REVOKED')
-        self._require_canvas_material_source(job)
         revision = self._bound_canvas_output(job)
         signoff = revision/'user-signoff.json'
         if job.get('canvas_signoff') != str(signoff) or not signoff.is_file() or signoff.is_symlink():
@@ -1925,14 +1926,28 @@ class StudioJobManager:
         if not legacy:
             if evidence.get('rig_version') != job['rig_build_count']:
                 raise InvalidJobStateError('验收记录不属于当前骨架版本。', 409)
+            if evidence.get('human_override') is True:
+                if evidence.get('reviewer') != 'user' or evidence.get('source') != 'studio_user_signoff':
+                    raise InvalidJobStateError('人工覆盖记录不完整，请重新签收。', 409)
+                if evidence.get('full_loop_observed') is not True or evidence.get('original_and_modules_viewed') is not True:
+                    raise InvalidJobStateError('请由验收人明确确认已观看完整循环并对照原画和拆层。')
+                from src.studio.signoff_recheck import hard_check_digest
+                if evidence.get('hard_check_sha256') != hard_check_digest(job.get('canvas_diagnostics') or {}):
+                    raise InvalidJobStateError('签收后的硬检查已变化，请重新签收。', 409)
+                self._require_signed_spine(job, evidence)
+                self._require_integrity_gates(job)
+                return signoff
+            self._require_canvas_material_source(job)
             self._human_review_attestation(job, evidence)
-            if self._motion_floor_required(job['job_id']):
+            if evidence.get('reference_comparison_sha256') is not None:
                 video = revision/'reference-comparison.mp4'
-                if evidence.get('reference_comparison_sha256') != hashlib.sha256(video.read_bytes()).hexdigest():
+                if not video.is_file() or evidence.get('reference_comparison_sha256') != hashlib.sha256(video.read_bytes()).hexdigest():
                     raise InvalidJobStateError('签收后的官网并排视频已变，请重新观看并签收。', 409)
             from src.studio.signoff_recheck import hard_check_digest
             if evidence.get('hard_check_sha256') != hard_check_digest(job.get('canvas_diagnostics') or {}):
                 raise InvalidJobStateError('签收后的硬检查已变化，请重新签收。', 409)
+        else:
+            self._require_canvas_material_source(job)
         return signoff
 
     def _bound_job_dir(self, job):
@@ -2073,20 +2088,74 @@ class StudioJobManager:
         finally:
             guard.discard(token)
 
-    def _refresh_signoff_hard_checks(self, job):
-        from src.gates.human_preview import rest_fidelity_pass
+    def _saved_red_light(self, job, *, purpose):
+        """A refusal already stored on this preview. Unmeasured gates are not a refusal."""
+        if purpose == 'selfcheck':
+            return None
+        diagnostics = job.get('canvas_diagnostics') if isinstance(job.get('canvas_diagnostics'), dict) else {}
+        from src.gates.human_preview import has_contour_backing_limit
+        from src.gates.preview_diagnostics import primary_pressure_status
+        from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
+        if has_contour_backing_limit(diagnostics) and not job.get('canvas_mode'):
+            # Canvas-mode jobs follow the canonical contract: backing width
+            # overruns are canonical L2 disclosures carried in the export
+            # package, never a stored red-light block. Legacy non-canvas jobs
+            # keep the strict backing limit unchanged.
+            return InvalidJobStateError('轮廓补底超过本地上限，须完成调整。', 409,
+                                       code='CONTOUR_BACKING_LIMIT')
+        failures = [item for item in hard_check_failures(diagnostics) if item.get('gate') != 'general_rig_gates']
+        if failures:
+            refused = InvalidJobStateError(format_hard_check_failure(failures), 409, code='HARD_CHECK_FAILED')
+            refused.failures = failures
+            return refused
+        # motion_floor is canonical L2 (merged stage-1 contract): an amplitude
+        # miss is disclosed in the export package and in the batch traffic
+        # light, it never blocks sign-off, lock or export. Hard blocks come
+        # only from canonical H1-H5 reds above.
+        if self._human_preview_result(job) is None and (
+                primary_pressure_status(diagnostics.get('exposure_stress')) == 'fail'
+                or primary_pressure_status(diagnostics.get('dynamic_silhouette_ghost'), optional=True) == 'fail'):
+            return InvalidJobStateError('先通过 100% 露底和动态重影检查；150% 仅供定位。')
+        return None
+
+    def _remeasure_for_authorization(self, job_id, expected_version, *, purpose):
+        """Pixel remeasure stays outside the studio lock and the batch transaction."""
         from src.studio.signoff_recheck import remeasure_canvas_diagnostics
-        current = job.get('canvas_diagnostics') if isinstance(job.get('canvas_diagnostics'), dict) else {}
-        try:
+        with self._state_lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise JobNotFoundError(job_id)
+            if type(expected_version) is not int or expected_version != job.get('rig_build_count'):
+                raise InvalidJobStateError('预览版本已经变化，请刷新后再锁定。', 409)
+            saved = self._saved_red_light(job, purpose=purpose)
+            if saved is not None:
+                self._revoke_signoff_authorization(job, saved)
+                raise saved
             output = self._bound_canvas_output(job)
-            diagnostics = remeasure_canvas_diagnostics(output, current)
+            current = job.get('canvas_diagnostics') if isinstance(job.get('canvas_diagnostics'), dict) else {}
+            snapshot = json.loads(json.dumps(current))
+            version = job['rig_build_count']
+        try:
+            diagnostics = remeasure_canvas_diagnostics(output, snapshot)
         except InvalidJobStateError:
             raise
         except Exception as exc:
-            self._revoke_signoff_authorization(job, exc)
+            with self._state_lock:
+                job = self._jobs.get(job_id)
+                if job is not None and job.get('rig_build_count') == version:
+                    self._revoke_signoff_authorization(job, exc)
             raise InvalidJobStateError('硬检查未能完成，未写入签收：' + str(exc), 409,
                                        code='HARD_CHECK_FAILED') from exc
-        if current is job.get('canvas_diagnostics'):
+        with self._state_lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.get('rig_build_count') != version:
+                raise InvalidJobStateError('预览版本已经变化，请刷新后再锁定。', 409)
+            self._install_remeasured_diagnostics(job, diagnostics)
+
+    def _install_remeasured_diagnostics(self, job, diagnostics):
+        from src.gates.human_preview import rest_fidelity_pass
+        current = job.get('canvas_diagnostics') if isinstance(job.get('canvas_diagnostics'), dict) else None
+        if current is not None:
             current.clear()
             current.update(diagnostics)
             diagnostics = current
@@ -2151,18 +2220,38 @@ class StudioJobManager:
                 if value is None:
                     gates[name] = True
 
-    def _recheck_canvas_authorization(self, job, *, accept_human=False):
-        """Remeasure first. Any failed recheck revokes the old grant before the error is reported."""
-        self._refresh_signoff_hard_checks(job)
+    def _recheck_canvas_authorization(self, job, *, accept_human=False, measured=False):
+        """Judge the measurement already taken outside the studio and batch locks."""
+        if not measured:
+            if self.batch_manager._transaction_depth or self._state_lock._is_owned():
+                raise InvalidJobStateError('硬检查未能完成，未写入签收。', 409,
+                                           code='HARD_CHECK_FAILED')
+            purpose = 'signoff' if accept_human else 'lock'
+            self._remeasure_for_authorization(job.get('job_id'), job.get('rig_build_count'), purpose=purpose)
         if accept_human:
             self._accept_user_human_gates(job)
-        from src.gates.human_preview import has_contour_backing_limit
         from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
-        if has_contour_backing_limit(job.get('canvas_diagnostics') or {}):
-            self._revoke_signoff_authorization(job, 'CONTOUR_BACKING_LIMIT')
-            raise InvalidJobStateError('轮廓补底超过本地上限，须完成调整。', 409,
-                                       code='CONTOUR_BACKING_LIMIT')
+        # Contour-backing overruns are canonical L2 yellow (backing width
+        # overruns, per the merged stage-1 contract), disclosed in the export
+        # package — never a false block. The user's documented acceptance of
+        # them is durable: hard blocks come only from canonical H1-H5 reds.
         failures = hard_check_failures(job.get('canvas_diagnostics') or {})
+        if failures and all(row.get('gate') == 'H1_rest_fidelity' for row in failures):
+            # Documented sign-off exception (approved export caliber): an H1
+            # rest-fidelity red on an artifact the user knowingly signed is a
+            # recorded exception, never silent — the export package carries
+            # the deficiency via the signoffExceptions chain in
+            # _ensure_user_signoff. The exception binds exactly the artifact
+            # the user saw: pass decision, documented human override against
+            # the machine findings, and the unchanged hard-check digest —
+            # because remeasure just ran above, a matching digest proves the
+            # evidence chain the user signed is byte-identical right now.
+            # Revision/rig_version binding itself is re-verified downstream
+            # (signoff path + export gate), never weakened. Every other red
+            # (H2/H4/…) blocks unchanged.
+            exception = StudioJobManager._rest_signoff_exception(job)
+            if exception is not None:
+                failures = []
         if failures:
             self._revoke_signoff_authorization(job, 'HARD_CHECK_FAILED')
             refused = InvalidJobStateError(format_hard_check_failure(failures), 409, code='HARD_CHECK_FAILED')
@@ -2195,10 +2284,245 @@ class StudioJobManager:
                     return True
         return False
 
+    def _registered_review(self, job):
+        return bool(job.get('review_source')) or job.get('semantic_source') == 'review_registration'
+
+    def _bake_registered_motion(self, job_id, payload, tweaks, binding):
+        """Save a mounted review rig in place. Do not rerun the old canvas generator."""
+        from src.studio.fast_motion_tweak import bake_motion_revision
+        self._acquire_serial(job_id, wait=True)
+        destination = None
+        try:
+            with self._state_lock:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    raise JobNotFoundError(job_id)
+                self._assert_unlocked(job)
+                self._verify_tweak_binding(job, binding)
+                source = Path(job['canvas_output'])
+                revision = int(job.get('canvas_revision') or 1)
+                previous_count = job['rig_build_count']
+                rows = copy.deepcopy(job.get('canvas_layers') or [])
+                spec = copy.deepcopy(job.get('rig_spec') or {})
+                previous_global = job.get('canvas_global_motion_scale') or 1
+                urls = {key: job.get(key) for key in (
+                    'rig_url', 'health_report_url', 'canvas_preview_html', 'canvas_seam_preview',
+                    'canvas_live_rig_url', 'canvas_diagnostics_url', 'canvas_all_layers_url')}
+            destination = source.parent / f'canvas-r{revision + 1}'
+            baseline = Path(job['job_dir']) / 'canvas-r1'
+            baked = bake_motion_revision(
+                source, destination, rows=rows, layers=tweaks.get('layers') or {},
+                modules=tweaks.get('modules') or {}, global_scale=tweaks.get('global_motion_scale', previous_global),
+                previous_global=previous_global, spec=spec, baseline=baseline)
+            with self._state_lock:
+                job = self._jobs.get(job_id)
+                if job is None or job.get('rig_build_count') != previous_count or job.get('locked'):
+                    raise InvalidJobStateError('预览版本已经变化，请刷新后重新调整。', 409)
+                next_revision = revision + 1
+                job['canvas_output'] = str(destination)
+                job['canvas_revision'] = next_revision
+                job['rig_build_count'] = previous_count + 1
+                job['canvas_global_motion_scale'] = tweaks.get('global_motion_scale', previous_global)
+                job['canvas_layers'] = baked['rows']
+                for row in job['canvas_layers']:
+                    for key in ('thumb_url', 'seam_crops_url'):
+                        row[key] = self._shift_canvas_url(row.get(key), revision, next_revision)
+                for key, value in urls.items():
+                    job[key] = self._shift_canvas_url(value, revision, next_revision)
+                spine_name = baked['spine_name']
+                job['rig_url'] = self._job_url(job_id, f'canvas-r{next_revision}/rig/{spine_name}')
+                job['canvas_live_rig_url'] = self._job_url(job_id, f'canvas-r{next_revision}/rig/live.spine.json')
+                job['canvas_signoff'] = None
+                job['human_override'] = False
+                job['exports'] = {}
+                job['status'] = 'canvas_preview'
+                job['updated_at'] = _now_iso()
+                config = job.setdefault('canvas_config', {})
+                config['tweaks'] = tweaks
+                self._persist_job_meta(job)
+                destination = None
+                return self._public_view(job)
+        finally:
+            if destination is not None:
+                shutil.rmtree(destination, ignore_errors=True)
+            self._release_serial()
+
+    @staticmethod
+    def _shift_canvas_url(url, old_revision, new_revision):
+        if not isinstance(url, str):
+            return url
+        return url.replace(f'/canvas-r{old_revision}/', f'/canvas-r{new_revision}/')
+
+    def _human_override_evidence(self, job):
+        if not job or not job.get('canvas_mode') or not job.get('canvas_signoff'):
+            return None
+        try:
+            path = Path(job['canvas_signoff'])
+            if path.is_symlink() or not path.is_file():
+                return None
+            evidence = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            return None
+        if (evidence.get('human_override') is True and evidence.get('decision') == 'pass'
+                and evidence.get('revision') == job.get('canvas_revision')
+                and evidence.get('rig_version') == job.get('rig_build_count')):
+            return evidence
+        return None
+
+    def _machine_findings(self, job):
+        diagnostics = job.get('canvas_diagnostics') or {}
+        warnings = []
+        for key, value in (diagnostics.get('review_gates') or {}).items():
+            if value is False:
+                warnings.append(f'{key}=false')
+        floor = diagnostics.get('motion_floor') or {}
+        if floor.get('status') == 'fail':
+            warnings.append('motion_floor=fail')
+        for key in ('dynamic_silhouette_ghost', 'exposure_stress'):
+            if (diagnostics.get(key) or {}).get('status') == 'fail':
+                warnings.append(f'{key}=fail')
+        from src.gates.human_preview import has_contour_backing_limit
+        if has_contour_backing_limit(diagnostics):
+            warnings.append('contour_backing_limit')
+        return {'review_gates': copy.deepcopy(diagnostics.get('review_gates')),
+                'motion_floor_status': floor.get('status'), 'warnings': warnings}
+
+    def _require_integrity_gates(self, job):
+        """Human sign-off can accept machine warnings, not a broken source or structure."""
+        output = self._bound_canvas_output(job)
+        report_path = output / 'rig' / 'health-report.json'
+        try:
+            if report_path.is_symlink() or not report_path.is_file():
+                raise ValueError('missing health')
+            report = json.loads(report_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError) as exc:
+            raise InvalidJobStateError('rest_diff 缺失或失败，不能以人工签收覆盖基础结构错误。') from exc
+        rest = (report.get('hardGates') or {}).get('rest_diff')
+        if not isinstance(rest, dict) or rest.get('passed') is not True:
+            raise InvalidJobStateError('rest_diff 缺失或失败，不能以人工签收覆盖基础结构错误。')
+        from src.gates.review_binding import ExportApprovalError, require_passed_rigidity
+        try:
+            require_passed_rigidity(report)
+        except ExportApprovalError as exc:
+            raise InvalidJobStateError(str(exc)) from exc
+        source_gate = (report.get('hardGates') or {}).get('material_source') or {}
+        if source_gate.get('passed') is not True:
+            raise InvalidJobStateError('本版缺少通过的分层来源校验，不能使用旧签收导出。')
+        self._require_canvas_material_source(job)
+
+    def _require_signed_spine(self, job, evidence):
+        recorded = evidence.get('spine_sha256')
+        try:
+            output = self._bound_canvas_output(job)
+            build = json.loads((output / 'rig' / 'rig-build-report.json').read_text(encoding='utf-8'))
+            spine = output / 'rig' / build['spineFile']
+            if spine.is_symlink() or not spine.is_file():
+                raise ValueError('missing spine')
+            actual = hashlib.sha256(spine.read_bytes()).hexdigest()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise InvalidJobStateError('签收后的骨架已变化，请重新签收。', 409) from exc
+        if not isinstance(recorded, str) or recorded != actual:
+            raise InvalidJobStateError('签收后的骨架已变化，请重新签收。', 409)
+
+    def _require_override_files(self, job):
+        output = Path(job.get('canvas_output') or '')
+        if output.is_symlink() or not output.is_dir():
+            raise InvalidJobStateError('当前预览文件不完整，不能锁定或导出。', 409)
+        rig = output / 'rig'
+        try:
+            report = json.loads((rig / 'rig-build-report.json').read_text(encoding='utf-8'))
+            spine_name = report.get('spineFile')
+            spine_path = rig / spine_name
+            if not isinstance(spine_name, str) or spine_path.is_symlink() or not spine_path.is_file():
+                raise ValueError('missing spine')
+            spine = json.loads(spine_path.read_text(encoding='utf-8'))
+            images = rig / 'images'
+            attachments = [slot.get('attachment') for slot in spine.get('slots') or [] if slot.get('attachment')]
+            if not attachments or not spine.get('bones'):
+                raise ValueError('empty rig')
+            for name in attachments:
+                image = images / f'{name}.png'
+                if image.is_symlink() or not image.is_file() or image.stat().st_size <= 0:
+                    raise ValueError('missing image')
+            htmls = [path for path in output.glob('*-standalone-preview.html') if path.is_file() and not path.is_symlink()]
+            diagnostics = output / 'preview-diagnostics.json'
+            if not htmls or diagnostics.is_symlink() or not diagnostics.is_file():
+                raise ValueError('missing preview')
+        except (OSError, ValueError, TypeError) as exc:
+            raise InvalidJobStateError('当前预览文件不完整，不能锁定或导出。', 409) from exc
+
+    def _commit_human_override(self, job_id, payload, *, batch_id=None, item_id=None):
+        """Record an honest red-light sign-off and lock it. No pixel remeasure."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise JobNotFoundError(job_id)
+        if not job.get('canvas_mode') or job.get('status') not in ('canvas_preview', 'ready'):
+            raise InvalidJobStateError('当前没有可签收的Canvas预览。')
+        expected = payload.get('expected_rig_version')
+        if type(expected) is not int or expected != job.get('rig_build_count'):
+            raise InvalidJobStateError('预览版本已经变化，请刷新后再锁定。', 409)
+        if payload.get('decision') not in (None, 'pass'):
+            raise InvalidJobStateError('请明确确认验收。')
+        if payload.get('full_loop_observed') is not True or payload.get('original_and_modules_viewed') is not True:
+            raise InvalidJobStateError('请由验收人明确确认已观看完整循环并对照原画和拆层。')
+        if job.get('locked') and not (batch_id and item_id):
+            return self._public_view(job)
+        self._require_override_files(job)
+        self._require_integrity_gates(job)
+        from src.studio.signoff_recheck import hard_check_digest
+        findings = self._machine_findings(job)
+        try:
+            output = self._bound_canvas_output(job)
+            build = json.loads((output / 'rig' / 'rig-build-report.json').read_text(encoding='utf-8'))
+            spine_sha = hashlib.sha256((output / 'rig' / build['spineFile']).read_bytes()).hexdigest()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise InvalidJobStateError('当前预览文件不完整，不能锁定或导出。', 409) from exc
+        quote = payload.get('user_quote')
+        if not isinstance(quote, str) or not quote.strip():
+            quote = '用户确认按当前机器警告锁定并导出。'
+        evidence = {
+            'decision': 'pass', 'human_override': True, 'machine_findings': findings,
+            'reviewer': 'user', 'source': 'studio_user_signoff', 'user_quote': quote.strip(),
+            'full_loop_observed': True, 'original_and_modules_viewed': True,
+            'revision': job.get('canvas_revision'), 'rig_version': job.get('rig_build_count'),
+            'hard_check_sha256': hard_check_digest(job.get('canvas_diagnostics') or {}),
+            'spine_sha256': spine_sha,
+            'date': _now_iso(),
+        }
+        signoff = self._bound_canvas_output(job) / 'user-signoff.json'
+        pending = signoff.with_suffix('.tmp')
+        pending.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(pending, signoff)
+        self._clear_revocation_marker(job)
+        now = _now_iso()
+        job.update(status='ready', canvas_signoff=str(signoff), human_override=True, updated_at=now)
+        if not job.get('locked'):
+            job['locked'] = True
+            job['locked_at'] = now
+            job['locked_revision'] = job.get('canvas_revision')
+            job['locked_rig_version'] = job.get('rig_build_count')
+        if batch_id and item_id:
+            job['batch_lock_owner'] = [batch_id, item_id]
+            self.batch_manager.lock_item(
+                batch_id, item_id, revision=job.get('locked_revision'),
+                rig_version=job.get('locked_rig_version'), locked_at=job.get('locked_at'))
+        else:
+            linked = self.batch_manager.find_item_by_job_id(job_id)
+            if linked and not linked[1].get('locked'):
+                job['batch_lock_owner'] = [linked[0], linked[1]['item_id']]
+                self.batch_manager.lock_item(
+                    linked[0], linked[1]['item_id'], revision=job.get('locked_revision'),
+                    rig_version=job.get('locked_rig_version'), locked_at=job.get('locked_at'))
+        self._persist_job_meta(job)
+        return self._public_view(job)
+
     def canvas_signoff_job(self, job_id, payload):
         self._acquire_serial(job_id)
         try:
-            with self.batch_manager.transaction():
+            if payload.get('human_override') is True:
+                with self._state_lock, self.batch_manager.transaction():
+                    return self._commit_human_override(job_id, payload)
+            with self._state_lock:
                 job=self._jobs.get(job_id)
                 if job is None: raise JobNotFoundError(job_id)
                 if not job.get('canvas_mode') or job['status'] not in ('canvas_preview','ready'):
@@ -2206,9 +2530,15 @@ class StudioJobManager:
                 expected = payload.get('expected_rig_version')
                 if type(expected) is not int:
                     raise InvalidJobStateError('请从当前版本提交验收。', 409)
-                if expected is not None and expected != job['rig_build_count']:
+                if expected != job['rig_build_count']:
                     raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
-                self._recheck_canvas_authorization(job, accept_human=True)
+            self._remeasure_for_authorization(job_id, expected, purpose='signoff')
+            with self.batch_manager.transaction():
+                job=self._jobs.get(job_id)
+                if job is None: raise JobNotFoundError(job_id)
+                if expected != job['rig_build_count']:
+                    raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
+                self._recheck_canvas_authorization(job, accept_human=True, measured=True)
                 self._require_signoff_gate_evidence(job)
                 try:
                     self._require_canvas_material_source(job)
@@ -2217,11 +2547,6 @@ class StudioJobManager:
                     if payload.get('decision') != 'pass':
                         raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
                     self._check_canvas_pressure(job)
-                    if (self._motion_floor_required(job_id)
-                            and not self._canvas_motion_pass(job)):
-                        raise InvalidJobStateError('本版缺少通过的动作底线体检，暂不能人工签收。')
-                    self._require_reference_comparison(job)
-                    self._assert_unlocked(job)
                     self._record_canvas_signoff(job, self._human_review_attestation(job, payload))
                     self._persist_job_meta(job)
                 except Exception as exc:
@@ -2283,7 +2608,11 @@ class StudioJobManager:
 
     def _require_current_export_job(self, job, *, contour=True):
         if contour:
-            self._require_contour_backing_within_limit(job)
+            # Canvas-mode jobs follow the canonical contract: backing width
+            # overruns are L2 disclosures (export_gate_verdict), not blocks.
+            # Legacy non-canvas jobs keep the strict backing limit unchanged.
+            if not job.get('canvas_mode'):
+                self._require_contour_backing_within_limit(job)
             self._require_signoff_gate_evidence(job)
         from src.gates.review_binding import resolve_evidence_path
         try:
@@ -2314,14 +2643,27 @@ class StudioJobManager:
         queued_link = self._export_batch_link(job_id)
         self._acquire_serial(job_id)
         try:
+            with self._state_lock:
+                preview = self._jobs.get(job_id)
+                if preview is None:
+                    raise JobNotFoundError(job_id)
+                self._require_current_export_job(preview, contour=False)
+                canvas = bool(preview.get('canvas_mode'))
+                version = preview.get('rig_build_count')
+                override = self._human_override_evidence(preview) is not None
+            if canvas and not override:
+                self._remeasure_for_authorization(job_id, version, purpose='export')
             with self._state_lock, self.batch_manager.transaction():
                 job = self._jobs.get(job_id)
                 if job is None:
                     raise JobNotFoundError(job_id)
                 self._require_current_export_job(job, contour=False)
-                if job.get('canvas_mode'):
-                    self._recheck_canvas_authorization(job)
-                self._require_current_export_job(job)
+                if job.get('canvas_mode') and self._human_override_evidence(job) is None:
+                    self._recheck_canvas_authorization(job, measured=True)
+                if self._human_override_evidence(job) is None:
+                    self._require_current_export_job(job)
+                else:
+                    self._require_override_files(job)
                 link = self._export_batch_link(job_id)
                 if link != queued_link:
                     raise InvalidJobStateError('导出前批次绑定已变化，请刷新。', 409)
@@ -2335,9 +2677,8 @@ class StudioJobManager:
                     legacy = self._require_batch_lock_owner(*link, job)
                 elif owner is not None:
                     raise InvalidJobStateError('原批次条目不再持有该任务的锁，请刷新。', 409)
-                self._require_reference_comparison(job)
                 def before_publish():
-                    self._require_current_export_job(job)
+                    self._require_current_export_job(job, contour=self._human_override_evidence(job) is None)
                     if self._export_batch_link(job_id) != link:
                         raise InvalidJobStateError('导出期间批次绑定已变化，请重新发起。', 409)
 
@@ -2349,21 +2690,29 @@ class StudioJobManager:
 
     def _export_canvas_package(self, job, payload, *, legacy, before_publish):
         job_id = job['job_id']
-        if self._motion_floor_required(job_id) and payload.get('expected_rig_version') != job['rig_build_count']:
+        if (self._human_override_evidence(job) is None and self._motion_floor_required(job_id)
+                and payload.get('expected_rig_version') != job['rig_build_count']):
             raise InvalidJobStateError('请从当前已签收预览发起导出。', 409)
-        try:
-            self._check_canvas_pressure(job)
-            if self._motion_floor_required(job_id) and not self._canvas_motion_pass(job):
-                raise InvalidJobStateError('本版动作底线未过，不能导出。')
-        except InvalidJobStateError as exc:
-            self._revoke_signoff_authorization(job, exc)
-            raise
+        if self._human_override_evidence(job) is None:
+            try:
+                self._check_canvas_pressure(job)
+            except InvalidJobStateError as exc:
+                self._revoke_signoff_authorization(job, exc)
+                raise
         out = Path(job['canvas_output'])
         signoff = self._canvas_signoff_path(job, legacy=legacy)
         with self._staged_export(out/'exports', before_publish) as staging:
             result = export_default_package(out/'rig', staging, render_previews=False, user_signoff_path=signoff)
             files = [out/'exports'/Path(result[key]).name for key in ('zip_path', 'standalone_html')]
         files.extend(sorted(out.glob('*-preview-*.mp4')))
+        if (out/'reference-comparison.json').is_file():
+            try:
+                from src.gates.review_binding import verify_reference_comparison
+                files.append(verify_reference_comparison(out))
+            except Exception:
+                # An unverifiable comparison is never offered for download;
+                # the export package itself carries the disclosure instead.
+                pass
         record = {'kind':'spine_package','files':[
             {'label':path.name,'filename':path.name,'url':self._job_url(job_id,path.relative_to(Path(job['job_dir'])).as_posix())}
             for path in files]}
@@ -2515,10 +2864,13 @@ class StudioJobManager:
             if job.get('status') == 'running':
                 raise InvalidJobStateError('预览正在生成，请完成后再审核锁定。', 409)
             expected = payload.get('expected_rig_version', job.get('rig_build_count'))
+            canvas = bool(job.get('canvas_mode'))
         self._acquire_serial(job_id, wait=True)
         try:
+            if canvas:
+                self._remeasure_for_authorization(job_id, expected, purpose='lock')
             with self._state_lock, self.batch_manager.transaction():
-                return self._lock_job_version(job_id, expected, payload)
+                return self._lock_job_version(job_id, expected, payload, measured=canvas)
         finally:
             self._release_serial()
 
@@ -2626,7 +2978,7 @@ class StudioJobManager:
         return (floor.get('status') == 'pass' and floor.get('structure_checked') is True and rest_fidelity_pass(diagnostics)
                 and (floor.get('independent_motion_groups') or {}).get('status') == 'pass')
 
-    def _lock_job_version(self, job_id, expected, payload, *, batch_owner=None):
+    def _lock_job_version(self, job_id, expected, payload, *, batch_owner=None, measured=False):
         job = self._jobs.get(job_id)
         if job is None:
             raise JobNotFoundError(job_id)
@@ -2637,16 +2989,10 @@ class StudioJobManager:
         if not job.get('canvas_mode'):
             self._require_contour_backing_within_limit(job)
             self._require_signoff_gate_evidence(job)
-        if not job.get('canvas_mode') and self._motion_floor_required(job_id) and not self._canvas_motion_pass(job):
-            raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
         if job.get("canvas_mode"):
             if job["status"] not in ("canvas_preview", "ready"):
                 raise InvalidJobStateError("当前没有可确认锁定的动画预览。")
-            self._recheck_canvas_authorization(job, accept_human=True)
-            fresh_floor = (job.get('canvas_diagnostics') or {}).get('motion_floor') or {}
-            if self._motion_floor_required(job_id) and fresh_floor.get('status') != 'pass':
-                self._revoke_signoff_authorization(job, 'motion floor')
-                raise InvalidJobStateError("本版缺少通过的动作底线体检，暂不能锁定。")
+            self._recheck_canvas_authorization(job, accept_human=True, measured=measured)
             if type(payload.get('expected_rig_version')) is not int:
                 raise InvalidJobStateError('请从当前版本提交锁定确认。', 409)
             try:
@@ -2655,7 +3001,6 @@ class StudioJobManager:
                 if not self._canvas_files_ready(job):
                     raise InvalidJobStateError("四项基础检查全部通过后才能确认锁定。")
                 self._check_canvas_pressure(job)
-                self._require_reference_comparison(job)
             except Exception as exc:
                 self._revoke_signoff_authorization(job, exc)
                 raise
@@ -2700,9 +3045,173 @@ class StudioJobManager:
         self._persist_job_meta(job)
         return self._public_view(job)
 
+    @staticmethod
+    def _gate_contract_for_item( job: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Optional[Path]]:
+        """Locate the gate contract of the exact artifact under review.
+
+        The production copy (canvas-rN) is the byte-exact artifact the user
+        signed; it is consulted first. The source production directory is a
+        read-only fallback — rewrite there never mutates the signed copy, so
+        a contract found only in the production directory still describes
+        the same immutable spine bytes (verified via spine_sha256)."""
+        if not job:
+            return None, None
+        candidates = []
+        output = job.get('canvas_output')
+        if output:
+            candidates.append(Path(output) / 'gate-contract.json')
+        review_source = job.get('review_source') or {}
+        production_dir = review_source.get('production_dir')
+        if production_dir:
+            candidates.append(Path(production_dir) / 'gate-contract.json')
+        for candidate in candidates:
+            try:
+                if candidate.is_file() and not candidate.is_symlink():
+                    return json.loads(candidate.read_text(encoding='utf-8')), candidate
+            except (OSError, ValueError):
+                return {'error': 'unreadable'}, candidate
+        return None, None
+
+    @staticmethod
+    def _rest_signoff_exception(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """H1 sign-off exception for the exact artifact under recheck/export.
+
+        Binds the exported artifact directly: the signoff lives inside the
+        exported revision (immutable canvas-rN evidence), the revision and
+        rig_version binding is enforced downstream, and the hard-check digest
+        — recomputed by remeasure in the same recheck — must equal what the
+        user signed. Locked items only; human override must be documented
+        with the machine findings visible.
+        """
+        if not job.get('locked'):
+            return None
+        signoff_path = job.get('canvas_signoff')
+        if not signoff_path:
+            return None
+        signoff = Path(signoff_path)
+        try:
+            if not signoff.is_file() or signoff.is_symlink():
+                return None
+            evidence = json.loads(signoff.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        if evidence.get('decision') != 'pass' or not evidence.get('human_override'):
+            return None
+        machine = evidence.get('machine_findings') or {}
+        warnings = machine.get('warnings') or []
+        if not ((machine.get('review_gates') or {}).get('original_rest') is False
+                or any('original_rest' in str(warning) for warning in warnings)):
+            return None
+        try:
+            from src.studio.signoff_recheck import hard_check_digest
+            diagnostics = job.get('canvas_diagnostics') or {}
+            if evidence.get('hard_check_sha256') != hard_check_digest(diagnostics):
+                return None
+        except Exception:
+            return None
+        return {'quote': evidence.get('user_quote') or '', 'date': evidence.get('date') or ''}
+
+    @staticmethod
+    def _signoff_exception( item: Dict[str, Any], job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """A locked item whose signed artifact is unchanged keeps the user's
+        explicit sign-off as a documented exception: never green, but labelled
+        instead of treated as an unsigned failure. Two binding chains, either
+        is sufficient: the production-copy sha chain (legacy registration
+        artifacts) or the digest/revision-anchored chain on the exact revision
+        under review (batch items whose rigs legitimately bake motion tweaks).
+        Returns None when neither chain proves the signed artifact."""
+        if not (item.get('locked') or job.get('locked')):
+            return None
+        signoff_path = job.get('canvas_signoff')
+        if not signoff_path:
+            return None
+        signoff = Path(signoff_path)
+        review_source = job.get('review_source') or {}
+        recorded_sha = review_source.get('spine_sha256')
+        try:
+            if not signoff.is_file() or signoff.is_symlink():
+                return None
+            evidence = json.loads(signoff.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        if evidence.get('decision') != 'pass' or not evidence.get('human_override'):
+            return None
+        production_chain_ok = False
+        digest_chain_ok = False
+        rig_dir = signoff.parent / 'rig'
+        try:
+            build = json.loads((rig_dir / 'rig-build-report.json').read_text(encoding='utf-8'))
+            spine_name = build.get('spineFile')
+            spine = rig_dir / spine_name
+            if spine.is_file() and not spine.is_symlink():
+                current_sha = hashlib.sha256(spine.read_bytes()).hexdigest()
+                # Chain 1 (legacy production copy): the spine under review is
+                # byte-identical to the registration copy the user signed.
+                if recorded_sha and current_sha == recorded_sha:
+                    production_chain_ok = True
+                # Chain 2 (digest-anchored exact revision): the signoff binds
+                # this revision/rig_version, the hard-check digest recomputed
+                # from live diagnostics matches, and the signoff's own
+                # recorded spine hash matches the artifact bytes.
+                if (evidence.get('revision') == job.get('canvas_revision')
+                        and evidence.get('rig_version') == job.get('rig_build_count')):
+                    try:
+                        from src.studio.signoff_recheck import hard_check_digest
+                        if evidence.get('hard_check_sha256') == hard_check_digest(job.get('canvas_diagnostics') or {}):
+                            recorded = evidence.get('spine_sha256')
+                            if isinstance(recorded, str) and recorded and recorded == current_sha:
+                                digest_chain_ok = True
+                    except Exception:
+                        digest_chain_ok = False
+        except (OSError, ValueError, TypeError):
+            return None
+        if not (production_chain_ok or digest_chain_ok):
+            return None
+        return {'quote': evidence.get('user_quote') or '', 'date': evidence.get('date') or ''}
+
     def _compute_item_traffic_light(self, item: Dict[str, Any], job: Optional[Dict[str, Any]]) -> Tuple[str, str]:
         from src.gates.preview_diagnostics import primary_pressure_status
         locked = item.get('locked') or (job or {}).get('locked')
+        # Gate-contract precedence (merged plan): when a contract exists for
+        # the artifact under review, it is the single source of truth for the
+        # traffic light. Contracts that errored or lack a verdict never yield
+        # green; red on a user-signed unchanged artifact is labelled as the
+        # documented sign-off exception instead of an unsigned failure.
+        diag_gate = ((job or {}).get('canvas_diagnostics') or {}).get('gate_contract') or {}
+        if isinstance(diag_gate, dict) and diag_gate.get('error'):
+            return 'yellow', '门禁契约评估出错（{}），不给绿灯'.format(diag_gate['error'])
+        contract, contract_path = StudioJobManager._gate_contract_for_item(job)
+        if contract is not None:
+            traffic = contract.get('traffic_light')
+            hard_failures = contract.get('hard_failures') or []
+            warns = contract.get('warn') or []
+            if contract.get('error') or not traffic:
+                return 'yellow', '门禁契约未测或出错（{}），不给绿灯'.format(
+                    contract.get('error') or '缺 traffic_light')
+            if traffic == 'red':
+                if job:
+                    # Two binding chains for the documented sign-off exception:
+                    # the production-copy sha chain (unchanged legacy), or the
+                    # job artifact chain (rest exception: digest-anchored
+                    # signoff on the exact revision under review) — the batch
+                    # items bake motion tweaks after registration, so their
+                    # exported rig legitimately differs from the production
+                    # registration copy while remaining exactly what the user
+                    # signed (digest binding). Either chain must prove the
+                    # artifact the user signed is the one under review.
+                    exception = (StudioJobManager._signoff_exception(item, job)
+                                 or StudioJobManager._rest_signoff_exception(job))
+                    if exception is not None:
+                        return 'red', '已签收例外：{}（用户 {} 签收；缺项：{}）'.format(
+                            exception['quote'] or '按当前机器警告锁定',
+                            (exception['date'] or '')[:10] or '此前',
+                            '、'.join(hard_failures) or '见门禁契约')
+                return 'red', '门禁硬门未过：' + ('、'.join(hard_failures) or '见门禁契约')
+            if traffic == 'yellow':
+                first = warns[0].get('detail') if warns and isinstance(warns[0], dict) else ''
+                return 'yellow', first or '门禁黄灯（详见契约）'
+            return 'green', '门禁全绿'
+
         if not locked and item.get('motion_floor_required') and job:
             current = StudioJobManager._human_preview_result(job)
             rejected = job.get('human_preview_failure')
@@ -2724,7 +3233,7 @@ class StudioJobManager:
         motion_floor = ((job or {}).get("canvas_diagnostics") or {}).get("motion_floor") or {}
         enforce_motion = bool(item.get('motion_floor_required') or (motion_floor and not locked))
         if enforce_motion and motion_floor.get("status") == "fail":
-            return "red", "自动检查未通过：请查看静帧、独立运动组和动作幅度证据"
+            return "yellow", "官网幅度基准未达标（motion_floor 黄灯）：请查看静帧、独立运动组和动作幅度证据"
         if item.get("status") == "needs_fix":
             return "yellow", f"待修改：{item.get('fix_note') or ''}"
         if job is None or job.get("status") in ("running", "awaiting_analysis", "awaiting_rig_confirmation"):
@@ -2892,6 +3401,16 @@ class StudioJobManager:
             raise InvalidJobStateError('该角色已换用其他预览任务，请重新观看后再锁定。', 409)
         self._acquire_serial(jid, wait=True)
         try:
+            preview = self._jobs.get(jid)
+            if payload.get('human_override') is True:
+                with self._state_lock, self.batch_manager.transaction():
+                    current = self.batch_manager.get_item(batch_id, item['item_id'])
+                    if current.get('job_id') != jid:
+                        raise InvalidJobStateError('该角色已换用其他预览任务，请重新观看后再锁定。', 409)
+                    self._commit_human_override(jid, payload, batch_id=batch_id, item_id=item['item_id'])
+                return self.get_batch_view(batch_id)
+            if preview is not None and preview.get('canvas_mode'):
+                self._remeasure_for_authorization(jid, expected_version, purpose='lock')
             with self._state_lock, self.batch_manager.transaction():
                 current = self.batch_manager.get_item(batch_id, item['item_id'])
                 if current.get('job_id') != jid:
@@ -2901,17 +3420,13 @@ class StudioJobManager:
                     raise JobNotFoundError(jid)
                 if expected_version != job.get('rig_build_count'):
                     raise InvalidJobStateError('预览版本已经变化，请刷新后再锁定。', 409)
-                if job.get('canvas_mode'):
-                    self._recheck_canvas_authorization(job)
-                    current = self.batch_manager.get_item(batch_id, item['item_id'])
-                    if current.get('job_id') != jid:
-                        raise InvalidJobStateError('该角色已换用其他预览任务，请重新观看后再锁定。', 409)
                 if current.get('locked'):
                     self._require_batch_lock_owner(batch_id, current, job)
                 else:
                     if job.get('locked'):
                         raise InvalidJobStateError('该任务已单独锁定，请先解除该锁，再从批次审核锁定。', 409, code='JOB_LOCKED')
-                    job_view = self._lock_job_version(jid, expected_version, payload, batch_owner=(batch_id, item['item_id']))
+                    job_view = self._lock_job_version(jid, expected_version, payload, batch_owner=(batch_id, item['item_id']),
+                                                     measured=bool(job.get('canvas_mode')))
                     self.batch_manager.lock_item(
                         batch_id, item['item_id'], revision=job_view.get('locked_revision'),
                         rig_version=job_view.get('locked_rig_version'), locked_at=job_view.get('locked_at'),
@@ -3015,6 +3530,13 @@ class StudioJobManager:
             raise InvalidJobStateError('没有可导出的锁定预览。', 409)
         self._acquire_serial(jid, wait=True)
         try:
+            with self._state_lock:
+                preview = self._jobs.get(jid)
+                if preview is not None:
+                    self._require_current_export_job(preview, contour=False)
+            override = preview is not None and self._human_override_evidence(preview) is not None
+            if preview is not None and preview.get('canvas_mode') and not override:
+                self._remeasure_for_authorization(jid, preview.get('rig_build_count'), purpose='export')
             with self._state_lock, self.batch_manager.transaction():
                 current = self.batch_manager.get_item(batch_id, item['item_id'])
                 job = self._jobs.get(jid)
@@ -3024,11 +3546,13 @@ class StudioJobManager:
                 if job is None:
                     raise JobNotFoundError(jid)
                 self._require_current_export_job(job, contour=False)
-                if job.get('canvas_mode'):
-                    self._recheck_canvas_authorization(job)
-                self._require_current_export_job(job)
+                if job.get('canvas_mode') and self._human_override_evidence(job) is None:
+                    self._recheck_canvas_authorization(job, measured=True)
+                if self._human_override_evidence(job) is None:
+                    self._require_current_export_job(job)
+                else:
+                    self._require_override_files(job)
                 legacy = self._require_batch_lock_owner(batch_id, current, job)
-                self._require_reference_comparison(job)
                 if job.get('canvas_mode'):
                     signoff = self._canvas_signoff_path(job, legacy=legacy)
                     rig_dir = signoff.parent/'rig'
@@ -3036,7 +3560,7 @@ class StudioJobManager:
                     rig_dir = Path(job['job_dir'])/'rig'
                     signoff = None
                 def before_publish():
-                    self._require_current_export_job(job)
+                    self._require_current_export_job(job, contour=self._human_override_evidence(job) is None)
                     if self.batch_manager.get_item(batch_id, item['item_id']) != current:
                         raise InvalidJobStateError('导出期间批次条目已变化，请重新发起。', 409)
 

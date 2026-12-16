@@ -259,10 +259,6 @@ class IngestVerifyAlignmentTests(unittest.TestCase):
         self.assertGreater(stats['patched_px'], 0)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class OwnershipBackingSemanticsTests(unittest.TestCase):
     """`_backing_explains_diff` contract for the pure artist-PSD chain: verified
     backing paint may fill ONLY texels the painter's leaf left fully blank.
@@ -314,3 +310,107 @@ class OwnershipBackingSemanticsTests(unittest.TestCase):
         rgba[25, 9] = (9, 9, 9, 255)                    # one deviating backing byte
         diff = np.any(rgba != leaf, axis=-1)
         self.assertFalse(_backing_explains_diff(rgba, leaf, blank_patch, None, diff))
+
+
+class OccludedBackingPlanInputTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=ROOT / '.studio-work', prefix='occbacking-plan-test-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_default_plan_crop_is_a_solid_cutout_only_inside_the_domain(self):
+        import sys
+        sys.path.insert(0, str(ROOT))
+        from src.pipeline.occluded_backing_intake import compute_occluded_mask, plan_occluded_backing
+        run = _make_run(self.root)
+        meta = plan_occluded_backing(run, 'rear', width_px=32, pad_px=16, min_edge=64)
+        self.assertEqual(meta['input_mode'], 'solid_cutout')
+        crop = np.asarray(Image.open(meta['crop_path']).convert('RGBA'))
+        original = np.asarray(Image.open(run / 'psd-foreground.png').convert('RGBA'))
+        mask, _, _ = compute_occluded_mask(run, 'rear', width_px=32)
+        x, y, w, h = meta['crop_bbox']
+        domain = mask[y:y + h, x:x + w] > 0
+        self.assertTrue(domain.any())
+        self.assertTrue(np.all(crop[domain][:, :3] == np.array([255, 0, 255], dtype=np.uint8)))
+        outside = ~domain
+        self.assertTrue(np.array_equal(crop[outside], original[y:y + h, x:x + w][outside]))
+        self.assertIn('纯色区域是待补画孔洞', meta['prompt'])
+
+    def test_visible_context_mode_preserves_the_legacy_crop(self):
+        import sys
+        sys.path.insert(0, str(ROOT))
+        from src.pipeline.occluded_backing_intake import plan_occluded_backing
+        run = _make_run(self.root)
+        meta = plan_occluded_backing(run, 'rear', width_px=32, pad_px=16, min_edge=64,
+                                     input_mode='visible_context')
+        crop = np.asarray(Image.open(meta['crop_path']).convert('RGBA'))
+        original = np.asarray(Image.open(run / 'psd-foreground.png').convert('RGBA'))
+        x, y, w, h = meta['crop_bbox']
+        self.assertTrue(np.array_equal(crop, original[y:y + h, x:x + w]))
+        self.assertNotIn('纯色区域是待补画孔洞', meta['prompt'])
+
+
+class SolidCutoutHoleResidueTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=ROOT / '.studio-work', prefix='occbacking-hole-test-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_ingest_rejects_chroma_hole_residue_inside_backing(self):
+        import sys
+        sys.path.insert(0, str(ROOT))
+        from src.pipeline.occluded_backing_intake import ingest_occluded_backing
+        run = _make_run(self.root)
+        edit, mask, bbox = _make_edit(run)
+        # Simulate a failed solid-cutout edit: the backing domain remains the
+        # exact chroma hole instead of being inpainted.
+        arr = np.asarray(Image.open(edit).convert('RGBA')).copy()
+        x, y, cw, ch = bbox
+        ys, xs = np.mgrid[0:ch, 0:cw]
+        world_x = xs + x
+        world_y = ys + y
+        zone = (world_x >= 120) & (world_x < 150) & (world_y >= 100) & (world_y < 200)
+        arr[zone] = (255, 0, 255, 255)
+        bad = run / 'edit-hole-residue.png'
+        Image.fromarray(arr).save(bad)
+        plan_dir = run / 'occluded-backing' / 'rear' / 'plan'
+        plan_dir.mkdir(parents=True)
+        (plan_dir / 'meta.json').write_text(json.dumps({'input_mode': 'solid_cutout'}))
+        with self.assertRaisesRegex(ValueError, 'chroma hole'):
+            ingest_occluded_backing(run, 'rear', bad, mask, crop_bbox=bbox)
+
+    def test_replay_rejects_receipt_with_chroma_hole_residue(self):
+        import sys
+        sys.path.insert(0, str(ROOT))
+        from src.pipeline.canvas_occluded_backing import replay_occluded_backing
+        from src.pipeline.occluded_backing_intake import backing_record, ingest_occluded_backing
+        run = _make_run(self.root)
+        edit, mask, bbox = _make_edit(run)
+        # First ingest a valid edit so the evidence chain exists.
+        stats = ingest_occluded_backing(run, 'rear', edit, mask, crop_bbox=bbox)
+        self.assertGreater(stats['patched_px'], 0)
+        # Tamper only the preserved edit output so replay reproduces chroma-hole
+        # residue in the backing domain; then force the receipt to declare the
+        # solid-cutout generation mode.
+        piece_dir = run / 'occluded-backing' / 'rear'
+        edit_copy = piece_dir / 'edit-input.png'
+        arr = np.asarray(Image.open(edit_copy).convert('RGBA')).copy()
+        x, y, cw, ch = bbox
+        zone = np.zeros(arr.shape[:2], dtype=bool)
+        ys, xs = np.mgrid[0:ch, 0:cw]
+        zone[(ys + y >= 100) & (ys + y < 200) & (xs + x >= 120) & (xs + x < 150)] = True
+        arr[zone] = (255, 0, 255, 255)
+        Image.fromarray(arr).save(edit_copy)
+        receipt_path = piece_dir / 'receipt.json'
+        receipt = json.loads(receipt_path.read_text())
+        receipt['input_generation'] = {'mode': 'solid_cutout', 'hole_rgb': [255, 0, 255]}
+        receipt['output']['sha256'] = hashlib.sha256(edit_copy.read_bytes()).hexdigest()
+        receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2))
+        record = backing_record(run, 'rear')
+        original = np.asarray(Image.open(run / 'psd-foreground.png').convert('RGBA'))
+        with self.assertRaisesRegex(ValueError, 'chroma-hole'):
+            replay_occluded_backing(record, 'rear', frozenset(), original, root=run, hashes={})
+
+
+if __name__ == '__main__':
+    unittest.main()

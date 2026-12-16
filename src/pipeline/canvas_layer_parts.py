@@ -230,10 +230,23 @@ def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, ha
             layer = entries[ident]
             if mode != 'RGBA' or layer['raw_sha256'] != node['asset_sha256'] or layer['task_id'] != receipt['task_id']:
                 raise ValueError('Canvas result does not match the receipt')
-            if layer['status'] == 'needs_canvas_registration':
+            recipe_probe = layer.get('registration') or {}
+            cropped_lane = (layer['status'] == 'needs_canvas_registration'
+                            and recipe_probe.get('method') == 'cropped-features'
+                            and isinstance(recipe_probe.get('transform'), list)
+                            and isinstance(recipe_probe.get('raw_crop'), list) and len(recipe_probe['raw_crop']) == 4
+                            and isinstance(recipe_probe.get('target_crop'), list) and len(recipe_probe['target_crop']) == 4
+                            and type(recipe_probe.get('residual_px')) in (int, float)
+                            and isinstance(layer.get('transform'), list)
+                            and isinstance(layer.get('image'), str)
+                            and isinstance((layer.get('cleanup') or {}).get('image'), str))
+            if layer['status'] == 'needs_canvas_registration' and not cropped_lane:
                 continue
-            if layer['status'] != 'aligned_pending_review':
+            if (not cropped_lane or not layer.get('image')) and layer['status'] != 'aligned_pending_review':
                 raise ValueError('Canvas layer was not accepted for review')
+            # Cropped-features rows carry the same verified aligned/cleaned
+            # evidence as aligned rows; their crop-pair replay happens in the
+            # ownership verifier. The generic lane replays row['transform'].
             matrix = _registration_matrix(layer['transform'])
             aligned = warp_rgba(raw, matrix, size)
             cleaned, _ = clean_layer(aligned, original)
@@ -246,7 +259,16 @@ def load_canvas_intake(path, digest, *, source_sha256, original, root, cache, ha
             # A generic crop report has no PSD visibility context. Recompute its verdict
             # from the verified assets when the calling PSD validator provides that context.
             rgb_visibility = visible_mask if lineage is None else None
-            quality = assess_canvas_split_quality(report['layers'], aligned_for_gate, original,
+            # Complete cropped-features rows are verified aligned evidence (the
+            # loader replays their aligned/cleaned bytes above); report them to
+            # the quality gate with the aligned status they honestly carry.
+            quality_rows = [dict(row, status='aligned_pending_review')
+                            if (row.get('status') == 'needs_canvas_registration'
+                                and (row.get('registration') or {}).get('method') == 'cropped-features'
+                                and isinstance((row.get('registration') or {}).get('transform'), list))
+                            else row
+                            for row in report['layers']]
+            quality = assess_canvas_split_quality(quality_rows, aligned_for_gate, original,
                                                   is_subsplit=lineage is not None, visible_mask=rgb_visibility)
             stored = report['quality_gate']
             if (not quality['passed'] or (rgb_visibility is None

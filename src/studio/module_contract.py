@@ -265,7 +265,7 @@ def validate_module_contract(payload: Any, *, input_sha256: str,
     by_id, pieces, orders = {}, {}, set()
     allowed = {"id", "role", "motion_type", "parent", "pivot", "motion", "pieces",
                "centerline", "confidence", "static_reason", "side", "representation",
-               "notes", "locked_root", "motion_scale"}
+               "notes", "locked_root", "motion_scale", "pivot_inferred"}
     for module in modules:
         if not isinstance(module, dict):
             raise VisionValidationError("模块必须是对象。")

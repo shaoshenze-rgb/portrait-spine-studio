@@ -89,7 +89,7 @@ def backing_record(run_dir, piece):
 def ingest_occluded_backing(run_dir, piece, edit_image, occluded_mask_png, *,
                             crop_bbox, model=None, canvas_scene_id='',
                             input_node_id='', node_id='', task_id='', parents=(),
-                            check_out=None):
+                            check_out=None, input_generation=None):
     """Verify a Canvas backing inpaint and merge it into the piece's intake texture.
 
     Fail-closed: any verification error raises before any file is rewritten.
@@ -197,6 +197,25 @@ def ingest_occluded_backing(run_dir, piece, edit_image, occluded_mask_png, *,
     aligned[~(mask_roi & (opacity == 255))] = 0
     canonical_patch = np.zeros_like(original)
     canonical_patch[roi] = aligned
+    if input_generation is None:
+        plan_meta_path = run / 'occluded-backing' / piece / 'plan' / 'meta.json'
+        if plan_meta_path.is_file():
+            try:
+                plan_meta = json.loads(plan_meta_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                plan_meta = None
+            if isinstance(plan_meta, dict) and plan_meta.get('input_mode') == 'solid_cutout':
+                input_generation = {'mode': 'solid_cutout', 'hole_rgb': [255, 0, 255]}
+    hole_rgb = None
+    if isinstance(input_generation, dict) and input_generation.get('mode') == 'solid_cutout':
+        hole_rgb = input_generation.get('hole_rgb') or [255, 0, 255]
+    if hole_rgb is not None:
+        hole = np.asarray(hole_rgb, dtype=np.int16)
+        hole_hits = (canonical_patch[..., 3] > 0) & (
+            np.abs(canonical_patch[..., :3].astype(np.int16) - hole).max(axis=2) <= 8)
+        if int(hole_hits.sum()) > 8:
+            raise ValueError('solid-cutout backing retains {} px of the chroma hole; '
+                             'the edit failed to inpaint the backing domain'.format(int(hole_hits.sum())))
     stats = {'registration': measured, 'backing_diagnosis': 'canonical_replay_patch'}
     registration = measured
     patched = int((canonical_patch[..., 3] > 0).sum())
@@ -255,6 +274,7 @@ def ingest_occluded_backing(run_dir, piece, edit_image, occluded_mask_png, *,
         'version': 1,
         'operation': 'occluded-backing',
         'purpose': piece,
+        'input_generation': input_generation,
         'canvas_scene': str(canvas_scene_id or 'occluded-backing'),
         'task_id': str(task_id or 'occluded-backing-intake'),
         'input_node_id': str(input_node_id or piece + '-crop'),
@@ -467,7 +487,23 @@ def _dilate(mask, radius):
     return cv2.dilate(mask.astype(np.uint8), kernel) > 0
 
 
-def plan_occluded_backing(run_dir, piece, *, width_px=64, pad_px=96, min_edge=512):
+def _write_solid_cutout_crop(original, mask, bbox, crop_path, *, hole_rgb=(255, 0, 255)):
+    """Write the AI input crop with the backing domain replaced by one solid
+    chroma hole. The surrounding artwork stays byte-identical for registration
+    and style context; the occluding object's shape inside the fill domain is
+    removed so the model cannot copy it into hidden backing."""
+    x0, y0, width, height = [int(v) for v in bbox]
+    crop = original[y0:y0 + height, x0:x0 + width].copy()
+    hole = mask[y0:y0 + height, x0:x0 + width] > 0
+    if not hole.any():
+        raise ValueError('solid cutout crop has no backing-domain pixels')
+    crop[..., :3] = np.where(hole[..., None], np.asarray(hole_rgb, dtype=np.uint8), crop[..., :3])
+    crop[..., 3] = 255
+    Image.fromarray(crop).save(crop_path)
+
+
+def plan_occluded_backing(run_dir, piece, *, width_px=64, pad_px=96, min_edge=512,
+                          input_mode='solid_cutout', hole_rgb=(255, 0, 255)):
     """Export the crop, mask and prompt needed for one Canvas canvas_edit_image call."""
     run = Path(run_dir).resolve()
     mask, cover, _ = compute_occluded_mask(run, piece, width_px)
@@ -491,14 +527,28 @@ def plan_occluded_backing(run_dir, piece, *, width_px=64, pad_px=96, min_edge=51
     out_dir.mkdir(parents=True, exist_ok=True)
     crop_path = out_dir / 'crop.png'
     mask_path = out_dir / 'mask.png'
-    Image.fromarray(original[y0:y1, x0:x1]).save(crop_path)
+    if input_mode == 'solid_cutout':
+        _write_solid_cutout_crop(original, mask, bbox, crop_path, hole_rgb=hole_rgb)
+    elif input_mode == 'visible_context':
+        Image.fromarray(original[y0:y1, x0:x1]).save(crop_path)
+    else:
+        raise ValueError('unknown occluded-backing input mode: ' + str(input_mode))
     Image.fromarray(mask).save(mask_path)
-    prompt = (
-        '补全这张角色立绘裁图中被遮挡区域的底层内容：保持原画风、线条和配色完全一致，'
-        '只在被上层部件遮住的区域自然地补画被挡住的身体/布料/头发的延续部分。'
-        '不要改变任何已可见的内容，不要添加新的装饰、轮廓线或阴影，不要重绘整张图。')
+    if input_mode == 'solid_cutout':
+        prompt = (
+            '补全这张角色立绘裁图中纯色孔洞区域的底层内容：纯色区域是待补画孔洞，不是可见前景，'
+            '请只在这些纯色孔洞内自然地补画被挡住的身体/布料/头发/装甲的延续部分。'
+            '保持原画风、线条、笔触和配色完全一致，与孔洞周围结构连续。'
+            '不要复制或重绘孔洞外的任何前景物体，不要改变任何非纯色区域，'
+            '不要添加新的装饰、轮廓线或阴影，不要重绘整张图。')
+    else:
+        prompt = (
+            '补全这张角色立绘裁图中被遮挡区域的底层内容：保持原画风、线条和配色完全一致，'
+            '只在被上层部件遮住的区域自然地补画被挡住的身体/布料/头发的延续部分。'
+            '不要改变任何已可见的内容，不要添加新的装饰、轮廓线或阴影，不要重绘整张图。')
     meta = {
         'piece': piece,
+        'input_mode': input_mode,
         'crop_bbox': bbox,
         'crop_bbox_arg': ','.join(str(v) for v in bbox),
         'crop_path': str(crop_path),
