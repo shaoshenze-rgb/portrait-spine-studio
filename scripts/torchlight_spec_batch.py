@@ -1,7 +1,7 @@
-"""Batch driver for the 31-character Torchlight spec export (final packing spec B).
+"""Batch driver for the Torchlight spec export (final packing spec B).
 
 Layout:
-  torchlight-motion-20261216/
+  <package-root>/
     heroes/<hero>/motion/            <- erika/carino/rehan trait-1 only (root)
     heroes/<hero>/motion/<trait-no>[.<region>]/  <- all other traits
     素材交付清单.xlsx CHANGELOG.md SHA256SUMS.txt

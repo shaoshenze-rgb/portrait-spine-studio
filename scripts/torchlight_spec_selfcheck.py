@@ -12,10 +12,11 @@ from scripts.torchlight_spec_verify import verify  # noqa: E402
 MIB = 1048576.0
 
 
-def run_selfcheck(staging_root: Path, selfcheck_dir: Path, trait_map: dict) -> dict:
+def run_selfcheck(staging_root: Path, selfcheck_dir: Path, trait_map: dict, *, package_name: str = "") -> dict:
     staging_root = Path(staging_root)
     selfcheck_dir = Path(selfcheck_dir)
     selfcheck_dir.mkdir(parents=True, exist_ok=True)
+    package_name = package_name or selfcheck_dir.name
     per_char = {}
     hard_fails = []
     over_caps = []
@@ -52,7 +53,7 @@ def run_selfcheck(staging_root: Path, selfcheck_dir: Path, trait_map: dict) -> d
     }
     (selfcheck_dir / "selfcheck-report.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1))
 
-    md = ["# 动态立绘交付自检报告（torchlight-motion-20261216）", ""]
+    md = [f"# 动态立绘交付自检报告（{package_name}）", ""]
     md.append(f"- 角色数：{summary['characters']}")
     md.append(f"- 硬失败数：{summary['hard_fail_count']}")
     md.append(f"- 超参考上限（画质底线内如实记录）：{summary['over_cap_count']}")
@@ -110,9 +111,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--staging", required=True, help="batch staging directory")
     ap.add_argument("--out", required=True, help="selfcheck report output directory")
+    ap.add_argument("--package-name", default="",
+                    help="display name written into the report header; defaults to the output directory name")
     args = ap.parse_args()
     run_selfcheck(
         Path(args.staging).expanduser(),
         Path(args.out).expanduser(),
-        TRAIT_MAP)
+        TRAIT_MAP, package_name=args.package_name)
     print("selfcheck written")

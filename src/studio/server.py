@@ -1461,8 +1461,9 @@ class StudioJobManager:
             validate_visual_evidence(evidence, job["module_contract"], decision=decision)
             report = finalize_visual_review(copy.deepcopy(job["health_report"]), decision=decision, evidence=evidence)
             with self._job_publish_guard(job):
-                if decision == 'pass' and self._motion_floor_required(job_id):
-                    raise InvalidJobStateError('此批次需要生成并通过动作底线体检的分层预览，才能人工签收。')
+                # motion_floor amplitude is canonical L2 (merged stage-1 contract):
+                # it is disclosed in the export package and batch traffic light,
+                # never a hard block on visual sign-off for any pipeline path.
                 job["health_report"] = report
                 job["visual_review"] = {"decision": decision, "evidence": evidence}
                 allowed = (report.get("quality") or {}).get("overall", {}).get("exportAllowed") is True

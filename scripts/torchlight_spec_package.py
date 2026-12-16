@@ -82,12 +82,13 @@ def copy_row_style(ws, src_row: int, dst_row: int, max_col: int) -> None:
 
 
 def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate_replace: set,
-                  template: Path) -> dict:
+                  template: Path, *, package_name: str = "") -> dict:
     pkg_root = Path(pkg_root)
     staging_root = Path(staging_root)
     template = Path(template).expanduser()
     if not template.is_file():
         raise ValueError(f"清单模板不存在，请通过 --template 提供：{template}")
+    package_name = package_name or pkg_root.name
     results = json.loads((staging_root / "batch-results.json").read_text())
     assert len(results) == 31, f"expect 31 results, got {len(results)}"
 
@@ -102,10 +103,10 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
         return json.loads((stage / "motion.params.draft.json").read_text())
 
     # ---- CHANGELOG.md ----
-    cl = ["# torchlight-motion-20261216 动态立绘交付 CHANGELOG", ""]
+    cl = [f"# {package_name} 动态立绘交付 CHANGELOG", ""]
     cl.append("> 多特性子目录（heroes/<id>/motion/<特性号>[.<地区>]/）是美术侧建议，"
               "需开发在 hero.json traits[].motion 指向并确认。")
-    cl.append("> 视频/母帧尺寸与活动范围参数已实测回填；3840×2160 母版定位坐标（matrix/clip）按老板要求留待老板助手结合准确静态坐标填写。")
+    cl.append("> 视频/母帧尺寸与活动范围参数已实测回填；3840×2160 母版定位坐标（matrix/clip）按约定由交付对接方结合准确静态坐标填写。")
     cl.append("")
     lim = {"idle.pc.av1.webm": 4.00, "idle.pc.mp4": 5.00,
            "idle.mobile.av1.webm": 2.00, "idle.mobile.mp4": 3.00}  # 规格上限（MiB）
@@ -119,7 +120,7 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
         cl.append(f"## {num} {r['label']}（{r['lock']}）")
         cl.append(f"- 路径：{trait_rel_dir(r['hero'], r['trait_subdir'])}/")
         if r.get("candidate_replace"):
-            cl.append("- 操作：候选替换·待老板目视决定（清单操作列因模板下拉仅含「替换/新增」暂选「替换」，备注已标明候选）")
+            cl.append("- 操作：候选替换·待人工目视决定（清单操作列因模板下拉仅含「替换/新增」暂选「替换」，备注已标明候选）")
         else:
             cl.append("- 操作：新增")
         cl.append("- 文件：poster.webp + idle.pc.av1.webm + idle.pc.mp4 + idle.mobile.av1.webm + idle.mobile.mp4")
@@ -127,7 +128,7 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
         cl.append(f"- 母帧 frameSize：{r['master'][0]}×{r['master'][1]}；桌面有效 {r['crop'][2]}×{r['crop'][3]}")
         cl.append(f"- 体积：pc.av1 {sizes.get('idle.pc.av1.webm')} / pc.mp4 {sizes.get('idle.pc.mp4')} / "
                   f"mobile.av1 {sizes.get('idle.mobile.av1.webm')} / mobile.mp4 {sizes.get('idle.mobile.mp4')} MiB")
-        cl.append("- 定位参数：matrix/clip 留待老板助手按准确静态坐标回填；尺寸与裁切参数已实测填写")
+        cl.append("- 定位参数：matrix/clip 留待交付对接方按准确静态坐标回填；尺寸与裁切参数已实测填写")
         for o in over:
             cl.append(f"- ⚠ {o}")
         cl.append("")
@@ -162,7 +163,7 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
                 ws.cell(row=row, column=3, value="A-19")
                 ws.cell(row=row, column=4, value=f"{pretty_label(r['label'])} · {SUFFIX_LABEL[fn]}")
                 ws.cell(row=row, column=6, value=display_size(fn, m))
-                note = "候选替换·待老板目视决定" if is_cand else None
+                note = "候选替换·待人工目视决定" if is_cand else None
                 extra = list(r.get("extra_notes") or [])
                 if extra:
                     note = (note + "；" if note else "") + "；".join(extra)
@@ -190,10 +191,11 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
         ws.cell(row=row, column=5, value=scope)
         ws.cell(row=row, column=6, value=display_size(fn, m))
         extra = list(r.get("extra_notes") or [])
-        if r["lock"].startswith("待老板过目"):
-            extra.insert(0, "待老板过目")
-        elif r["lock"] == "已锁":
-            extra.insert(0, "已锁")
+        if r.get("lock"):
+            # Lock/lock-state strings are operational data supplied through the
+            # ops file and batch results; they pass through verbatim and are
+            # never enumerated in this public repository.
+            extra.insert(0, str(r["lock"]))
         ws.cell(row=row, column=7, value="；".join(extra) if extra else None)
         row += 1
     file_rows_written = updated_rows + len(new_rows)
@@ -222,7 +224,7 @@ def build_package(pkg_root: Path, staging_root: Path, trait_map: dict, candidate
         ws2.cell(row=rr, column=12, value=f"{mb['encodedWidth']},{mb['encodedHeight']}")
         ws2.cell(row=rr, column=13, value=f"{mb['visibleWidth']},{mb['visibleHeight']}")
         ws2.cell(row=rr, column=14, value=",".join(str(x) for x in mb["crop"]))
-        ws2.cell(row=rr, column=15, value="matrix/clip 待老板助手按准确静态坐标回填 · " + r["lock"])
+        ws2.cell(row=rr, column=15, value="matrix/clip 待交付对接方按准确静态坐标回填 · " + r["lock"])
 
     active_nums = [n for n in sorted(results) if results[n]["trait_subdir"] == ""]
     for num in active_nums:
@@ -330,11 +332,14 @@ if __name__ == "__main__":
     ap.add_argument("--template", required=True, help="素材交付清单.xlsx template path")
     ap.add_argument("--ops", required=True,
                     help="machine-local operations JSON (candidate_replace flags)")
+    ap.add_argument("--package-name", default="",
+                    help="display name written into CHANGELOG.md; defaults to the package directory name")
     args = ap.parse_args()
     ops = load_ops(args.ops)
     candidate_replace = {num for num, entry in ops.items() if entry.get("candidate_replace")}
     out = build_package(
         Path(args.pkg).expanduser(),
         Path(args.staging).expanduser(),
-        TRAIT_MAP, candidate_replace, Path(args.template))
+        TRAIT_MAP, candidate_replace, Path(args.template),
+        package_name=getattr(args, "package_name", "") or Path(args.pkg).expanduser().name)
     print(json.dumps(out, ensure_ascii=False, indent=1))
