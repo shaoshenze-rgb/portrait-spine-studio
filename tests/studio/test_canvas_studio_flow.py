@@ -724,7 +724,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         failures = hard_check_failures(internal['canvas_diagnostics'])
         # sanity: the planted diagnostics do produce exactly one H1 red
         self.assertEqual([row.get('gate') for row in failures], ['H1_rest_fidelity'])
-        with patch.object(manager, '_refresh_signoff_hard_checks', lambda j: None):
+        with patch.object(manager, '_remeasure_for_authorization', lambda *a, **k: None):
             manager._recheck_canvas_authorization(internal)
         # a second red (H2 ownership inversion, high confidence) hard-blocks
         # even though the exception exists
@@ -740,7 +740,7 @@ class CanvasStudioFlowTests(unittest.TestCase):
         non_h1 = [row for row in failures if row.get('gate') != 'H1_rest_fidelity']
         if not non_h1:
             self.skipTest('synthetic diagnostics do not produce a second canonical red')
-        with patch.object(manager, '_refresh_signoff_hard_checks', lambda j: None):
+        with patch.object(manager, '_remeasure_for_authorization', lambda *a, **k: None):
             with self.assertRaises(Exception) as caught:
                 manager._recheck_canvas_authorization(internal)
             self.assertNotEqual(getattr(caught.exception, 'failures', None), [])
