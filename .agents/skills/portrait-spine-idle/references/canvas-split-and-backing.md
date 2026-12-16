@@ -16,4 +16,3 @@
   5. **canvas 拆层链 ingest 必须显式传 `--parent node_id,raw_sha256,task_id` 血缘三元组**（三元组从 `canvas-intake/<cid>/verified*/import-report.json` 对应层取）；漏传时 produce 的 `replay_occluded_backing` 按 references 非空而 parents 为空 fail-closed，整批分层 invalid（29 号实测 2026-12-11）。纯 PSD 链无 canvas references，不需要 `--parent`。
   6. **补画合法域 = 画师原叶空白（painter-blank，2026-12-10 起硬语义）**：AI 补画只允许写进 rear 件被上层静止覆盖、且**画师原叶栅格 alpha ≤ 15** 的像素。画师已经画过的像素永远以原叶为准——即使解剖拆分把它分给了兄弟件（如 10 号颈下胸甲），也不接受 backing 改写；auto-bridge 的合成垫色不算画师内容，verified backing 可以替换它。`_backing_explains_diff` 按此逐像素判定：纹理与原叶的差异只有落在 painter-blank 域内才可由 backing 解释，否则 fail-closed。
   不适用：开放空气补画（如 scarf 尾尖后方延伸）——没有任何上层覆盖，静止会改变画面，契约明确拒绝（11 号 fillhole 实测被拒）。画师把整片身体画满的解剖拆分角色（10/11 号实测）painter-blank 域为 0，没有可补的合法 AI backing 域，「无域可补」是正确结论不是缺陷。补底以外的去底或半透明 FX 沿用 `apply-edit-patch --alpha-mode inpaint_alpha`。不补透明空域，不改可见原画。
-
