@@ -83,17 +83,18 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
       : job?.motion_floor_required && (motion?.status !== 'pass' || !motion.structure_checked);
     const failedGates = Object.entries(job?.human_preview?.gates || {})
       .filter(([, value]) => value === false).map(([key]) => generalChecks[key] || key);
+    const humanOverride = failedGates.length > 0 || Boolean(motionFailed);
     const signoffReason = signoffBlockReason({
       dirty, locked, watched: get('canvasWatched').checked,
       // The reference comparison is optional supporting evidence (motion
       // floor is L2 yellow) — never a signoff or export precondition.
       needsComparison: false,
       comparisonWatched: get('canvasReferenceWatched').checked,
-      failedGates,
+      failedGates, humanOverride,
     });
     get('btnCanvasSignoff').disabled = Boolean(signoffReason);
     get('btnCanvasSignoff').title = signoffReason === '先保存烘焙' || signoffReason.startsWith('未通过') ? signoffReason : '';
-    get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || motionFailed;
+    get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || (!job?.human_override && motionFailed);
     get('canvasMakeComparison').disabled = locked || dirty;
     get('canvasGlobal').disabled = locked;
     get('canvasReset').disabled = locked || !initial;
@@ -381,12 +382,21 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     } finally { if (!pending.signal.aborted) drawActionState(); }
   }
 
-  async function post(action, data, target, selection) {
+  function tweakPayload() {
+    return {
+      layers: Object.fromEntries(rows.map((row, index) => [row.name, {drawOrder:rows.length - 1 - index, enabled:row.enabled}])),
+      modules: Object.fromEntries([...scales].map(([driver, value]) => [driver, {motion_ratio:value}])),
+      global_motion_scale: overall,
+    };
+  }
+
+  async function post(action, data, target, selection, {apply = true} = {}) {
     const binding = selection.batchId ? {expected_batch_id:selection.batchId, expected_item_id:selection.itemId} : {};
     const next = await request('/api/jobs/' + encodeURIComponent(target.job_id) + '/' + action,
       {method:'POST',body:JSON.stringify({...data, ...binding, expected_job_id:target.job_id, expected_rig_version:target.rig_version})});
-    if (!selection.isCurrent() || next.job_id !== target.job_id || job !== target) return null;
-    await onJob(next);
+    if (!selection.isCurrent() || next.job_id !== target.job_id) return null;
+    if (apply) await onJob(next);
+    else job = next;
     return next;
   }
 
@@ -414,38 +424,48 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     }
   }
 
+  function showFailure(text) {
+    message(text);
+    const alert = document.getElementById('bwLockAlert');
+    if (!alert) return;
+    alert.hidden = !text;
+    alert.textContent = text || '';
+  }
+
   async function save(signAfter = false) {
-    if (isLocked()) return;
-    if (signAfter && signoffBlockReason({
-      dirty: isDirty(), locked: false, watched: get('canvasWatched').checked,
-      needsComparison: Boolean(job?.motion_floor_required),
-      comparisonWatched: get('canvasReferenceWatched').checked,
-    })) {
-      selectTab('Review'); message(isDirty() ? '先保存烘焙' : '请先实际观看并完成验收声明。'); return;
-    }
-    const activate = requiresActivation();
-    let target = job;
+    if (!job) { showFailure('预览还没准备好，请等画面出来后再操作。'); return; }
+    if (job.locked || job.status === 'running') { showFailure('这个角色已经锁定或正在处理。'); return; }
+    const watched = get('canvasWatched').checked;
+    const compared = get('canvasReferenceWatched').checked;
+    if (signAfter && !watched) { showFailure('请先确认已观看完整循环并对照原画和拆层。'); return; }
+    const target = job;
     const selection = captureSelection(target.job_id);
-    if (!selection.isCurrent()) return;
+    if (!selection.isCurrent()) { showFailure('当前角色已经切换，请重新勾选后再试。'); return; }
     busy = true; drawActionState();
     try {
+      let current = target;
       if (isDirty()) {
         message('保存烘焙中，仍可观看左侧预览。');
-        const layers = Object.fromEntries(rows.map((row, index) => [row.name, {drawOrder:rows.length - 1 - index, enabled:row.enabled}]));
-        const modules = Object.fromEntries([...scales].map(([driver, value]) => [driver, {motion_ratio:value}]));
-        target = await post('layer-tweaks', {layers, modules, global_motion_scale:overall}, target, selection);
+        current = await post('layer-tweaks', tweakPayload(), target, selection, {apply:false});
+        if (!current) throw new Error('保存未完成，因为页面已切换到其他角色。');
       }
-      if (!target || !selection.isCurrent() || job !== target) return;
-      if (signAfter && activate) { selectTab('Review'); message('原本静止的部位已激活，请重新看完并确认这版。'); return; }
-      if (signAfter) {
-        message('正在保存验收记录…');
-        const signed = await post('user-signoff', {decision:'pass',
-          full_loop_observed:get('canvasWatched').checked, original_and_modules_viewed:get('canvasWatched').checked,
-          reference_comparison_observed:get('canvasReferenceWatched').checked}, target, selection);
-        if (!signed || !selection.isCurrent() || job !== signed) return;
-        selectTab('Review'); message('验收已记录，尚未导出。');
-      } else { message('已保存。请核对本版的实际动作。'); }
-    } catch (error) { if (selection.isCurrent()) message(error.message); }
+      if (!selection.isCurrent()) throw new Error('当前角色已经切换，操作没有提交。');
+      if (!signAfter) {
+        if (current !== target) void onJob(current);
+        showFailure('');
+        message('已保存。请核对本版的实际动作。');
+        return;
+      }
+      message('正在保存验收记录…');
+      const signed = await post('user-signoff', {decision:'pass', human_override:true,
+        full_loop_observed:watched, original_and_modules_viewed:watched,
+        reference_comparison_observed:compared}, current, selection, {apply:false});
+      if (!signed) throw new Error('验收没有提交，因为页面已切换到其他角色。');
+      await onJob(signed);
+      selectTab('Review');
+      showFailure('');
+      message('验收已记录，尚未导出。');
+    } catch (error) { showFailure(error.message || '操作失败'); }
     finally { busy = false; drawActionState(); }
   }
 
@@ -518,6 +538,33 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     render,
     loadedPreview() {
       return ready && job && !isDirty() ? { jobId: job.job_id, version: job.rig_build_count } : null;
+    },
+    previewFacts() {
+      return {
+        jobId: job?.job_id ?? null,
+        version: job?.rig_build_count ?? null,
+        ready: Boolean(ready && job),
+        dirty: Boolean(job) && isDirty(),
+        busy,
+      };
+    },
+    isBusy: () => busy,
+    async saveIfDirty() {
+      if (!job) throw new Error('预览还没准备好，请等画面出来后再锁定。');
+      if (!isDirty()) return job;
+      if (job.locked) throw new Error('这个角色已经锁定。');
+      const target = job;
+      const selection = captureSelection(target.job_id);
+      if (!selection.isCurrent()) throw new Error('当前角色已经切换，请重新勾选后再锁定。');
+      busy = true; drawActionState();
+      try {
+        const next = await post('layer-tweaks', tweakPayload(), target, selection, {apply:false});
+        if (!next) throw new Error('保存未完成，因为页面已切换到其他角色。请重新勾选后再锁定。');
+        void onJob(next);
+        return next;
+      } finally {
+        busy = false; drawActionState();
+      }
     },
     hide() {
       if (!job) return;
