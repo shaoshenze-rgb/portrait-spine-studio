@@ -1100,20 +1100,55 @@ def _export_transparent_frames(
     }
 
 
-def _snapshot_files(directory: Path) -> set:
-    if not directory.is_dir():
-        return set()
-    return {path.resolve() for path in directory.rglob('*') if path.is_file() and not path.is_symlink()}
+class _OutputTransaction:
+    """Rollback only this export's declared output paths on failure.
 
+    Video encoders open their destination with ``-y`` and can truncate an
+    existing file before reporting an error.  A name-only snapshot cannot
+    restore that file and a directory-wide cleanup can remove another export's
+    concurrent output, so keep backups for the exact paths each operation may
+    write and restore them atomically on failure.
+    """
 
-def _discard_new_files(directory: Path, before: set) -> None:
-    if not directory.is_dir():
-        return
-    for path in directory.rglob('*'):
-        if path.is_symlink() or not path.is_file():
-            continue
-        if path.resolve() not in before:
-            path.unlink()
+    def __init__(self, directory: Path, relative_paths: Iterable[str]) -> None:
+        self.directory = directory.resolve()
+        self._relative_paths = tuple(relative_paths)
+        self._tmp = tempfile.TemporaryDirectory(prefix="cindy-export-backup-")
+        self._backup_root = Path(self._tmp.name)
+        self._backups: Dict[Path, Path] = {}
+        self._symlinks: Dict[Path, str] = {}
+        for relative in self._relative_paths:
+            target = self.directory / relative
+            if target.is_symlink():
+                self._symlinks[target] = os.readlink(target)
+                continue
+            if not target.is_file():
+                continue
+            backup = self._backup_root / relative
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, backup)
+            self._backups[target] = backup
+
+    def rollback(self) -> None:
+        for target in set(self._backups) | set(self._symlinks):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            if target in self._backups:
+                shutil.copy2(self._backups[target], target)
+            else:
+                target.symlink_to(self._symlinks[target])
+        declared = set(self._backups) | set(self._symlinks)
+        for relative in self._relative_paths:
+            target = self.directory / relative
+            if target in declared:
+                continue
+            if target.exists() or target.is_symlink():
+                target.unlink()
+
+    def close(self) -> None:
+        self._tmp.cleanup()
+
 
 
 def export_job_with_profile(
@@ -1165,7 +1200,11 @@ def export_job_with_profile(
     torchlight_meta: Optional[Dict[str, Any]] = None
     video_errors: List[str] = []
     if "torchlight_web" in formats:
-        before_video = _snapshot_files(odir)
+        torchlight_outputs = [
+            "idle-high-packed.mp4", "idle-mobile-packed.mp4", "poster.webp",
+            "media.json", "reference-comparison.mp4",
+        ]
+        transaction = _OutputTransaction(odir, torchlight_outputs)
         try:
             tl_res = export_torchlight_web_package(
                 rdir,
@@ -1196,8 +1235,10 @@ def export_job_with_profile(
                               "label": "官网并排对比视频 (reference-comparison.mp4)",
                               "path": fp, "filename": Path(fp).name})
         except Exception as exc:
-            _discard_new_files(odir, before_video)
+            transaction.rollback()
             video_errors.append(f"视频未生成，不影响工程包：{exc}")
+        finally:
+            transaction.close()
 
     need_frames = bool(formats & {"transparent_web", "preview_mp4"})
     fitted_frames = None
@@ -1227,7 +1268,11 @@ def export_job_with_profile(
             video_errors.append(f"视频未生成，不影响工程包：{exc}")
             fitted_frames = None
     if fitted_frames is not None and "transparent_web" in formats:
-        before_video = _snapshot_files(odir)
+        transparent_outputs = [
+            f"{char_name}-poster.webp", f"{char_name}-alpha-vp9.webm",
+            f"{char_name}-packed-h264.mp4", f"{char_name}-packed-av1.mp4",
+        ]
+        transaction = _OutputTransaction(odir, transparent_outputs)
         try:
             web_res = _export_transparent_frames(
                 fitted_frames,
@@ -1248,10 +1293,13 @@ def export_job_with_profile(
                 if fp:
                     files.append({"format": "transparent_web", "label": flabel, "path": fp, "filename": Path(fp).name})
         except Exception as exc:
-            _discard_new_files(odir, before_video)
+            transaction.rollback()
             video_errors.append(f"视频未生成，不影响工程包：{exc}")
+        finally:
+            transaction.close()
     if fitted_frames is not None and "preview_mp4" in formats:
-        before_video = _snapshot_files(odir)
+        preview_outputs = [f"{char_name}-preview-dark.mp4", f"{char_name}-preview-light.mp4"]
+        transaction = _OutputTransaction(odir, preview_outputs)
         try:
             dark_mp4 = write_preview_mp4(
                 fitted_frames, odir / f"{char_name}-preview-dark.mp4", bg=(17, 17, 17), fps=fps, ffmpeg_bin=ff
@@ -1262,8 +1310,10 @@ def export_job_with_profile(
             files.append({"format": "preview_mp4", "label": "深底预览视频 (.mp4)", "path": str(dark_mp4), "filename": dark_mp4.name})
             files.append({"format": "preview_mp4", "label": "浅底预览视频 (.mp4)", "path": str(light_mp4), "filename": light_mp4.name})
         except Exception as exc:
-            _discard_new_files(odir, before_video)
+            transaction.rollback()
             video_errors.append(f"视频未生成，不影响工程包：{exc}")
+        finally:
+            transaction.close()
 
     if video_errors and "spine_package" not in formats and "standalone_html" not in formats:
         raise RuntimeError(video_errors[0])
