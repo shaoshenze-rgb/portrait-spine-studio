@@ -49,3 +49,13 @@ description: 触发词「spine动画」；用户说“spine动画”或“Spine�
 ## 导出（R7）
 
 仅在用户明确审核并授权导出后执行，脚本需要真实签收文件，不代填。火炬官网规格走 `scripts/torchlight_spec_batch.py`（60 fps、8 秒 480 帧整循环、左彩右灰拼接、`poster.webp` + 桌面／手机 AV1 WebM 与 H.264 MP4 五件套、自适应 CRF），验收用 `scripts/torchlight_spec_verify.py`。Studio 工作台其他格式（4K、VP9 WebM、Spine 4.2 ZIP、独立 HTML）经批准的锁定项由 `scripts/batch_portrait.py export` 导出并出 manifest。
+
+## Your own rules
+
+### Spine 立绘抠图以 Figma 版为干净基准（迁自账号记忆 feedback_spine-cutout-follow-figma.md，2026-12-02）
+
+2026-12-02 用户反馈某张立绘的抠图不干净：应去掉的黑色区域没扣掉，干净程度不如用户在 Figma 里的抠图。
+
+**Why:** 原图里的大片黑色墨笔触、灰紫溅墨、白底属于背景装饰，用户的 Figma 成品已去掉；保留它们会让动画立绘显脏。
+
+**How to apply:** 做 Spine 立绘拆层/绑定时，先对照用户 Figma 里的对应抠图，确定哪些背景墨迹要移除（只留角色、武器、地面岩石、贴身特效和少量近身碎块），静帧基准 = 原图去掉这些背景后的结果；有 Figma 参考时主动对照，不要等用户指出。
