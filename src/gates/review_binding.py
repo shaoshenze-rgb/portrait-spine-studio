@@ -520,7 +520,33 @@ def verify_preview_material_source(policy):
         return
     reports = [Path(path) for path in evidence if Path(path).name == 'import-report.json']
     if not reports:
-        raise ExportApprovalError('画布回件缺少已通过的入库证据。')
+        # A pure artist-PSD intake never goes through the Canvas handoff, so
+        # no import-report.json lands inside the evidence digest map. Its
+        # preparation writes one at the intake root that anchors the same
+        # file family; discover it by walking up from the evidence files and
+        # accept it as the intake evidence anchor. Content digests still bind
+        # every byte — the report only answers the provenance question.
+        candidates = []
+        for path in evidence:
+            current = Path(path).parent
+            while True:
+                if (current / 'import-report.json').is_file():
+                    candidates.append(current / 'import-report.json')
+                    break
+                if current.parent == current:
+                    break
+                current = current.parent
+        if candidates:
+            # A legitimately split intake drops every evidence file under one
+            # preparation root. Multiple distinct roots or no shared ancestor
+            # at all is a hand-assembled fake: fail closed rather than anchor
+            # on whichever report was found first.
+            roots = {candidate.parent for candidate in candidates}
+            if len(roots) == 1:
+                reports = [candidates[0]]
+                evidence = dict(evidence, **{str(candidates[0]): _stream_sha256(candidates[0])})
+    if not reports:
+        raise ExportApprovalError('回件缺少已通过的入库证据。')
     for path, digest in evidence.items():
         target = Path(path)
         directory = next((report.parent for report in reports if target.is_relative_to(report.parent)), None)
@@ -536,10 +562,18 @@ def verify_preview_material_source(policy):
         if not target.is_absolute():
             raise ExportApprovalError('画布回件入库状态不再有效。')
         checked = resolve_evidence_path(target, root=root)
-        with checked.open('rb') as stream:
-            data = stream.read(24 * 1024 * 1024 + 1)
-        if len(data) > 24 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+        if _stream_sha256(checked) != digest:
             raise ExportApprovalError('画布回件入库证据已改变，请重新生成预览。')
+
+
+def _stream_sha256(path):
+    """Content digest of any size: real artist PSDs run to hundreds of MB,
+    so verification streams in chunks instead of capping the read."""
+    state = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            state.update(chunk)
+    return state.hexdigest()
 
 
 def _ensure_user_signoff(rdir, signoff_path, health_report_path=None):

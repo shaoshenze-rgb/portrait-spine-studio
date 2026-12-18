@@ -73,10 +73,31 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     return label === '已复核' ? '' : label;
   }
 
+  function tweakInFlight() {
+    return ['queued', 'running', 'rechecking'].includes(job?.tweak_state?.status);
+  }
+
+  function progressText() {
+    if (job?.signoff_state?.status === 'running') return '正在后台复核这版的画面质量，一般需要几分钟；页面可以照常使用。';
+    if (job?.tweak_state?.status === 'rechecking') return '新预览已生成，正在后台复核画面质量，一般需要几分钟；左边画面已可观看，复核完成后可以验收。';
+    if (tweakInFlight()) return '正在后台生成新预览（左边画面仍可观看）；完成后会刷新并可以验收。';
+    return '';
+  }
+
+  function failureText() {
+    if (job?.tweak_state?.status === 'failed' && job.tweak_state.error) {
+      return '生成新预览失败：' + job.tweak_state.error;
+    }
+    if (job?.signoff_state?.status === 'failed' && job.signoff_state.error) {
+      return '验收复核未通过：' + job.signoff_state.error;
+    }
+    return '';
+  }
+
   function drawActionState() {
     const dirty = isDirty();
-    const locked = isLocked();
-    get('btnCanvasTweaks').disabled = locked || !dirty;
+    const locked = isLocked() || tweakInFlight() || job?.signoff_state?.status === 'running';
+    get('btnCanvasTweaks').disabled = busy || !dirty || Boolean(job?.locked);
     get('btnCanvasTweaks').classList.toggle('cw-dirty', dirty && !locked);
     const motion = job?.canvas_diagnostics?.motion_floor;
     const motionFailed = job?.human_preview ? !job.human_preview.passed
@@ -92,8 +113,18 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
       comparisonWatched: get('canvasReferenceWatched').checked,
       failedGates, humanOverride,
     });
-    get('btnCanvasSignoff').disabled = Boolean(signoffReason);
-    get('btnCanvasSignoff').title = signoffReason === '先保存烘焙' || signoffReason.startsWith('未通过') ? signoffReason : '';
+    const waiting = progressText();
+    const recheckError = job?.recheck_error || '';
+    // Do not disable the button just because this version has not been
+    // rechecked yet. A normal accept starts that recheck. Override, which
+    // does not measure, is only sent after a recheck has already finished
+    // and the gates are actually red.
+    const blocked = signoffReason
+      || (tweakInFlight() ? '新预览正在后台生成，完成后请重新观看再验收。'
+         : job?.signoff_state?.status === 'running' ? '验收复核正在进行中，请稍候。'
+         : '');
+    get('btnCanvasSignoff').disabled = Boolean(blocked);
+    get('btnCanvasSignoff').title = blocked || (recheckError ? ('上次复检没有完成：' + recheckError) : '');
     get('canvasReviewExport').disabled = busy || !job?.canvas_signed || dirty || (!job?.human_override && motionFailed);
     get('canvasMakeComparison').disabled = locked || dirty;
     get('canvasGlobal').disabled = locked;
@@ -101,14 +132,23 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     for (const control of get('canvasControlScroll').querySelectorAll('[data-local-control]')) {
       control.disabled = locked || control.dataset.inactive === 'true';
     }
-    get('canvasLiveBadge').textContent = job?.locked ? '已锁定 🔒' : busy || job?.status === 'running' ? '保存烘焙中'
-      : ready ? (job?.human_preview?.label || '实时预览') : '载入中';
+    get('canvasLiveBadge').textContent = job?.locked ? '已锁定 🔒'
+      : job?.tweak_state?.status === 'rechecking' ? '正在后台复核画面质量'
+      : job?.signoff_state?.status === 'running' ? '正在后台复核验收'
+      : tweakInFlight() ? '正在后台生成预览'
+      : busy || job?.status === 'running' ? '正在后台生成预览'
+      : ready ? (job?.human_preview?.label || '实时预览') : '载入中…';
+    const asyncFailure = failureText();
+    if (asyncFailure && !editingMessage) {
+      const alert = document.getElementById('bwLockAlert');
+      if (alert) { alert.hidden = false; alert.textContent = asyncFailure; }
+    }
     if (!editingMessage) {
       const reviewLabel = agentReviewLabel(job);
       get('canvasWorkbenchMessage').textContent = job?.locked
-        ? '该角色已确认锁定防误改；如需继续调参请先点上方「解锁」。'
-        : dirty ? '先保存烘焙，再确认锁定。'
-        : reviewLabel ? '自查提示：' + reviewLabel + '。不影响你直接签收。' : get('canvasWorkbenchMessage').textContent;
+        ? '这个角色已通过验收，为避免误改已锁定；想继续调整请先点上方的「解锁」。'
+        : dirty ? '改动还没保存：先点「保存实时微调」，再「通过验收」。'
+        : reviewLabel ? '自查提示：' + reviewLabel + '。不影响你直接验收。' : get('canvasWorkbenchMessage').textContent;
     }
     onStatus({ busy: busy || job?.status === 'running', ready });
   }
@@ -263,13 +303,24 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const reviewChecks = (general || pendingReview) ? generalChecks
       : job.human_preview ? { original_rest: '静帧保留原画', independent_motion: '至少两个独立运动组' } : stageChecks;
     const results = job.human_preview?.gates || general || job.canvas_checks;
+    let failedCount = 0, unknownCount = 0;
     for (const listId of ['canvasHardChecks', 'canvasReviewChecks']) {
       get(listId).replaceChildren(...Object.entries(reviewChecks).map(([key, text]) => {
         const pass = results?.[key];
+        if (pass === false) failedCount += 1;
+        else if (pass !== true) unknownCount += 1;
         const label = gateStatusLabel(key, pass, job.human_preview?.unmeasured_gates);
         const prefix = pass === true ? '✓ ' : pass === false ? '！' : label + ' · ';
         return element('li', pass === false ? 'cw-check-fail' : '', prefix + text);
       }));
+    }
+    const verdict = get('canvasReviewVerdict');
+    if (verdict) {
+      verdict.textContent = failedCount
+        ? `体检结果：有 ${failedCount} 项没通过，需要先修好才能验收。逐项问题见下面清单；修好后重新预览，满意再点下方「通过验收」。`
+        : unknownCount
+        ? `体检结果：机器还在检查中（${unknownCount} 项未完成），等灰灯变绿后再验收。`
+        : '体检结果：机器检查全部通过。亲眼看过完整循环、对照过原画后，就可以点下方「通过验收」。';
     }
     const warnings = [...(job.canvas_diagnostics?.cleanup?.warnings ?? []), ...(job.canvas_diagnostics?.exposure_stress?.warnings ?? [])];
     const reviewNotes = visibleReviewNotes(job.human_preview, job.canvas_diagnostics);
@@ -279,12 +330,12 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
       const [base,high] = ['1.0x','1.5x'].map(key=>pressure.levels[key].peak_exposure_px);
       const primaryFailed = pressure.levels['1.0x'].largest_region_px > pressure.threshold_px;
       const ghost = job.canvas_diagnostics?.dynamic_silhouette_ghost?.levels?.['1.5x']?.largest_region_px;
-      result.textContent = '全身露底压力：100% '+base+' px'+(job.human_preview?'（提示）':primaryFailed?' · 待修':' · 通过')+
-        '；150% '+high+' px（仅提示）'+(ghost == null ? '' : '；150% 重影 '+ghost+' px（仅提示）');
+      result.textContent = '露底自检：100% 动作 '+base+' 像素'+(job.human_preview?'（仅供参考）':primaryFailed?' · 待修':' · 没问题')+
+        '；150% 动作 '+high+' 像素（仅供参考）'+(ghost == null ? '' : '；150% 重影 '+ghost+' 像素（仅供参考）');
     } else { result.textContent = '当前版本未生成压力体检，请重新保存预览。'; }
     const labels = new Map(rows.map(row => [row.name, row.label]));
     const banner = get('canvasLayerWarningStatus'); banner.hidden = !warnings.length && !reviewNotes.length && motion?.status !== 'fail';
-    banner.textContent = [motion?.status === 'fail' ? (job.human_preview ? '动作提示 · 查看「检查与导出」' : '动作底线未过 · 查看「检查与导出」') : '',
+    banner.textContent = [motion?.status === 'fail' ? '动作幅度有提醒 · 详见「检查与导出」（不影响验收）' : '',
       reviewNotes.length ? '提示：' + reviewNotes.join('；') : '',
       warnings.length ? warnings.length + ' 条分层提醒 · 建议查看接缝特写' : ''].filter(Boolean).join('；');
     get('canvasLayerWarnings').replaceChildren(...reviewNotes.map(line => element('li', '', '提示：' + line)), ...warnings.map(warning => {
@@ -445,26 +496,43 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     try {
       let current = target;
       if (isDirty()) {
-        message('保存烘焙中，仍可观看左侧预览。');
         current = await post('layer-tweaks', tweakPayload(), target, selection, {apply:false});
         if (!current) throw new Error('保存未完成，因为页面已切换到其他角色。');
+        if (current !== target) void onJob(current);
       }
       if (!selection.isCurrent()) throw new Error('当前角色已经切换，操作没有提交。');
+      const savingQueued = ['queued', 'running'].includes(current?.tweak_state?.status);
+      if (isDirty() && savingQueued) reference = serialize();
       if (!signAfter) {
-        if (current !== target) void onJob(current);
         showFailure('');
-        message('已保存。请核对本版的实际动作。');
+        if (savingQueued) {
+          message('参数已保存，正在后台生成新预览，完成后会自动刷新；左边画面仍可观看。');
+        } else {
+          message('已保存。请核对本版的实际动作。');
+        }
         return;
       }
-      message('正在保存验收记录…');
-      const signed = await post('user-signoff', {decision:'pass', human_override:true,
+      if (savingQueued || tweakInFlight()) {
+        message('参数已保存。新预览正在后台生成，完成后请重新看一遍画面，再点「通过验收」。');
+        return;
+      }
+      message('验收已提交，正在后台复核画面质量，一般需要几分钟；页面可以照常使用。');
+      // hard_red is the canonical H1–H5 result from the server. An
+      // unmeasured human gate or a yellow motion-floor miss must stay on
+      // the normal accept path.
+      const overrideNow = current?.hard_red === true && current?.recheck_done === true;
+      const signed = await post('user-signoff', {decision:'pass', human_override:overrideNow,
         full_loop_observed:watched, original_and_modules_viewed:watched,
         reference_comparison_observed:compared}, current, selection, {apply:false});
       if (!signed) throw new Error('验收没有提交，因为页面已切换到其他角色。');
       await onJob(signed);
       selectTab('Review');
       showFailure('');
-      message('验收已记录，尚未导出。');
+      if (signed?.locked) {
+        message('已通过验收，尚未导出。需要正式文件时，请在「检查与导出」页点导出按钮。');
+      } else {
+        message('验收已提交，正在后台复核；完成后这里会显示结果，页面可以照常使用。');
+      }
     } catch (error) { showFailure(error.message || '操作失败'); }
     finally { busy = false; drawActionState(); }
   }
@@ -550,17 +618,20 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     },
     isBusy: () => busy,
     async saveIfDirty() {
-      if (!job) throw new Error('预览还没准备好，请等画面出来后再锁定。');
+      if (!job) throw new Error('预览还没准备好，请等画面出来后再验收。');
       if (!isDirty()) return job;
       if (job.locked) throw new Error('这个角色已经锁定。');
       const target = job;
       const selection = captureSelection(target.job_id);
-      if (!selection.isCurrent()) throw new Error('当前角色已经切换，请重新勾选后再锁定。');
+      if (!selection.isCurrent()) throw new Error('当前角色已经切换，请重新勾选后再验收。');
       busy = true; drawActionState();
       try {
         const next = await post('layer-tweaks', tweakPayload(), target, selection, {apply:false});
-        if (!next) throw new Error('保存未完成，因为页面已切换到其他角色。请重新勾选后再锁定。');
+        if (!next) throw new Error('保存未完成，因为页面已切换到其他角色。请重新勾选后再验收。');
         void onJob(next);
+        if (['queued', 'running'].includes(next?.tweak_state?.status)) {
+          throw new Error('参数已保存，新预览正在后台生成；等画面刷新、确认看过之后，再点「通过验收」。');
+        }
         return next;
       } finally {
         busy = false; drawActionState();

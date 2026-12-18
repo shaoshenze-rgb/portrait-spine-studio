@@ -501,8 +501,14 @@ def export_disclosures(diagnostics: dict, *, canvas_size=None) -> list:
     return [dict(row) for row in (verdict.get('warn') or [])]
 
 
-def format_hard_check_failure(failures: list) -> str:
-    lines = ['硬检查未通过，未写入签收。']
+def format_hard_check_failure(failures: list, *, purpose: str = 'signoff') -> str:
+    heads = {
+        'signoff': '机器检查未通过，本次不能通过验收。',
+        'lock': '机器检查未通过，本次不能通过验收。',
+        'export': '机器检查未通过，不能导出。',
+        'selfcheck': '机器检查未通过，本次不能通过验收。',
+    }
+    lines = [heads.get(purpose, heads['signoff'])]
     for item in failures:
         places = []
         for location in item.get('locations') or []:
@@ -724,8 +730,29 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
     verify_recorded_image_digests(material, parts_dir)
     source = bound_original_source(material, diagnostics)
     recorded_evidence = _verify_immutable_evidence_digests(diagnostics, out=out, parts_dir=parts_dir)
-    with Image.open(source) as image:
-        original = np.asarray(image.convert('RGBA'))
+    # The evidence root resolves intake-relative references (normalization
+    # records, contour masks) exactly as the bake did: extend past the canvas
+    # output directory when the original intake lives outside it.
+    recorded_plan_early = Path(str(diagnostics.get('plan') or ''))
+    evidence_root = out
+    if recorded_plan_early.is_file():
+        try:
+            recorded_plan_early.resolve().relative_to(out.resolve())
+        except ValueError:
+            evidence_root = recorded_plan_early.parent
+    original_source = Path(str(material.get('originalSource') or ''))
+    if original_source.is_absolute():
+        evidence_root = Path(os.path.commonpath([str(evidence_root), str(original_source)]))
+    if 'solidAlphaNormalization' in material:
+        # Same comparison source as the bake (canvas_to_spine render_preview):
+        # materials with a solid-alpha normalization record must be judged
+        # against the normalized artwork, never the raw intake bytes. The H1
+        # threshold itself is unchanged — only the gauge alignment is fixed.
+        from src.pipeline.canvas_layer_cleanup import read_canvas_source
+        original = read_canvas_source(material, evidence_root)
+    else:
+        with Image.open(source) as image:
+            original = np.asarray(image.convert('RGBA'))
     stress_dir = out / 'stress-baseline'
     stress_renderer = SpineRenderer(stress_dir) if (stress_dir / 'rig-build-report.json').is_file() else renderer
     staging = Path(tempfile.mkdtemp(prefix='.remeasure-staging-', dir=str(out)))
@@ -747,15 +774,6 @@ def remeasure_canvas_diagnostics(canvas_output: Path, base: dict | None = None) 
         plan_path = baked_plan if baked_plan.is_file() else recorded_plan
         if not spec_path.is_file() or not plan_path.is_file() or 'spineFile' not in report:
             raise ValueError('重跑硬检查缺少当前骨骼规格、动作计划或骨架文件。')
-        evidence_root = out
-        if recorded_plan.is_file():
-            try:
-                recorded_plan.resolve().relative_to(out.resolve())
-            except ValueError:
-                evidence_root = recorded_plan.parent
-        original_source = Path(str(material.get('originalSource') or ''))
-        if original_source.is_absolute():
-            evidence_root = Path(os.path.commonpath([str(evidence_root), str(original_source)]))
         from src.gates.motion_floor import inspect_motion_floor
         spec = json.loads(spec_path.read_text(encoding='utf-8'))
         plan = json.loads(plan_path.read_text(encoding='utf-8'))

@@ -33,8 +33,24 @@ def bake_motion_revision(source: Path, destination: Path, *, rows, layers, modul
         if not parts_file.is_file():
             parts_file = source / 'parts' / 'parts.json'
         if parts_file.is_file():
-            _copy_file(parts_file, destination / parts_file.relative_to(source))
+            parts_parent = parts_file.parent
+            for entry in parts_parent.iterdir():
+                if entry.is_symlink():
+                    continue
+                target = destination / entry.relative_to(source)
+                if entry.is_dir():
+                    _copy_tree(entry, target)
+                else:
+                    _copy_file(entry, target)
         baked = _bake_spine(baseline, rows, layers, modules, global_scale, spec, spine_name)
+        # The published rig was measured against the source revision's final
+        # material. When that material is the contour-backed copy, the new
+        # revision must carry the same directory: otherwise the recheck
+        # falls back to prepared/parts and judges a different manifest than
+        # the rig was built from.
+        backing = source / 'contour-backing'
+        if backing.is_dir() and not backing.is_symlink():
+            _copy_tree(backing, destination / 'contour-backing')
         _write_baked(destination, html_paths, baked)
         return baked
     except Exception:
@@ -135,6 +151,57 @@ def _write_baked(revision: Path, html_paths, baked) -> None:
         if html_path != target:
             _copy_file(html_path, target)
         _replace_embedded_spine(target, baked['spine'])
+    _refresh_motion_evidence_digests(revision)
+
+
+def _refresh_motion_evidence_digests(revision: Path) -> None:
+    """The reuse bake rewrites the spine; derived previews it does not ship.
+    Copied build-time digests must never accuse the rewritten spine or missing
+    derived artifacts of tampering: re-record the spine digest honestly, and
+    drop entries for derived render products the new revision does not carry —
+    the mandatory chained recheck re-derives and re-records them before
+    acceptance of this version can complete."""
+    import hashlib
+    diagnostics_path = revision / 'preview-diagnostics.json'
+    if diagnostics_path.is_symlink() or not diagnostics_path.is_file():
+        return
+    try:
+        diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return
+    evidence = dict(diagnostics.get('motion_evidence_sha256') or {})
+    if not evidence:
+        return
+    spine = revision / 'rig' / diagnostics.get('rig_file', '')
+    rig_dir = revision / 'rig'
+    spine_files = [p for p in rig_dir.glob('*.spine.json') if p.is_file() and not p.is_symlink() and p.name != 'live.spine.json']
+    spine_file = spine_files[0] if spine_files else None
+    if spine_file is not None and evidence.get('spine'):
+        evidence['spine'] = hashlib.sha256(spine_file.read_bytes()).hexdigest()
+    # The parts digest must name the material this revision publishes.
+    # bake_motion_revision copies contour-backing when the source has it, so
+    # the final material stays the backed manifest the rig was built from.
+    # A revision without that directory really does publish prepared/parts;
+    # recording the source's old digest against it would be a false tamper.
+    from src.studio.signoff_recheck import final_material_parts_dir
+    try:
+        parts_file = final_material_parts_dir(revision) / 'parts.json'
+    except ValueError:
+        parts_file = None
+    if parts_file is not None and evidence.get('parts'):
+        evidence['parts'] = hashlib.sha256(parts_file.read_bytes()).hexdigest()
+    for name in ('preview_dark', 'preview_light', 'stress_150'):
+        if name not in evidence:
+            continue
+        file = revision / {
+            'preview_dark': f"{diagnostics.get('character')}-preview-dark.mp4",
+            'preview_light': f"{diagnostics.get('character')}-preview-light.mp4",
+            'stress_150': 'stress-150-frame.jpg',
+        }[name]
+        if not file.is_file():
+            evidence.pop(name, None)
+    diagnostics['motion_evidence_sha256'] = evidence
+    diagnostics_path.write_text(json.dumps(diagnostics, ensure_ascii=False), encoding='utf-8')
 
 
 def _apply_layer_requests(rows, layers):

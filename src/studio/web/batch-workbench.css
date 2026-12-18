@@ -69,6 +69,11 @@
 .bw-btn-warn { background: rgba(251, 191, 36, .14); border-color: rgba(251, 191, 36, .5); color: var(--bw-yellow); }
 .bw-btn-warn:hover:not(:disabled) { background: rgba(251, 191, 36, .24); }
 
+.bw-light-legend { padding:6px 10px; border-bottom:1px solid var(--bw-line); color:var(--bw-muted); font-size:11.5px; }
+.bw-light-legend summary { cursor:pointer; }
+.bw-light-legend ul { margin:6px 0 4px; padding-inline-start:16px; list-style:none; }
+.bw-light-legend li { display:flex; align-items:center; gap:6px; margin:3px 0; }
+.bw-export-panel details summary { cursor:pointer; font-size:13px; font-weight:600; color:var(--bw-ink); padding:2px 0 8px; }
 .bw-export-panel {
   margin-top: 10px;
   padding: 14px 16px;
@@ -230,7 +235,7 @@
 .bw-review-info { display: flex; flex-direction: column; gap: 3px; min-width: 220px; }
 .bw-review-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; justify-content: flex-end; }
 .bw-fix-input { min-width: 220px; flex: 1; max-width: 360px; }
-.bw-empty-stage {
+.bw-empty-stage { white-space: pre-line;
   background: var(--bw-panel);
   border: 1px dashed var(--bw-line);
   border-radius: 14px;

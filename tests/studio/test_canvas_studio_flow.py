@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import urllib.request
@@ -13,6 +14,27 @@ from src.studio.batch_manager import BatchManager
 
 HUMAN_APPROVAL = {'reviewer':'test-human', 'full_loop_observed':True, 'original_and_modules_viewed':True,
                   'reference_comparison_observed':True}
+
+
+def wait_job_state(case, url, job_id, key, timeout=30):
+    """Poll GET /api/jobs/<id> until the async worker state (signoff_state or
+    tweak_state) leaves queued/running/None and return the terminal state dict.
+    The pixel remeasure and tweak bake run in background threads now, so test
+    assertions about outcomes must wait here instead of reading the POST body."""
+    deadline = time.time() + timeout
+    state = {}
+    while time.time() < deadline:
+        with urllib.request.urlopen(url + '/api/jobs/' + job_id, timeout=10) as response:
+            state = json.load(response).get(key) or {}
+        if state.get('status') not in (None, 'queued', 'running'):
+            return state
+        time.sleep(0.05)
+    case.fail('{} never reached a terminal state within {}s: {}'.format(key, timeout, state))
+
+
+def fetch_job(url, job_id):
+    with urllib.request.urlopen(url + '/api/jobs/' + job_id, timeout=10) as response:
+        return json.load(response)
 
 class CanvasStudioFlowTests(unittest.TestCase):
     def setUp(self):
@@ -39,6 +61,45 @@ class CanvasStudioFlowTests(unittest.TestCase):
         try:
             with urllib.request.urlopen(req,timeout=120) as response:return response.status,json.load(response)
         except urllib.error.HTTPError as e:return e.code,json.load(e)
+    def wait_signoff(self, path, timeout=30):
+        """Terminal signoff_state for the machine (non-override) signoff worker."""
+        job_id = path.rsplit('/', 1)[-1]
+        state = wait_job_state(self, self.url, job_id, 'signoff_state', timeout)
+        # The terminal state is persisted just before the worker releases the
+        # studio serial slot; joining the thread here keeps a finished signoff
+        # from racing the next job creation (STUDIO_BUSY) in tight loops.
+        thread = self.manager._signoff_threads.get(job_id)
+        if thread is not None:
+            thread.join(timeout)
+        return state
+
+    def wait_tweak(self, path, timeout=30):
+        """Terminal tweak_state for the background bake worker."""
+        job_id = path.rsplit('/', 1)[-1]
+        state = wait_job_state(self, self.url, job_id, 'tweak_state', timeout)
+        thread = self.manager._tweak_threads.get(job_id)
+        if thread is not None:
+            thread.join(timeout)
+        return state
+
+    def signoff_and_wait(self, path, payload, *, expect=200):
+        """Post a machine signoff and drain it: the cheap validation still
+        answers synchronously, but verdict + lock write are background work."""
+        status, outcome = self.post(path + '/user-signoff', payload)
+        self.assertEqual(status, expect, outcome)
+        if status == 200 and (outcome.get('signoff_state') or {}).get('status') in ('queued', 'running'):
+            outcome['signoff_state'] = self.wait_signoff(path)
+        return status, outcome
+
+    def bake_and_wait(self, path, payload):
+        """Post layer-tweaks and drain the background bake. 'done' means the
+        rig_version advanced; 'unchanged' means the same version was kept."""
+        status, job = self.post(path + '/layer-tweaks', payload)
+        self.assertEqual(status, 200, job)
+        state = self.wait_tweak(path)
+        self.assertIn(state.get('status'), ('done', 'unchanged', 'failed'), state)
+        return fetch_job(self.url, path.rsplit('/', 1)[-1]), state
+
     def preview_fixture(self):
         _, job = self.post('/api/jobs', {'filename': 'sample.png', 'image_base64': base64.b64encode(self.source.read_bytes()).decode()})
         path = '/api/jobs/' + job['job_id']
@@ -134,9 +195,12 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 # the export package instead of silently dropping.
                 job['canvas_diagnostics']['cleanup']['contour_backing'] = report
                 approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
-                status, outcome = self.post(path + '/user-signoff', approval)
+                status, outcome = self.signoff_and_wait(path, approval)
                 self.assertNotEqual(outcome.get('errorCode'), 'CONTOUR_BACKING_LIMIT')
                 self.assertEqual(status, 200, outcome)
+                state = outcome['signoff_state']
+                self.assertEqual(state['status'], 'done', state.get('error'))
+                self.assertIsNone(state.get('error'))
                 from src.studio.signoff_recheck import export_disclosures
                 disclosures = export_disclosures(job['canvas_diagnostics'])
                 self.assertTrue(any('backing' in str(row.get('code')) for row in disclosures), disclosures)
@@ -168,9 +232,20 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     self.manager._persist_job_meta(job)
                     approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
                     status, outcome = self.post(path + '/' + endpoint, approval)
-                    self.assertEqual(status, 409, outcome)
-                    self.assertIn(outcome.get('errorCode'),
-                                  ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
+                    if endpoint == 'user-signoff' and status == 200:
+                        # The machine signoff path validates cheap structural
+                        # problems synchronously; lenient-policy cases that
+                        # pass shape validation are adjudicated by the
+                        # background remeasure + canonical verdict instead.
+                        # Either way the mutation must fail — never record.
+                        state = self.wait_signoff(path)
+                        self.assertEqual(state['status'], 'failed', state)
+                        self.assertTrue(state.get('error'), state)
+                        self.assertNotIn('errorCode', outcome)
+                    else:
+                        self.assertEqual(status, 409, outcome)
+                        self.assertIn(outcome.get('errorCode'),
+                                      ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
                     self.assertFalse(job.get('locked'))
                     self.assertFalse(job.get('exports'))
 
@@ -220,6 +295,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
                 status, outcome = self.post(path + '/' + endpoint, approval)
                 self.assertNotEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                if endpoint == 'user-signoff' and status == 200:
+                    self.wait_signoff(path)
 
         for bad in ({'original_rest': True},
                     {'original_rest': True, 'independent_motion': False},
@@ -240,7 +317,25 @@ class CanvasStudioFlowTests(unittest.TestCase):
                     self.manager._persist_job_meta(job)
                     approval = dict(HUMAN_APPROVAL, expected_rig_version=job['rig_build_count'], decision='pass')
                     status, outcome = self.post(path + '/' + endpoint, approval)
-                    self.assertNotEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                    if endpoint == 'user-signoff':
+                        # New contract: incomplete or shape-invalid evidence
+                        # (missing keys / non-boolean values) is cheap
+                        # structural validation and rejects synchronously on
+                        # the machine signoff path. Shape-valid boolean
+                        # values pass validation and are re-adjudicated in
+                        # the background by the canonical H1-H5 verdict —
+                        # never by the legacy evidence check.
+                        shape_invalid = sorted(bad.keys()) != sorted(['original_rest', 'independent_motion']) or any(
+                            type(value) is not bool and value is not None for value in bad.values())
+                        if shape_invalid:
+                            self.assertEqual(status, 409, outcome)
+                            self.assertEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                        else:
+                            self.assertNotEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
+                            if status == 200:
+                                self.wait_signoff(path)
+                    else:
+                        self.assertNotEqual(outcome.get('errorCode'), 'SIGNOFF_GATE_EVIDENCE_REQUIRED', outcome)
 
     def test_general_rig_contract_scrubbed_diagnostics_cannot_be_signed(self):
         # The contract — not the caller-editable diagnostics — decides whether
@@ -263,9 +358,17 @@ class CanvasStudioFlowTests(unittest.TestCase):
         for endpoint in ('user-signoff', 'lock', 'export'):
             with self.subTest(endpoint=endpoint):
                 status, outcome = self.post(path + '/' + endpoint, approval)
-                self.assertEqual(status, 409, outcome)
-                self.assertIn(outcome.get('errorCode'),
-                              ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
+                if endpoint == 'user-signoff' and status == 200:
+                    # Missing six-gate evidence rejects synchronously; if the
+                    # scrubbed shape still passes cheap validation the
+                    # background remeasure verdict must refuse it instead.
+                    state = self.wait_signoff(path)
+                    self.assertEqual(state['status'], 'failed', state)
+                    self.assertTrue(state.get('error'), state)
+                else:
+                    self.assertEqual(status, 409, outcome)
+                    self.assertIn(outcome.get('errorCode'),
+                                  ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), outcome)
         self.assertFalse(job.get('locked'))
         self.assertFalse(job.get('exports'))
 
@@ -491,8 +594,17 @@ class CanvasStudioFlowTests(unittest.TestCase):
         for endpoint in ('user-signoff', 'lock'):
             status, result = self.post(path + '/' + endpoint,
                                        {'expected_rig_version': job['rig_version'], 'decision': 'pass', **HUMAN_APPROVAL})
-            self.assertEqual(status, 409, result)
-            self.assertIn('分层来源校验', result['message'])
+            if endpoint == 'user-signoff' and status == 200:
+                # The machine signoff now answers immediately and runs the
+                # material-source recheck in the background: the same refusal
+                # wording arrives as the terminal failure text instead of in
+                # the HTTP response body.
+                state = self.wait_signoff(path)
+                self.assertEqual(state['status'], 'failed', state)
+                self.assertIn('分层来源校验', state.get('error') or '')
+            else:
+                self.assertEqual(status, 409, result)
+                self.assertIn('分层来源校验', result['message'])
         self.assertFalse((Path(restored['canvas_output'])/'user-signoff.json').exists())
         self.assertFalse(restored.get('locked'))
 
@@ -575,6 +687,12 @@ class CanvasStudioFlowTests(unittest.TestCase):
         # evidence contract, never by motion_floor amplitude.
         status, detail = self.post(path + '/user-signoff', {'decision': 'pass', 'expected_rig_version':job['rig_version']})
         self.assertNotIn('动作底线', detail.get('message', '') if isinstance(detail, dict) else '')
+        if status == 200 and (detail.get('signoff_state') or {}).get('status') in ('queued', 'running'):
+            # Drain the background recheck so it cannot race the lock and
+            # re-generation exercised below; its verdict is irrelevant here —
+            # this test only pins that motion-floor amplitude never decides.
+            final = self.wait_signoff(path)
+            self.assertNotIn('动作底线', final.get('error') or '')
         # Lock is likewise decided by canonical H1-H5 hard gates only; any
         # refusal must not cite the motion floor amplitude.
         try:
@@ -659,6 +777,10 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 patch.object(StudioJobManager, '_canvas_motion_pass', return_value=True):
             status, detail = self.post(path+'/user-signoff', approval)
             self.assertEqual(status, 200, detail)
+            # The recheck and signoff write happen in the background worker;
+            # the post returning 200 only means the submission was accepted.
+            state = self.wait_signoff(path)
+            self.assertEqual(state['status'], 'done', state.get('error'))
         signoff_path = Path(internal['canvas_output'])/'user-signoff.json'
         self.assertTrue(signoff_path.exists())
         signoff = json.loads(signoff_path.read_text())
@@ -948,6 +1070,8 @@ class CanvasStudioFlowTests(unittest.TestCase):
         path, _, job = self.preview_fixture()
         binding = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version'], **HUMAN_APPROVAL}
         self.assertEqual(self.post(path+'/user-signoff', {**binding, 'decision':'pass'})[0], 200)
+        signed = self.wait_signoff(path)
+        self.assertEqual(signed['status'], 'done', signed.get('error'))
         internal = self.server.job_manager._jobs[job['job_id']]
         job_path = Path(internal['job_dir'])/'job-state.json'
         changed = {**json.loads(job_path.read_bytes()), 'character':'new-identity'}
@@ -1022,7 +1146,12 @@ class CanvasStudioFlowTests(unittest.TestCase):
         with urllib.request.urlopen(self.url+head['thumb_url']) as response:
             self.assertEqual(response.read(8),b'\x89PNG\r\n\x1a\n')
         status,job=self.post(path+'/layer-tweaks',{'expected_job_id':job['job_id'],'expected_rig_version':job['rig_version'],'layers':{'head':{'drawOrder':0},'body':{'drawOrder':2},'flame':{'effect_mode':'omit'}},'modules':{'head':{'motion_scale':.5}},'global_motion_scale':1.8})
-        self.assertEqual(status,200,job);self.assertFalse(next(p for p in job['canvas_layers'] if p['name']=='flame')['enabled'])
+        self.assertEqual(status,200,job)
+        # The save returns immediately; the bake itself runs in the background.
+        first_bake = self.wait_tweak(path)
+        self.assertEqual(first_bake['status'], 'done', first_bake.get('error'))
+        job = fetch_job(self.url, job['job_id'])
+        self.assertFalse(next(p for p in job['canvas_layers'] if p['name']=='flame')['enabled'])
         self.assertEqual(next(p for p in job['canvas_layers'] if p['name']=='head')['baked_motion_scale'],.9)
         self.assertEqual(job['canvas_global_motion_scale'],1.8)
         with urllib.request.urlopen(self.url+job['canvas_live_rig_url']) as response:
@@ -1033,14 +1162,31 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.assertEqual(status,409)
         version = {'expected_job_id':job['job_id'], 'expected_rig_version':job['rig_version']}
         blocked, blocked_body = self.post(path+'/user-signoff', {'decision':'pass', **version, **HUMAN_APPROVAL})
-        self.assertNotEqual(blocked, 200, blocked_body)
+        # The machine signoff submission itself is accepted; the tweaked rig's
+        # hard-check verdict refuses it in the background worker instead of
+        # the HTTP response. Cheap validation failures would still answer
+        # synchronously with a non-200 status.
+        if blocked == 200:
+            blocked_state = self.wait_signoff(path)
+            self.assertEqual(blocked_state['status'], 'failed', blocked_state)
+            self.assertTrue(blocked_state.get('error'), blocked_state)
+        else:
+            self.assertIn(blocked, (400, 409), blocked_body)
+        self.assertNotEqual(fetch_job(self.url, job['job_id'])['status'], 'ready')
         status,job=self.post(path+'/layer-tweaks',{**version, 'layers':{
             'head': {'drawOrder': head['drawOrder']}, 'body': {'drawOrder': body['drawOrder']},
             'flame': {'enabled': True, 'effect_mode': 'keep'}},
             'modules': {'head': {'motion_ratio': 1}}, 'global_motion_scale': 1})
         self.assertEqual(status,200,job)
+        second_bake = self.wait_tweak(path)
+        self.assertEqual(second_bake['status'], 'done', second_bake.get('error'))
+        job = fetch_job(self.url, job['job_id'])
         status,job=self.post(path+'/user-signoff',{'decision':'pass','expected_rig_version':job['rig_version'],**HUMAN_APPROVAL})
-        self.assertEqual(status,200,job);self.assertEqual(job['status'],'ready')
+        self.assertEqual(status,200,job)
+        final_signoff = self.wait_signoff(path)
+        self.assertEqual(final_signoff['status'], 'done', final_signoff.get('error'))
+        job = fetch_job(self.url, job['job_id'])
+        self.assertEqual(job['status'],'ready')
         self.assertTrue(job['canvas_signed'])
         self.assertFalse(job['exports'])
         with urllib.request.urlopen(self.url+path) as response:

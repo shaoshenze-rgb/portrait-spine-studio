@@ -35,33 +35,77 @@ CHAIN_ISLAND_MIN_AREA = 500
 
 
 def _hardware_modules(contract):
-    controlled = {row["id"] for row in contract["modules"] if row.get("partClass") == "hardware"}
-    for contact in contract.get("contacts", []):
-        if contact["type"] in ("grip", "secondary_grip"):
-            controlled.update((contact["a"]["module"], contact["b"]["module"]))
+    """Hardware pieces measured against rigid-body limits.
+
+    Grip contact endpoints are NOT dragged into the hardware group: the hand
+    or arm holding a weapon is a body part and keeps its normal body motion
+    budget. Only pieces classified as hardware (weapons, armor pieces,
+    devices) face the rigid-body measurement below. General-rig compilations
+    tag every module with a partClass; contracts without the tag fall back
+    to the role classification the compiler uses, so pre-partClass
+    productions measure the same pieces."""
+    controlled = {
+        row["id"]
+        for row in contract["modules"]
+        if row.get("partClass") == "hardware"
+        or ("partClass" not in row and row.get("role") in ("weapon", "armor"))
+    }
     return {row["id"]: row for row in contract["modules"] if row["id"] in controlled}
 
 
+def _attached_hardware_hosts(contract, modules, targets, runtime):
+    """Resolve the host module each hardware piece is attached to.
+
+    A hardware piece mounted on a moving host (a gripped weapon on the hand,
+    armor strapped to the torso) is judged by its rotation residual against
+    that host's bone instead of the absolute world rotation: when the host
+    arm or torso swings naturally and the piece just follows, the piece did
+    not deform or slip. Pieces whose host is itself hardware (stacked
+    attachments) keep the absolute measurement."""
+    host_of = {}
+    for contact in contract.get("contacts", []):
+        if contact.get("type") not in ("grip", "secondary_grip", "attachment"):
+            continue
+        a_mid, b_mid = contact["a"]["module"], contact["b"]["module"]
+        piece_mid = b_mid if b_mid in targets else (a_mid if a_mid in targets else None)
+        host_mid = a_mid if piece_mid == b_mid else b_mid
+        if piece_mid is None or host_mid in targets:
+            continue
+        host_row = next((row for row in contract["modules"] if row["id"] == host_mid), None)
+        if host_row is not None and host_row.get("bone") in runtime.by_name:
+            host_of[piece_mid] = runtime.by_name[host_row["bone"]]
+    return host_of
+
+
 def hardware_world_violations(skeleton, contract, duration, fps, contours=None, *, pose_type=None):
-    """Check baked world angles and native-pixel travel, including ancestor motion."""
+    """Check baked rotation residuals and native-pixel travel, including ancestor motion."""
     modules = _hardware_modules(contract)
     if not modules:
         return []
     from .module_rig import articulated_grounded_hosts, integrated_sway_weapons
 
+    by_id = {row['id']: row for row in contract['modules']}
     sway = integrated_sway_weapons(contract)
     articulated = articulated_grounded_hosts(contract, pose_type=pose_type)
     sway_hosts = {
         modules[mid].get('parent')
         for mid in sway
-        if modules.get(modules[mid].get('parent'), {}).get('partClass') != 'hardware'
+        if by_id.get(modules[mid].get('parent'), {}).get('partClass') != 'hardware'
     }
     runtime = Skeleton(skeleton)
     targets = {mid: runtime.by_name[module["bone"]] for mid, module in modules.items()}
+    host_of = _attached_hardware_hosts(contract, modules, targets, runtime)
     runtime.apply("idle", 0.)
     rest = {mid: math.atan2(bone.c, bone.a) for mid, bone in targets.items()}
+    host_rest = {mid: math.atan2(bone.c, bone.a) for mid, bone in host_of.items()}
     rest_matrix = {mid: bone.matrix().copy() for mid, bone in targets.items()}
     rest_inverse = {mid: np.linalg.inv(matrix[:, :2]) for mid, matrix in rest_matrix.items()}
+    # Pieces with a resolved host are measured inside the host frame: at rest,
+    # where every contour and grip point sits relative to the host bone. The
+    # host's own natural swing then cancels out of both rotation and travel,
+    # while independent piece motion stays fully measured.
+    host_rest_frame = {mid: bone.matrix().copy() for mid, bone in host_of.items()}
+    host_rest_frame_inv = {mid: np.linalg.inv(matrix[:, :2]) for mid, matrix in host_rest_frame.items()}
     # A planted two-leg stance shifts the entire held group with the torso.
     # Its own grip travel remains bounded relative to the declared host.
     host_local_grip = {}
@@ -73,6 +117,12 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None, 
     contours = contours or {}
     points = []
     for name, item in contours.items():
+        # Contours of pieces outside the hardware measurement set are a legacy
+        # recording artifact: the grip-endpoint over-inclusion wrote hulls for
+        # body parts that were never meant to face rigid travel caps. The
+        # same boundary the rotation and distortion checks use applies here.
+        if item["module"] not in modules:
+            continue
         bone = runtime.by_name[item["bone"]]
         origin = bone.matrix()
         world = np.asarray(item["world"])
@@ -83,7 +133,15 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None, 
         time = min(duration, index / (fps * 4))
         runtime.apply("idle", time)
         for mid, bone in targets.items():
-            angle = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - rest[mid]), 360.))
+            host_bone = host_of.get(mid)
+            if host_bone is not None:
+                # Residual rotation against the host this piece is attached to:
+                # the host's own swing cancels out, independent piece rotation does not.
+                piece_delta = math.remainder(math.degrees(math.atan2(bone.c, bone.a) - rest[mid]), 360.)
+                host_delta = math.remainder(math.degrees(math.atan2(host_bone.c, host_bone.a) - host_rest[mid]), 360.)
+                angle = abs(math.remainder(piece_delta - host_delta, 360.))
+            else:
+                angle = abs(math.remainder(math.degrees(math.atan2(bone.c, bone.a) - rest[mid]), 360.))
             if angle > HARDWARE_WORLD_LIMIT_DEG + 1e-6 and angle > angles.get(mid, (0., 0.))[0]:
                 angles[mid] = (angle, time)
             matrix = bone.matrix()
@@ -102,10 +160,24 @@ def hardware_world_violations(skeleton, contract, duration, fps, contours=None, 
                 if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
                     travel[mid] = distance, time
         for mid, bone, local, world in points:
-            if mid in sway or (mid in (articulated | sway_hosts) and modules[mid].get('partClass') != 'hardware'):
+            if mid in sway or (mid in (articulated | sway_hosts)
+                               and by_id.get(mid, {}).get('partClass') != 'hardware'):
                 continue
             matrix = bone.matrix()
-            distance = float(np.linalg.norm(local @ matrix[:, :2].T + matrix[:, 2] - world, axis=1).max())
+            absolute = local @ matrix[:, :2].T + matrix[:, 2]
+            host_bone = host_of.get(mid)
+            if host_bone is not None:
+                # Host-frame residual travel: the contour points as seen from
+                # the host bone now versus at rest. Carried motion cancels;
+                # independent drift or slip is what remains.
+                rest_positions = world
+                rest_hosted = (rest_positions - host_rest_frame[mid][:, 2]) @ host_rest_frame_inv[mid].T
+                now_matrix = host_bone.matrix()
+                now_world = rest_hosted @ now_matrix[:, :2].T + now_matrix[:, 2]
+                residual = np.linalg.norm(absolute - now_world, axis=1).max()
+                distance = float(residual)
+            else:
+                distance = float(np.linalg.norm(absolute - world, axis=1).max())
             if distance > HARDWARE_WORLD_LIMIT_PX + 1e-6 and distance > travel.get(mid, (0., 0.))[0]:
                 travel[mid] = (distance, time)
     return ([{"module": mid, "deformation": True, "time": time} for mid, time in distortion.items()] +
@@ -1292,11 +1364,13 @@ def build_rig(
                 by_id = {module["id"]: module for module in module_contract["modules"]}
                 native_translation_bones = {by_id[mid]["bone"] for mid in articulated_grounded_hosts(
                     module_contract, pose_type=rig_spec.get("pose_type"))}
+                # Only hardware pieces are clamped to the rigid-body budget.
+                # The body bone a weapon hangs from keeps its own motion:
+                # A1 measures the weapon as a residual against that host, and
+                # squeezing the host back down to 2° is the misclassification
+                # A1 removes.
                 hardware = {module["bone"] for module in by_id.values()
                             if module.get("partClass") == "hardware"}
-                for module in by_id.values():
-                    if module["role"] == "weapon" and module.get("parent") in by_id:
-                        hardware.add(by_id[module["parent"]]["bone"])
                 sway = {by_id[mid]["bone"] for mid in integrated_sway_weapons(module_contract)}
                 heads = {row["bone"] for row in by_id.values() if row["role"] in {"head", "face"}}
                 for bone in (hardware - sway) | heads:

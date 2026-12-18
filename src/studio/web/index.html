@@ -810,12 +810,12 @@
       </div>
 
       <div id="failCard" class="banner banner-danger" style="padding:16px;">
-        <div id="qualityStateTitle" style="font-weight:700;font-size:14px;margin-bottom:6px;">当前结果未通过验收</div>
+        <div id="qualityStateTitle" style="font-weight:700;font-size:14px;margin-bottom:6px;">这张目前还不能验收</div>
         <div id="failMessage" style="margin-bottom:8px;"></div>
-        <div id="moduleQualityList" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-bottom:12px;"></div>
-        <details style="margin-bottom:12px;"><summary>诊断文件</summary><div id="failIntermediates" class="muted mono" style="word-break:break-all;"></div></details>
+        <details class="bw-tech-fold" style="margin-bottom:12px;"><summary>技术详情（排障用，一般不用看）</summary><div id="moduleQualityList" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin:12px 0;"></div></details>
+        <details style="margin-bottom:12px;"><summary>诊断文件（排障用）</summary><div id="failIntermediates" class="muted mono" style="word-break:break-all;"></div></details>
         <div id="diagnosticPreviewBlock" style="display:none;margin-bottom:12px;">
-          <div style="font-weight:600;margin-bottom:8px;">已生成动画 · 未通过验收</div>
+          <div style="font-weight:600;margin-bottom:8px;">已生成动画 · 还没通过验收</div>
           <div id="diagnosticCanvasWrap" style="height:440px;width:100%;position:relative;"><canvas id="diagnosticCanvas" style="width:100%;height:100%;display:block;"></canvas></div>
           <div style="display:flex;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap;">
             <button id="btnDiagnosticPlay" type="button" class="btn btn-sm">暂停诊断预览</button>
@@ -823,6 +823,7 @@
             <a id="diagnosticAnimationLink" class="btn btn-sm" target="_blank" rel="noopener">单独打开诊断预览</a>
           </div>
           <div id="diagnosticPreviewNotice" class="muted" style="margin-top:6px;">仅用于检查动画问题；任务仍为失败，导出保持禁用。</div>
+          <details class="bw-tech-fold" style="margin-top:14px;"><summary>技术详情（排障用，一般不用看）</summary>
           <div id="visualReviewForm" style="display:none;margin-top:16px;">
             <label style="display:block;margin-bottom:8px;"><input id="chkOriginalModules" type="checkbox" /> 我已实际对照原图与分件图，核对完整语义与边缘归属</label>
             <label><input id="chkVisualLoop" type="checkbox" /> 我已检查原速完整循环、模块归属与接触</label>
@@ -830,11 +831,12 @@
             <label for="visualReviewNotes" style="display:block;margin-top:8px;">实际观察结果</label>
             <textarea id="visualReviewNotes" class="text-input" rows="3" style="width:100%;" placeholder="记录仍有的问题，或通过的具体观察依据"></textarea>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
-              <button id="btnVisualPass" type="button" class="btn btn-ok" disabled>记录视觉通过</button>
+              <button id="btnVisualPass" type="button" class="btn btn-ok" disabled>通过验收</button>
               <button id="btnVisualFail" type="button" class="btn btn-danger">记录需要修改</button>
             </div>
-            <div id="visualReviewNotice" class="muted" role="status" style="margin-top:8px;">机器检查有失败或待审时，不能通过此处放行。</div>
+            <div id="visualReviewNotice" class="muted" role="status" style="margin-top:8px;">机器检查有未通过或未完成的项时，这里无法通过验收。</div>
           </div>
+          </details>
         </div>
         <div style="display:flex;gap:10px;">
           <button id="btnRetryStage" type="button" class="btn btn-primary btn-sm">重试当前阶段</button>
@@ -971,13 +973,15 @@
     </div>
     <div id="bwStats" class="bw-stats"></div>
     <div class="bw-header-actions">
-      <a id="bwOverviewLink" class="bw-btn" target="_blank" rel="noopener" hidden>去底总览图</a>
+      <a id="bwOverviewLink" class="bw-btn" target="_blank" rel="noopener" hidden title="在新标签页打开整批去底效果总览图片">去底总览图（打开图片）↗</a>
       <button id="bwBtnRefresh" type="button" class="bw-btn">刷新进度</button>
       <button id="bwToggleExportPanel" type="button" class="bw-btn bw-btn-primary">统一导出规格 / 批量导出</button>
     </div>
   </header>
 
   <section id="bwExportPanel" class="bw-export-panel" aria-label="统一导出尺寸与格式">
+    <details id="bwExportSpecDetails">
+      <summary>导出规格（已按官网默认填好，一般不用改）</summary>
     <div class="bw-export-grid">
       <div class="bw-field">
         <label for="bwSizePreset">统一导出尺寸</label>
@@ -1014,8 +1018,8 @@
         </select>
       </div>
       <div class="bw-field" style="grid-column: span 2;">
-        <label for="bwOutputDir">统一输出目录（留空则输出到本批次 exports 目录）</label>
-        <input id="bwOutputDir" type="text" class="bw-input" placeholder="/绝对路径/output_batch" />
+        <label for="bwOutputDir">统一输出目录</label>
+        <input id="bwOutputDir" type="text" class="bw-input" placeholder="留空则自动保存到本批次的 exports 目录" />
       </div>
     </div>
 
@@ -1027,6 +1031,7 @@
       <label class="bw-chk"><input type="checkbox" name="bwFormat" value="preview_mp4" /> 深浅底预览视频 (.mp4)</label>
       <label class="bw-chk"><input type="checkbox" name="bwFormat" value="standalone_html" /> 单文件交互 HTML</label>
     </div>
+    </details>
 
     <div class="bw-export-footer">
       <div id="bwExportStatus" class="bw-export-status">默认规格：官网同款 60帧双档（PC+手机预乘 H.264 + poster.webp + media.json，4K 硬解线内稳 60 帧）。</div>
@@ -1046,6 +1051,12 @@
         <button type="button" class="bw-filter-btn" data-filter="needs_fix">待修改</button>
         <button type="button" class="bw-filter-btn" data-filter="issues">异常</button>
       </div>
+      <details class="bw-light-legend"><summary>圆点颜色说明</summary><ul>
+        <li><span class="bw-dot green"></span>绿：机器检查已通过，可以验收</li>
+        <li><span class="bw-dot yellow"></span>黄：只是提醒（如动作幅度偏小），不影响验收和导出</li>
+        <li><span class="bw-dot red"></span>红：有必须处理的硬问题，验收前要先修</li>
+        <li><span class="bw-dot pending"></span>灰：还在处理中，请稍等</li>
+      </ul></details>
       <div id="bwItemList" class="bw-list"></div>
     </aside>
 
@@ -1062,7 +1073,7 @@
             <label><input id="bwReviewWatched" type="checkbox" />已观看完整循环并对照原画和拆层</label>
             <label id="bwReferenceAttestation" hidden><input id="bwReferenceWatched" type="checkbox" />已观看当前版官网并排视频</label>
           </div>
-          <button id="bwBtnLock" type="button" class="bw-btn bw-btn-lock">确认锁定 ✓</button>
+          <button id="bwBtnLock" type="button" class="bw-btn bw-btn-lock">通过验收 ✓</button>
           <button id="bwBtnUnlock" type="button" class="bw-btn" hidden>解锁以修改</button>
           <input id="bwFixNoteInput" type="text" class="bw-input bw-fix-input" placeholder="不符合标准？写一句备注（如：右脚有灰边 / 后摆露底）" />
           <button id="bwBtnReject" type="button" class="bw-btn bw-btn-warn">打回待修</button>
@@ -1088,7 +1099,12 @@
       <select id="canvasBackground" aria-label="舞台背景"><option value="dark">深底</option><option value="light">浅底</option><option value="checker">透明棋盘</option></select>
       <label class="cw-bones"><input id="canvasBones" type="checkbox">显示骨骼线</label>
     </div>
-    <div class="cw-healthbar"><ul id="canvasHardChecks" class="cw-checks"></ul><button type="button" id="canvasSeamButton" class="cw-link">查看接缝特写图 ↗</button></div>
+    <div class="cw-healthbar"><ul id="canvasHardChecks" class="cw-checks"></ul><details class="cw-light-legend"><summary>灯色说明</summary><ul>
+      <li>✓ 绿：机器检查已通过，可以验收</li>
+      <li>黄：只是提醒（如动作幅度偏小），不影响验收和导出</li>
+      <li>红：有必须处理的硬问题，要先修好</li>
+      <li>灰：还在处理中或尚未测量</li>
+    </ul></details><button type="button" id="canvasSeamButton" class="cw-link">查看接缝特写图 ↗</button></div>
     <p id="canvasLayerWarningStatus" class="cw-alert" role="status" hidden></p>
   </section>
   <aside class="cw-controls" aria-label="微调控制面板">
@@ -1112,7 +1128,10 @@
         <p class="cw-note">最上面是最前景。调整顺序或显隐，左侧马上更新。</p><div id="canvasOrderRows"></div>
       </section>
       <section id="canvasReviewPanel" role="tabpanel" aria-labelledby="canvasReviewTab" hidden>
-        <h3>预览体检</h3><ul id="canvasReviewChecks" class="cw-checks"></ul>
+        <h3>预览体检</h3>
+        <p id="canvasReviewVerdict" class="cw-verdict">体检结果载入中…</p>
+        <p class="cw-legend-line">✓ 绿＝机器检查已通过，可以验收 · 黄＝提醒项，不影响验收导出 · 红＝硬问题必须先修 · 灰＝还在处理中</p>
+        <ul id="canvasReviewChecks" class="cw-checks"></ul>
         <p id="canvasStressResult" class="cw-note"></p>
         <div id="canvasReferenceComparison" hidden>
           <label>官网参考 <select id="canvasReferenceProfile"><option value="carino">卡里诺</option><option value="erika">艾瑞卡</option><option value="rehan">雷恩</option></select></label>
@@ -1125,9 +1144,9 @@
         <a id="canvasLayerSheet" target="_blank" rel="noopener" hidden>查看全部图层补全总览 ↗</a>
         <label class="cw-attestation"><input type="checkbox" id="canvasWatched">我已观看完整循环并对照原画和拆层</label>
         <label class="cw-attestation" id="canvasReferenceAttestation" hidden><input type="checkbox" id="canvasReferenceWatched">我已观看当前版官网并排视频</label>
-        <button type="button" id="canvasReviewExport" class="cw-button cw-primary">导出已签收版本</button>
+        <button type="button" id="canvasReviewExport" class="cw-button cw-primary">导出已验收版本</button>
         <div id="canvasDownloads" class="cw-downloads"></div>
-        <details class="cw-technical"><summary>开发者与技术详情</summary>
+        <details class="cw-technical"><summary>技术详情（排障用，一般不用看）</summary>
           <a id="canvasOpenStandalone" target="_blank" rel="noopener">单独打开单文件 HTML</a>
           <a id="canvasOpenRig" target="_blank" rel="noopener">查看骨架 JSON</a>
           <a id="canvasOpenDiagnostics" target="_blank" rel="noopener">原始诊断 JSON</a>
@@ -1136,7 +1155,7 @@
     </div>
     <footer class="cw-actions"><p id="canvasWorkbenchMessage" role="status">拖动滑块即可看到变化，不必等待保存。</p><div>
       <button type="button" id="btnCanvasTweaks" class="cw-button" disabled>保存实时微调</button>
-      <button type="button" id="btnCanvasSignoff" class="cw-button cw-primary">确认验收（不导出）</button>
+      <button type="button" id="btnCanvasSignoff" class="cw-button cw-primary">通过验收</button>
     </div></footer>
   </aside>
 </section>
@@ -1229,7 +1248,7 @@
   function renderCanvasStatus({busy, ready}) {
     if (!state.currentJob?.canvas_mode) return;
     const indicator = $('serverStatusPill');
-    indicator.textContent = busy ? '保存烘焙中' : ready ? '已就绪 · 实时微调' : '载入预览中';
+    indicator.textContent = busy ? '正在生成新预览' : ready ? '已就绪 · 实时微调' : '载入预览中';
     indicator.classList.toggle('busy', !!busy);
     indicator.classList.toggle('canvas-ready', ready && !busy);
   }
@@ -1238,7 +1257,7 @@
     state.busy = !!isBusy;
     const pill = $('serverStatusPill');
     if (!state.currentJob?.canvas_mode) {
-      pill.textContent = state.busy ? '任务执行中（串行锁定）' : '空闲就绪';
+      pill.textContent = state.busy ? '正在处理任务（一次一件）' : '空闲就绪';
       pill.classList.remove('canvas-ready');
       pill.classList.toggle('busy', state.busy);
     }
@@ -1392,7 +1411,9 @@
       if (h.busy && h.active_job_id === viewedId) {
         const live = await apiJson(`/api/jobs/${viewedId}`);
         if (live.job_id === viewedId && (state.currentJob?.job_id || state.requestedJobId) === viewedId) await applyJobState(live);
-      } else if (viewedId && (['awaiting_analysis', 'running', 'awaiting_visual_review', 'needs_review'].includes(state.currentJob?.status) || !state.currentJob)) {
+      } else if (viewedId && (['awaiting_analysis', 'running', 'awaiting_visual_review', 'needs_review'].includes(state.currentJob?.status) || !state.currentJob
+          || ['queued', 'running'].includes(state.currentJob?.tweak_state?.status)
+          || state.currentJob?.signoff_state?.status === 'running')) {
         const latest = await apiJson(`/api/jobs/${viewedId}`);
         if ((state.currentJob?.job_id || state.requestedJobId) !== viewedId) return;
         if (latest.status !== state.currentJob?.status || latest.updated_at !== state.currentJob?.updated_at) {
@@ -1424,7 +1445,7 @@
   function renderHealthReport(rawReport) {
     const quality = rawReport?.quality;
     if (quality?.contractApplicable) {
-      const labels = { inputOwnership: '输入与声明归属一致性', bindingMotion: '绑定与运动', machineQC: '机器QC', visual: '视觉复核', overall: '整体结论' };
+      const labels = { inputOwnership: '输入与声明归属一致性', bindingMotion: '绑定与运动', machineQC: '机器质量检查', visual: '人工画面复核', overall: '整体结论' };
       const states = { pass: '通过', fail: '失败', pending: '待审', not_applicable: '不适用' };
       $('healthChecksTitle').textContent = '完整模块质量';
       $('motionHintsTitle').textContent = '实际模块运动';
@@ -1626,7 +1647,7 @@
       $('analysisContinueText').value = '请继续 Portrait Spine Studio 任务 ' + job.job_id + '：实际查看本次立绘，提交完整模块 V2 规划。头身、自然肢段、手和武器保形，软配件有限轻弯；明确全部可见块、接触与遮挡，保留未决项，停在绑定预览。';
       $('analysisImageLink').href = request.image_url || job.matted_url || '#';
       const size = (request.image_size || []).join(' × ');
-      $('analysisRequestInfo').textContent = `任务 ${job.job_id} · ${size} · 图片校验 ${request.input_sha256 || '等待生成'}。分析只用于这一张输入。`;
+      $('analysisRequestInfo').textContent = `任务 ${job.job_id} · ${size} · 图片指纹 ${request.input_sha256 || '等待生成'}。分析只用于这一张输入。`;
       syncRefinePanel(job);
       return;
     }
@@ -1648,19 +1669,19 @@
       $('failCard').classList.add('visible');
       const se = job.stage_error || {};
       $('qualityStateTitle').textContent = job.status === 'awaiting_visual_review'
-        ? '机器检查通过 · 等待完整循环视觉复核' : '当前结果未通过验收';
+        ? '机器检查全部通过 · 等你亲眼看一遍完整循环后验收' : '这张目前还不能验收';
       const visionRetryNote = se.failedStage === 'vision'
         ? (job.semantic_source === 'conversation_handoff'
-          ? ' 请在当前 Cindy 对话复核这张图的分析与未决项，再为同一任务提交修正结果。'
-          : ' 该运行的识别结果未确认，请在 Cindy 查看原任务，不要重复派发。') : '';
+          ? ' 下一步：回到当前对话复核这张图的识别结果，修正后重新提交，再回来刷新。'
+          : ' 下一步：回到对话查看这个任务的识别情况，不要重复派发新任务。') : '';
       const visionTask = se.details?.task_id ? ` Cindy 识别任务：${se.details.task_id}。` : '';
       $('failMessage').textContent = `阶段 ${se.failedStage || 'unknown'} [${se.errorCode || 'ERROR'}]：${se.message || '未知错误'}${visionTask}${visionRetryNote}`;
       $('btnRetryStage').textContent = se.failedStage === 'vision' ? '重新检查分析状态' : '重试当前阶段';
       $('btnRetryStage').style.display = job.status === 'failed' && se.failedStage ? '' : 'none';
       if (job.status !== 'failed') $('failMessage').textContent = job.status === 'awaiting_visual_review'
-        ? '请检查模块完整性、刚性、柔性形变和连接关系。绑定确认与机器数值通过都不是成品视觉通过。'
-        : '检查仍有待审或未覆盖项目；请在 Cindy 对话中复核，不能以勾选视觉通过跳过。';
-      if (!se.failedStage && job.visual_review) $('failMessage').textContent = '视觉复核：' + job.visual_review.evidence.notes;
+        ? '请逐个看：部件是否完整、硬物是否不变形、软布料是否自然、手握和遮挡是否对。机器检查通过不等于最终能交付，需要你亲眼看后验收。'
+        : '还有检查项没有完成。下一步：回到对话复核这些问题，勾选确认无法跳过机器检查。';
+      if (!se.failedStage && job.visual_review) $('failMessage').textContent = '人工复核记录：' + job.visual_review.evidence.notes;
       $('failIntermediates').textContent = `已保留中间产物：${Object.values(job.preserved_intermediates || {}).join(' | ')}`;
       if (job.rig_build_count > 0 && job.rig_url?.startsWith(`/jobs/${job.job_id}/rig/`)) {
         const params = new URLSearchParams({ rig: job.rig_url });
@@ -1682,10 +1703,10 @@
           $('diagnosticPreviewNotice').textContent = '此预览用于检查当前动画；整体未通过时禁止导出。';
           $('visualReviewForm').style.display = job.module_contract_version === 2 && job.review_binding ? 'block' : 'none';
           $('visualReviewNotice').textContent = moduleMachineClear(job)
-            ? '机器项目已通过。请实际观察原速完整循环并记录依据；不会自动判为视觉通过。'
-            : '机器检查仍有失败或待审项，不能以视觉确认跳过。';
+            ? '机器检查已全部通过。请用原速看完整循环并写下观察依据；不会自动算你通过。'
+            : '机器检查还有未通过或未完成的项，勾选确认无法跳过。';
         } catch (err) {
-          $('diagnosticPreviewNotice').textContent = `诊断预览未能加载：${err.message}。任务仍未通过验收。`;
+          $('diagnosticPreviewNotice').textContent = `预览加载失败：${err.message}。下一步：点「重试当前阶段」或回对话反馈这条错误；这张暂时不能验收。`;
         }
       }
       return;
@@ -2004,7 +2025,7 @@
     $('rigPoseSelect').disabled = moduleMode;
     $('rigEditingNotice').textContent = moduleMode
       ? '按完整模块检查轮廓、保形或柔性类型以及接触。需要修改时，在当前 Cindy 对话更新模块规划后重新应用；旧的骨级混权编辑不用于本合同。'
-      : '历史诊断编辑：可拖动关节并重新绑定；不代表完整模块成品验收。';
+      : '旧版诊断编辑：可拖动关节并重新绑定；仅供排障参考，不代表成品可以验收。';
     $('rigCanvasHint').textContent = moduleMode ? '完整模块预览 · 在 Cindy 对话中修改规划' : '拖拽圆点移动关节';
   }
 

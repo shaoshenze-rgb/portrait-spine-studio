@@ -190,24 +190,39 @@ class ContactMotionTests(unittest.TestCase):
         skeleton = {'slots': [], 'skins': [{'name': 'default', 'attachments': {}}],
                     'bones': [dict(name=row['bone'], x=x, y=y, **({'parent': row['parent']} if row['parent'] else {}))
                               for row, (x, y) in zip(modules, positions)]}
+        # A1 semantics: a gripped weapon measured against its host. Host
+        # motion (translation AND rotation, at any amplitude) cancels out of
+        # the residual — carrying the weapon is never a violation. Independent
+        # weapon motion still is. The ancestor torso therefore animates freely
+        # and the bake never flattens it.
         for degrees in (2.2, .8):
             skeleton['animations'] = {'idle': {'bones': {'torso': {
                 'rotate': [{'value': 0.}, {'time': .5, 'value': degrees}, {'time': 1., 'value': 0.}],
                 'translate': [{'x': 0., 'y': 0.}, {'time': .5, 'x': 12., 'y': 0.},
                               {'time': 1., 'x': 0., 'y': 0.}],
             }}}}
-            if degrees > 2:
-                with self.assertRaises(VisionReviewRequired) as rejected:
-                    _bake_grips_with_hardware_limits(skeleton, contract, 1., 30, sword)
-                self.assertEqual(rejected.exception.code, 'HARDWARE_WORLD_ROTATION')
-                continue
-            self.assertTrue(any(issue.get('pixels', 0) > 6 for issue in
-                hardware_world_violations(skeleton, contract, 1., 30, sword)))
+            self.assertFalse(hardware_world_violations(skeleton, contract, 1., 30, sword))
             bounded, failures = _bake_grips_with_hardware_limits(skeleton, contract, 1., 30, sword)
             self.assertFalse(failures)
             self.assertFalse(hardware_world_violations(bounded, contract, 1., 30, sword))
-            self.assertLess(bounded['animations']['idle']['bones']['torso']['translate'][1]['x'], 12.)
+            # The torso keeps its full authored translation — host motion is
+            # legitimate and must never be scaled down.
+            self.assertEqual(bounded['animations']['idle']['bones']['torso']['translate'][1]['x'], 12.)
             self.assertEqual(inspect_contact_motion(bounded, modules, 1., contacts=contacts)['grip_failures'], [])
+        # And the flip side: independent weapon rotation is still caught even
+        # though the host does not move at all.
+        skeleton['animations'] = {'idle': {'bones': {'sword': {
+            'rotate': [{'value': 0.}, {'time': .5, 'value': 5.}, {'time': 1., 'value': 0.}],
+        }, 'torso': {
+            'rotate': [{'value': 0.}, {'time': .5, 'value': .8}, {'time': 1., 'value': 0.}],
+            'translate': [{'x': 0., 'y': 0.}, {'time': .5, 'x': 12., 'y': 0.},
+                          {'time': 1., 'x': 0., 'y': 0.}],
+        }}}}
+        violations = hardware_world_violations(skeleton, contract, 1., 30, sword)
+        self.assertTrue(any(issue.get('degrees', 0) > 2 for issue in violations), violations)
+        with self.assertRaises(VisionReviewRequired) as rejected:
+            _bake_grips_with_hardware_limits(skeleton, contract, 1., 30, sword)
+        self.assertEqual(rejected.exception.code, 'HARDWARE_WORLD_ROTATION')
 
     def test_incomplete_grip_contract_is_rejected_and_audit_fails_closed(self):
         secondary = {'type': 'secondary_grip', 'a': {'module': 'offhand'}, 'b': {'module': 'blade'}}

@@ -178,6 +178,93 @@ def validate_effect_piece_attachments(pieces_alpha, types, specs):
             + '\n  - '.join(problems))
 
 
+def digest_rows_from_candidates(rows):
+    """Replicate validate_leaf_group + groups_to_digest_rows over candidate rows.
+
+    Leaf groups are consecutive same-index rows in draw order; single-member
+    spec ids are the member name, multi-member groups adopt the first member's
+    name. Rows without psd provenance (canvas-attributed pieces) never join a
+    leaf group — same rows the verifier groups. The PSD-leaf path/visibility
+    checks of validate_leaf_group ran at intake time over the parent rows; a
+    component split never changes indices, paths or ordering, so re-running
+    the byte-level grouping here recomputes exactly what verification derives."""
+    native = [row for row in rows if (row['canvasLayer']['provenance'].get('psd_indices'))]
+    native.sort(key=lambda row: row['drawOrder'])
+    groups = []
+    for position, row in enumerate(native):
+        key = tuple(row['canvasLayer']['provenance']['psd_indices'])
+        if (position == 0 or groups[-1]['key'] != key
+                or groups[-1]['rows'][-1]['drawOrder'] != row['drawOrder'] - 1):
+            groups.append({'key': key, 'rows': []})
+        groups[-1]['rows'].append(row)
+    digest_rows = []
+    for group in groups:
+        members = [row['name'] for row in group['rows']]
+        digest_rows.append({'spec_id': members[0],
+                            'psd_indices': tuple(group['key']),
+                            'draw_order': group['rows'][0]['drawOrder'],
+                            'member_names': members})
+    return digest_rows
+
+
+def _update_partition_digest(run, original_rows, by_name):
+    """Recompute the ownership recipe's partition digest after component splits.
+
+    The digest fingerprints WHICH members each leaf group decomposes into; a
+    geometric component split changes exactly that. The recipe file itself is
+    updated in place so the downstream verifier (which replays the identical
+    grouping over the final split rows) keeps agreeing — fail-closed when no
+    recipe is referenced rather than silently leaving a stale digest."""
+    ownership_ref = None
+    for row in original_rows:
+        ref = row['canvasLayer']['provenance'].get('ownership')
+        if ref:
+            ownership_ref = ref
+            break
+    if ownership_ref is None:
+        return
+    recipe_path = ownership_ref['file']
+    recipe_path = Path(recipe_path) if Path(recipe_path).is_absolute() else (run / recipe_path)
+    if not recipe_path.is_file():
+        raise ValueError('component split cannot update the missing ownership recipe: '
+                         + str(recipe_path))
+    from src.pipeline.partition import groups_digest
+    recipe = json.loads(recipe_path.read_text(encoding='utf-8'))
+    parent = recipe.get('psd_parent')
+    if not isinstance(parent, dict) or parent.get('mode') != 'partition':
+        return
+    rows_now = sorted(by_name.values(), key=lambda row: row['drawOrder'])
+    recomputed = groups_digest(digest_rows_from_candidates(rows_now))
+    declared = parent.get('partition_digest')
+    if declared and declared != groups_digest(digest_rows_from_candidates(
+            sorted(original_rows, key=lambda row: row['drawOrder']))):
+        raise ValueError(
+            'ownership recipe partition digest does not match the pre-split candidate rows — '
+            'refusing to rewrite evidence that does not describe this intake')
+    if declared == recomputed:
+        return
+    parent['partition_digest'] = recomputed
+    parent['partition_digest_component_split'] = {
+        'rule': 'cross-body-component-overlap-v1',
+        'pre_split_digest': declared,
+    }
+    write(recipe_path, recipe, within=run)
+    # The rewrite changes the recipe bytes: every piece row referencing it
+    # must carry the new digest, or the ownership verifier fails closed on a
+    # stale reference. The reference is shared verbatim by all rows of this
+    # intake (the binder inherits it per child), so update all of them.
+    from src.pipeline.canvas_layer_parts import _sha
+    new_recipe_sha = _sha(recipe_path)
+    updated = 0
+    for row in by_name.values():
+        ref = row['canvasLayer']['provenance'].get('ownership')
+        if ref and Path(ref['file']) == Path(ownership_ref['file']):
+            ref['sha256'] = new_recipe_sha
+            updated += 1
+    if not updated:
+        raise ValueError('component split rewrote the ownership recipe but no piece row references it')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run_dir', type=Path)
@@ -217,25 +304,162 @@ def main():
     types = {}
     solid_types = {}
     pieces_alpha = {}
-    for name, (_, _, _, _, _, _, pieces) in specs.items():
-        mask = np.zeros((H, W), np.uint8)
-        solid = np.zeros((H, W), np.uint8)
-        for p in pieces:
-            row = by_name.get(p)
-            if row is None:
-                raise ValueError(f'module {name}: unknown candidate piece {p!r}')
-            img_path = row['canvasLayer']['image']
-            img_path = img_path if Path(img_path).is_absolute() else str((run / img_path).resolve())
-            with Image.open(img_path) as im:
-                arr = np.asarray(im.convert('RGBA'))
-                if arr.shape[0] != H or arr.shape[1] != W:
-                    raise ValueError(f'{p}: layer size {arr.shape[:2]} != working frame {(H, W)}')
+    piece_present = {}
+
+    def piece_image_path(piece_name):
+        ref = by_name[piece_name]['canvasLayer']['image']
+        return ref if Path(ref).is_absolute() else str((run / ref).resolve())
+
+    def load_piece_rgba(piece_name):
+        with Image.open(piece_image_path(piece_name)) as im:
+            arr = np.asarray(im.convert('RGBA'))
+        if arr.shape[0] != H or arr.shape[1] != W:
+            raise ValueError(f'{piece_name}: layer size {arr.shape[:2]} != working frame {(H, W)}')
+        return arr
+
+    def rebuild_module_masks(piece_names_of_module):
+        """Recompute module union masks and per-piece alpha maps from specs.
+
+        Every piece is read exactly once here; the geometry split below keeps
+        its own full-alpha masks for the present-pixel test."""
+        types.clear()
+        solid_types.clear()
+        pieces_alpha.clear()
+        piece_present.clear()
+        for module_name, pieces in piece_names_of_module.items():
+            mask = np.zeros((H, W), np.uint8)
+            solid = np.zeros((H, W), np.uint8)
+            for p in pieces:
+                if p not in by_name:
+                    raise ValueError(f'module {module_name}: unknown candidate piece {p!r}')
+                arr = load_piece_rgba(p)
                 piece_mask = (arr[..., 3] > 15).astype(np.uint8)
                 pieces_alpha[p] = pieces_alpha.get(p, np.zeros((H, W), np.uint8)) | piece_mask
+                piece_present[p] = (arr[..., 3] > 0)
                 mask |= piece_mask
                 solid |= (arr[..., 3] >= 128).astype(np.uint8)
-        types[name] = mask
-        solid_types[name] = solid
+            types[module_name] = mask
+            solid_types[module_name] = solid
+
+    rebuild_module_masks({name: spec[6] for name, spec in specs.items()})
+
+    # Generic cross-body component split (geometry-only, no piece/module names):
+    # a single artist layer can carry disconnected strokes belonging to several
+    # anatomically distinct parts; binding the whole rigid piece to one module
+    # detaches the strokes of every other part when that module moves. Before
+    # any validation, each piece's significant connected components (alpha > 2)
+    # are overlap-tested against the dilated rest unions of every module; a
+    # component predominantly overlapping ONE other module is reassigned there
+    # and the piece splits into an exact pixel partition — one child per target
+    # module. Correctly painted single-object pieces are a strict no-op.
+    # Scope: only pieces the artwork itself declares as effects — the existing
+    # fx_/ornament/effect prefix convention validate_effect_piece_attachments
+    # already uses. Garment and body pieces are anatomy: cutting them by paint
+    # overlap is an artistic judgment the geometry rule must never make.
+    from scripts.canvas_handoff import sha
+    from src.pipeline.cross_part_split import extract_child, split_plan
+    split_assignments = {p: module for module, spec in specs.items() for p in spec[6]}
+    plan_all = split_plan(piece_present, load_piece_rgba, split_assignments, size=(W, H))
+    # Only effect-convention pieces are allowed to split; garment/body split
+    # decisions are computed as analysis context but deliberately discarded.
+    # Canvas-attributed layers keep an owner map this binder does not
+    # rewrite. Splitting them renames the pieces and then fails closed in
+    # verify_canvas_ownership. Only PSD native leaves have a partition
+    # recipe that _update_partition_digest keeps consistent.
+    plan_split = {}
+    for piece, groups in plan_all.items():
+        if not piece.lower().startswith(_FX_PIECE_PREFIXES):
+            continue
+        provenance = (by_name[piece].get('canvasLayer') or {}).get('provenance') or {}
+        if provenance.get('operation') != 'psd-native-layer':
+            continue
+        plan_split[piece] = groups
+    if plan_split:
+        split_dir = run / 'component-split-pieces'
+        split_dir.mkdir(parents=True, exist_ok=True)
+        new_rows = []
+        name_of_group = {}
+        for row in sorted(by_name.values(), key=lambda r: r['drawOrder']):
+            piece = row['name']
+            groups = plan_split.get(piece)
+            if groups is None:
+                new_rows.append(row)
+                continue
+            rgba = load_piece_rgba(piece)
+            # Deterministic child order: largest group first, then module id.
+            ordered = sorted(groups.items(), key=lambda kv: (-int(np.count_nonzero(kv[1])), kv[0]))
+            names = []
+            for index, (target_module, group_mask) in enumerate(ordered, 1):
+                child = piece + '_' + str(index)
+                if child in by_name:
+                    raise ValueError(f'component split name collision: {child}')
+                texture = extract_child(rgba, group_mask)
+                out_path = split_dir / (child + '.png')
+                Image.fromarray(texture).save(out_path)
+                digest = sha(out_path)
+                provenance = dict(row['canvasLayer']['provenance'])
+                provenance['result_asset_sha256'] = digest
+                # Honest split provenance: the child derives from the parent
+                # layer through the geometric component-split rule; the PSD
+                # indices/paths and ownership reference of the parent leaf are
+                # inherited verbatim because the child paints a strict subset
+                # of that same leaf.
+                provenance['component_split'] = {
+                    'rule': 'cross-body-component-overlap-v1',
+                    'parent_piece': piece,
+                    'parent_sha256': row['canvasLayer']['sha256'],
+                    'assigned_module': target_module,
+                    'group_index': index,
+                    'group_count': len(ordered),
+                    'pixel_count': int(np.count_nonzero(group_mask)),
+                }
+                child_row = dict(row, name=child)
+                child_row['canvasLayer'] = dict(row['canvasLayer'],
+                                                image=str(out_path.resolve()), sha256=digest,
+                                                provenance=provenance)
+                new_rows.append(child_row)
+                names.append(child)
+                # Update the binding: the child joins the module its paint
+                # predominantly overlaps; the parent's module keeps only the
+                # groups that still predominantly overlap it.
+                spec = list(specs[target_module])
+                spec[6] = list(spec[6]) + [child]
+                specs[target_module] = tuple(spec)
+                split_assignments[child] = target_module
+            # Renumber draw orders densely AFTER collecting all rows below;
+            # children of one piece must stay consecutive (the leaf-group
+            # verifier requires it) while their order matches paint size.
+            name_of_group[piece] = names
+            for module, spec in list(specs.items()):
+                if piece in spec[6]:
+                    spec_list = list(spec)
+                    spec_list[6] = [p for p in spec[6] if p != piece]
+                    specs[module] = tuple(spec_list)
+            split_assignments.pop(piece, None)
+            by_name.pop(piece)
+        # Dense deterministic renumbering preserving stack order: original
+        # draw order first, intra-piece children consecutive and ordered by
+        # their paint size (largest first, matching the child numbering).
+        new_rows.sort(key=lambda r: (r['drawOrder'], r['name']))
+        by_name = {}
+        for position, row in enumerate(new_rows):
+            row = dict(row, drawOrder=position)
+            by_name[row['name']] = row
+        rebuild_module_masks({name: spec[6] for name, spec in specs.items() if spec[6]})
+        for name, spec in specs.items():
+            if not spec[6]:
+                raise ValueError(
+                    f'module {name}: component split moved its entire paint to other modules — '
+                    'the piece bound here overlapped other modules so completely that nothing '
+                    'remains; re-bind with the correct host module')
+        # The ownership recipe's partition digest fingerprints which leaf
+        # groups decompose into which members; a split changes exactly that,
+        # so the declared digest must be recomputed over the split rows —
+        # verification replays the identical computation. Pure-PSD stacks
+        # only: canvas-attributed pieces record no psd_indices and keep the
+        # original rows untouched.
+        if any('component_split' in (row['canvasLayer']['provenance']) for row in by_name.values()):
+            _update_partition_digest(run, rows, by_name)
     validate_effect_piece_attachments(pieces_alpha, types, specs)
 
     modules = []
@@ -411,7 +635,6 @@ def main():
     assert sorted(x['id'] for x in placements) == sorted(by_name), 'every piece must be placed: ' + str(missing)
     plan = dict(pose_type=bind.get('pose_type', 'grounded'), anatomy=bind.get('anatomy', 'humanoid_full'),
                 modules=modules, connections=connections, general_rig=True)
-    from scripts.canvas_handoff import sha
     manifest = dict(version=1, material_mode='canvas_layers', image_size=[W, H],
                     source_image=str(src_png.resolve()), source_sha256=sha(src_png), pieces=placements)
     norm_record = run / 'solid-alpha-normalization.json'

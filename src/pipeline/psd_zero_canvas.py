@@ -41,6 +41,52 @@ def _sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _stream_sha256(path):
+    """Chunked digest for files of any size — artist PSDs run to hundreds of MB."""
+    state = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            state.update(chunk)
+    return state.hexdigest()
+
+
+def _write_intake_report(out, psd_path, recipe_path, candidates_path, rows):
+    """Emit the same kind of intake evidence the Canvas handoff produces:
+    an import-report.json at the intake root anchoring the real intake bytes.
+    The signoff/export material-source verification recognizes this report
+    for pure artist-PSD intakes exactly as it does for Canvas returns."""
+    import datetime
+
+    out = Path(out).resolve()
+    psd_path = Path(psd_path).resolve()
+    layers = []
+
+    def record(path, status='native_verified'):
+        layers.append({'path': str(path), 'sha256': _stream_sha256(path),
+                       'bytes': path.stat().st_size, 'status': status})
+
+    record(psd_path)
+    if candidates_path is not None and candidates_path.is_file():
+        record(candidates_path)
+    for path in sorted(out.rglob('*')):
+        if not path.is_file() or path.is_symlink() or path.name == 'import-report.json':
+            continue
+        record(path)
+    report = {
+        'version': 1,
+        'operation': 'psd-native-intake',
+        'source_psd': str(psd_path),
+        'source_sha256': _stream_sha256(psd_path),
+        'ownership_recipe': str(recipe_path),
+        'ownership_sha256': _stream_sha256(recipe_path),
+        'layers': layers,
+        'part_count': len(rows or []),
+        'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    (out / 'import-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+    return report
+
+
 def ref(path):
     path = Path(path).resolve()
     return dict(file=str(path), sha256=_sha256(path))
@@ -1464,4 +1510,6 @@ def prepare_zero_canvas(psd_path, spec_path, out_dir, *, long_edge=MAX_EDGE_PX, 
     if not passed:
         raise ValueError('zero-canvas rest composite diverges from the verified artwork: '
                          + json.dumps(delta))
+    report['intake_report'] = str(out / 'import-report.json')
+    _write_intake_report(out, psd_path, recipe_path, candidates_path, rows)
     return report

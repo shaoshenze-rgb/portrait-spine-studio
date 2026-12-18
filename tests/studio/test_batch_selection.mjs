@@ -6,7 +6,7 @@ import {batchStopLabels, gateStatusLabel, motionFloorLines, signoffBlockReason, 
 test('human review shows motion and structure failures only as advisories', () => {
   const report = {status: 'fail', independent_motion_groups: {count: 2, credited_count: 2, required_count: 5},
     issues: [{code: 'required_motion_structure_missing', part: 'arm_L'}]};
-  assert.equal(motionFloorLines(report)[0], '动作底线未通过');
+  assert.equal(motionFloorLines(report)[0], '动作幅度检查未达标（提醒项，不影响验收，仅供参考）');
   const human = motionFloorLines(report, {passed: true, warnings: ['软层断岛']});
   assert.deepEqual(human, ['提示：软层断岛', '提示：独立运动组 2，必要模块独立覆盖 2/5', '提示：必需动作结构未齐：arm_L']);
 });
@@ -29,7 +29,7 @@ test('a watched sign-off is not blocked by light color, gates, or unsaved tweaks
 
 test('only gates marked unmeasured use the remeasure label', () => {
   const pending = ['no_gaps', 'no_deformation', 'one_object_per_part'];
-  assert.equal(gateStatusLabel('no_gaps', null, pending), '尚未测量，签收时复测');
+  assert.equal(gateStatusLabel('no_gaps', null, pending), '尚未测量，验收时复测');
   assert.equal(gateStatusLabel('no_visible_effect_cut', null, pending), '待人工复核');
   assert.equal(gateStatusLabel('original_rest', true, pending), '通过');
   assert.equal(gateStatusLabel('independent_motion', false, pending), '未通过');
@@ -72,9 +72,9 @@ test('a saved preview replaces the cached P4 notes', async () => {
 test('P4 stop display distinguishes 11 from 12 actual hard failures', () => {
   const summary = {count: 20, hard_gate_failure_limit: 11};
   assert.deepEqual(batchStopLabels({...summary, hard_gate_failure_count: 11, halt_standard_pass: false}),
-    {count: '硬门失败 11 张（上限 11 张）', pause: ''});
+    {count: '硬问题未通过 11 张（上限 11 张）', pause: ''});
   assert.deepEqual(batchStopLabels({...summary, hard_gate_failure_count: 12, halt_standard_pass: true}),
-    {count: '硬门失败 12 张（上限 11 张）', pause: '硬门失败超过 11 张，流程暂停'});
+    {count: '硬问题未通过 12 张（上限 11 张）', pause: '硬问题未通过超过 11 张，本批流程已暂停'});
   assert.equal(batchStopLabels({halt_standard_pass: true}).pause, '超过半数，标准流程暂停');
 });
 

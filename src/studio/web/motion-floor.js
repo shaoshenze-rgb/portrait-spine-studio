@@ -3,8 +3,8 @@ export function motionFloorLines(report, humanPreview) {
     const details = report ? motionFloorLines(report).slice(1) : [];
     return [...new Set([...(humanPreview.warnings || []), ...details])].map(line => '提示：' + line);
   }
-  if (!report) return ['本版尚无动作底线体检记录'];
-  const lines = [report.status === 'pass' ? '动作底线通过，待用户审核' : '动作底线未通过'];
+  if (!report) return ['本版还没有动作幅度检查记录'];
+  const lines = [report.status === 'pass' ? '动作幅度检查通过（提醒项，不影响验收）' : '动作幅度检查未达标（提醒项，不影响验收，仅供参考）'];
   if (report.independent_motion_groups) {
     const groups = report.independent_motion_groups;
     lines.push(`独立运动组 ${groups.count}，必要模块独立覆盖 ${groups.credited_count}/${groups.required_count}`);
@@ -41,7 +41,7 @@ export function signoffBlockReason({locked, watched}) {
 export function gateStatusLabel(key, value, unmeasuredGates) {
   if (value === true) return '通过';
   if (value === false) return '未通过';
-  return (unmeasuredGates || []).includes(key) ? '尚未测量，签收时复测' : '待人工复核';
+  return (unmeasuredGates || []).includes(key) ? '尚未测量，验收时复测' : '待人工复核';
 }
 
 export function visibleReviewNotes(humanPreview, diagnostics) {
@@ -61,8 +61,8 @@ export function batchStopLabels(summary) {
   if (!summary) return { count: '', pause: '' };
   const { hard_gate_failure_count: count, hard_gate_failure_limit: limit } = summary;
   if (Number.isInteger(count) && Number.isInteger(limit)) {
-    return { count: '硬门失败 ' + count + ' 张（上限 ' + limit + ' 张）',
-      pause: summary.halt_standard_pass ? '硬门失败超过 ' + limit + ' 张，流程暂停' : '' };
+    return { count: '硬问题未通过 ' + count + ' 张（上限 ' + limit + ' 张）',
+      pause: summary.halt_standard_pass ? '硬问题未通过超过 ' + limit + ' 张，本批流程已暂停' : '' };
   }
   return { count: '', pause: summary.halt_standard_pass ? '超过半数，标准流程暂停' : '' };
 }

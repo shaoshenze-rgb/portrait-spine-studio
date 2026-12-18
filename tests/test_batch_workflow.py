@@ -18,6 +18,24 @@ from src.studio.batch_manager import BatchItemLockedError, BatchManager
 from src.studio.server import create_studio_server
 
 
+def wait_job_state(base_url: str, job_id: str, key: str, timeout=30.0):
+    """Poll GET /api/jobs/<id> until the asynchronous tweak/signoff state
+    reaches a terminal status (anything other than queued/running/rechecking)."""
+    import time as _time
+    deadline = _time.perf_counter() + timeout
+    while _time.perf_counter() < deadline:
+        try:
+            with urllib.request.urlopen(base_url + f"/api/jobs/{job_id}", timeout=10) as resp:
+                job = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            job = {}
+        state = (job.get(key) or {}).get("status")
+        if state not in ("queued", "running", "rechecking", None):
+            return job.get(key) or {}
+        _time.sleep(0.05)
+    raise AssertionError(f"{key} never finished")
+
+
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -268,9 +286,16 @@ class TestBatchWorkflow(unittest.TestCase):
                 self.assertEqual(st_un, 200)
                 st_tw2, tw_ok = self._http(base, f"/api/jobs/{item1['job_id']}/layer-tweaks", {"global_motion_scale": 1.1, **binding})
                 self.assertEqual(st_tw2, 200, tw_ok)
+                # The save only records parameters; the background worker
+                # bakes and re-measures. Wait for the new revision before
+                # locking it.
+                tweak = wait_job_state(base, item1['job_id'], "tweak_state")
+                self.assertEqual(tweak["status"], "done", tweak.get("error"))
+                st_v, tweaked_job = self._http(base, f"/api/jobs/{item1['job_id']}")
+                self.assertEqual(st_v, 200)
 
                 st_rel, relocked = self._http(base, f"/api/batches/{bid}/items/{item1['item_id']}/lock",
-                                             {**attestation, **binding, 'expected_rig_version':tw_ok['rig_version']})
+                                             {**attestation, **binding, 'expected_rig_version': tweaked_job['rig_version']})
                 self.assertEqual(st_rel, 200, relocked)
             finally:
                 srv.shutdown()

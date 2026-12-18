@@ -11,6 +11,17 @@ from src.studio.review_job import register_review_production
 from src.studio.server import StudioJobManager
 from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
 from tests.studio import test_canvas_studio_flow as flow
+from tests.studio.test_fast_motion_tweak import wait_state
+
+
+def wait_signoff(manager, job_id, timeout=30):
+    """Poll the asynchronous signoff worker to its terminal state."""
+    return wait_state(manager, job_id, 'signoff_state', timeout)
+
+
+def wait_tweak(manager, job_id, timeout=30):
+    """Poll the asynchronous tweak worker to its terminal state."""
+    return wait_state(manager, job_id, 'tweak_state', timeout)
 
 
 class HardCheckFailureTests(unittest.TestCase):
@@ -38,7 +49,7 @@ class HardCheckFailureTests(unittest.TestCase):
         })
         self.assertEqual([item['gate'] for item in failures], ['H4_motion_integrity'])
         text = format_hard_check_failure(failures)
-        self.assertIn('未写入签收', text)
+        self.assertIn('机器检查未通过，本次不能通过验收。', text)
         self.assertIn('运动成立', text)
         self.assertIn('t=0.5s', text)
         self.assertIn('[6, 4, 18, 10]', text)
@@ -476,11 +487,19 @@ class ReviewPageTests(unittest.TestCase):
         with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', fail_remeasure):
             status, body = self.host.post(path + '/user-signoff', {
                 'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL})
-        self.assertEqual(status, 409, body)
-        self.assertEqual(body['errorCode'], 'HARD_CHECK_FAILED')
+        # The pixel remeasure runs in the background: submission succeeds and
+        # the machine verdict arrives asynchronously in signoff_state.
+        self.assertEqual(status, 200, body)
+        state = wait_signoff(self.host.manager, job['job_id'])
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('机器检查未通过，本次不能通过验收。', state['error'])
+        self.assertIn('归属纯度', state['error'], state['error'])
         self.assertFalse((destination / 'user-signoff.json').exists())
-        self.assertIn('未写入签收', body['message'])
-        self.assertEqual(body['failures'][0]['gate'], 'H2_ownership_purity')
+        self.assertFalse(self.host.manager._jobs[job['job_id']].get('canvas_signoff'))
+        # The canonical verdict names exactly the H2 ownership gate for this
+        # red — the worker's plain-language copy must describe the same verdict.
+        measured = fail_remeasure(destination)
+        self.assertEqual(hard_check_failures(measured)[0]['gate'], 'H2_ownership_purity')
 
     def test_register_review_job_keeps_the_source_spine_and_exposes_live_layers(self):
         _, _, job = self.host.preview_fixture()
@@ -505,6 +524,8 @@ class ReviewPageTests(unittest.TestCase):
             'expected_job_id': job['job_id'], 'expected_rig_version': job['rig_version'],
             'modules': {'head': {'motion_ratio': 0.8}}, 'global_motion_scale': 1})
         self.assertEqual(status, 200, job)
+        state = wait_tweak(self.host.manager, job['job_id'])
+        self.assertEqual(state['status'], 'done', state.get('error'))
         out = self.host.root / 'rework-preview'
         character = self.host.manager._jobs[job['job_id']]['character']
         run_preview(self.host.parts, self.host.planpath, out, evidence_root=self.host.root, character=character,
@@ -557,10 +578,18 @@ class ReviewPageTests(unittest.TestCase):
             'expected_job_id': job['job_id'], 'expected_rig_version': job['rig_version'],
             'modules': modules, 'global_motion_scale': 0})
         self.assertEqual(status, 200, job)
+        tweak = wait_tweak(self.host.manager, job['job_id'])
+        self.assertEqual(tweak['status'], 'done', tweak.get('error'))
+        job = self.host.manager._public_view(self.host.manager._jobs[job['job_id']])
         destination = Path(self.host.manager._jobs[job['job_id']]['canvas_output'])
         status, body = self.host.post(path + '/user-signoff', {
             'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL})
-        self.assertEqual(status, 409, body)
+        # A zero-motion preview cannot pass the machine recheck: the verdict
+        # arrives asynchronously as a failed signoff_state.
+        self.assertEqual(status, 200, body)
+        state = wait_signoff(self.host.manager, job['job_id'])
+        self.assertEqual(state['status'], 'failed', state.get('error'))
+        self.assertIn('机器检查未通过', state['error'])
         self.assertFalse((destination / 'user-signoff.json').exists())
         self.assertFalse(self.host.manager._jobs[job['job_id']].get('canvas_signoff'))
 
@@ -582,6 +611,8 @@ class ReviewPageTests(unittest.TestCase):
         approval = {'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
         status, body = self.host.post(path + '/user-signoff', approval)
         self.assertEqual(status, 200, body)
+        state = wait_signoff(self.host.manager, job['job_id'])
+        self.assertEqual(state['status'], 'done', state.get('error'))
         self.assertTrue((destination / 'user-signoff.json').exists())
         # A backing overrun must surface as a disclosure, never silently drop.
         from src.studio.signoff_recheck import export_disclosures
@@ -613,6 +644,8 @@ class ReviewPageTests(unittest.TestCase):
         approval = {'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
         status, signed = self.host.post(path + '/user-signoff', approval)
         self.assertEqual(status, 200, signed)
+        state = wait_signoff(self.host.manager, job['job_id'])
+        self.assertEqual(state['status'], 'done', state.get('error'))
         status, locked = self.host.post(path + '/lock', approval)
         self.assertEqual(status, 200, locked)
         internal = self.host.manager._jobs[job['job_id']]
@@ -633,7 +666,13 @@ class ReviewPageTests(unittest.TestCase):
         diagnostics['ownership'] = {'foreground_order_inversions': [
             {'confidence': 'high', 'lower': 'body', 'higher': 'head', 'lower_wins': 400}]}
         status, body = self.host.post(path + '/user-signoff', approval)
-        self.assertEqual((status, body.get('errorCode')), (409, 'HARD_CHECK_FAILED'), body)
+        # The submission is accepted; the canonical red verdict arrives in the
+        # background worker and revokes the whole authorization chain.
+        self.assertEqual(status, 200, body)
+        state = wait_signoff(self.host.manager, job['job_id'])
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('机器检查未通过，本次不能通过验收。', state['error'])
+        self.assertIn('归属纯度', state['error'], state['error'])
         self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
         self.assertFalse(internal.get('canvas_signoff'))
         self.assertFalse(internal.get('locked'))
@@ -702,22 +741,28 @@ class ReviewPageTests(unittest.TestCase):
         self.host.manager._persist_job_meta(internal)
         approval = {'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL}
         status, body = self.host.post(path + '/user-signoff', approval)
-        # The strict remeasure always recomputes the full six-gate evidence
-        # for a P4-policy preview, even when the sign-off itself is refused.
-        gates = internal['canvas_diagnostics'].get('general_rig_gates') or {}
+        # A P4 pending-review diagnosis can never be signed off directly: the
+        # fail-closed evidence validator rejects it synchronously, before any
+        # pixel remeasure — cheap validation never waits for the background
+        # worker, and no signoff worker starts at all.
+        self.assertEqual(status, 409, body)
+        self.assertIn(body.get('errorCode'), ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), body)
+        self.assertNotIn('缺少', body.get('message', ''))
+        self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
+        self.assertEqual((internal.get('signoff_state') or {}).get('status'), None)
+        # The strict remeasure — the same measurement the background worker
+        # runs for a submission that passes cheap validation — always
+        # recomputes the full six-gate evidence for a P4-policy preview, even
+        # for this refused shape. The worker remeasures the job's stored
+        # diagnostics as its base, so drive the identical measurement here.
+        from src.studio.signoff_recheck import remeasure_canvas_diagnostics
+        remeasured = remeasure_canvas_diagnostics(Path(internal['canvas_output']),
+                                                  base=json.loads(json.dumps(diagnostics)))
+        gates = remeasured.get('general_rig_gates') or {}
         self.assertEqual(set(gates), {
             'original_rest', 'independent_motion', 'no_gaps', 'no_deformation',
             'one_object_per_part', 'no_visible_effect_cut'})
-        self.assertNotIn('缺少', body.get('message', ''))
-        # This fixture's rig-build contract is NOT general (a real P4 contract
-        # is digest-bound and cannot be scribbled in), so a P4 pending-review
-        # diagnosis can never sign off directly — the fail-closed validator
-        # names exactly that. A canonical hard red firing first is equally
-        # valid evidence of the refusal.
-        self.assertEqual(status, 409, body)
-        self.assertIn(body.get('errorCode'), ('SIGNOFF_GATE_EVIDENCE_REQUIRED', 'HARD_CHECK_FAILED'), body)
-        self.assertFalse((Path(internal['canvas_output']) / 'user-signoff.json').exists())
-        failing = json.loads(json.dumps(internal['canvas_diagnostics']))
+        failing = json.loads(json.dumps(remeasured))
         failing['original_rest_composite_diff'] = {'maxRGBA': 20, 'pixelsOver2': 4}
         failing.pop('general_rig_gates', None)
         from src.studio.signoff_recheck import apply_gate_contract
@@ -757,6 +802,8 @@ class ReviewPageTests(unittest.TestCase):
             approval.update(decision='pass', expected_rig_version=version)
             status, signed = self.host.post(path + '/user-signoff', approval)
             self.assertEqual(status, 200, signed)
+            state = wait_signoff(self.host.manager, job['job_id'])
+            self.assertEqual(state['status'], 'done', state.get('error'))
             evidence = json.loads((Path(internal['canvas_output']) / 'user-signoff.json').read_text())
             self.assertEqual((evidence.get('reviewer'), evidence.get('source')), ('user', 'studio_user_signoff'))
 
@@ -774,9 +821,16 @@ class ReviewPageTests(unittest.TestCase):
                     'gates': {'no_visible_effect_cut': True}, 'failed_gates': []}
 
         self.host.mark_contract_general_rig(internal)
+        # Cheap gate-evidence validation runs synchronously at submission
+        # time, before the background remeasure: the six-gate key set must
+        # already be present for the submission to be accepted at all.
+        self.host.passing_general_diagnostics(internal)
+        self.host.manager._persist_job_meta(internal)
         with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=measured):
             status, body = self.host.post(path + '/user-signoff', approval)
         self.assertEqual(status, 200, body)
+        state = wait_signoff(self.host.manager, job['job_id'])
+        self.assertEqual(state['status'], 'done', state.get('error'))
         self.assertTrue((Path(internal['canvas_output']) / 'user-signoff.json').is_file())
         self.assertFalse(internal.get('general_rig_selfcheck'))
         self.assertFalse(internal.get('authorization_revoked'))
@@ -842,7 +896,10 @@ class ReviewPageTests(unittest.TestCase):
         destination = Path(internal['canvas_output'])
         signoff = destination / 'user-signoff.json'
         signoff.write_text('{"decision": "pass"}', encoding='utf-8')
-        internal.update(locked=True, canvas_signoff=str(signoff), exports={'spine_package': {'files': [
+        # A re-verification submission must reach the remeasure even on a job
+        # whose grant already stands; planting a full lock would make the
+        # submission itself a locked-mutation conflict before any recheck.
+        internal.update(canvas_signoff=str(signoff), exports={'spine_package': {'files': [
             {'filename': 'package.zip', 'url': '/jobs/' + job['job_id'] + '/canvas-r1/exports/package.zip'}]}})
         export_dir = destination / 'exports'
         export_dir.mkdir()
@@ -850,7 +907,13 @@ class ReviewPageTests(unittest.TestCase):
         with patch('src.studio.signoff_recheck.remeasure_canvas_diagnostics', side_effect=RuntimeError('boom')):
             status, body = self.host.post(path + '/user-signoff', {
                 'decision': 'pass', 'expected_rig_version': job['rig_version'], **flow.HUMAN_APPROVAL})
-        self.assertEqual(status, 409, body)
+            # Submission succeeds; the crashing remeasure fails the background
+            # worker and the revocation chain still executes atomically.
+            self.assertEqual(status, 200, body)
+            state = wait_signoff(self.host.manager, job['job_id'])
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('机器检查没能完成', state['error'])
+        self.assertIn('boom', state['error'])
         marker = Path(internal['job_dir']) / 'authorization-revoked.json'
         self.assertTrue(marker.is_file())
         self.assertTrue(internal.get('authorization_revoked'))
@@ -879,9 +942,17 @@ class ReviewPageTests(unittest.TestCase):
             return original(target)
 
         with patch.object(self.host.manager, '_persist_job_meta', side_effect=fail_after_marker):
+            # Submission succeeds; the stored red revokes the standing
+            # authorization inside the background remeasure, which fails the
+            # worker — the marker must persist even when persisting the job
+            # state itself fails.
             status, body = self.host.post(fresh_path + '/user-signoff', {
                 'decision': 'pass', 'expected_rig_version': fresh['rig_version'], **flow.HUMAN_APPROVAL})
-        self.assertEqual(status, 409, body)
+            self.assertEqual(status, 200, body)
+            state = wait_signoff(self.host.manager, fresh['job_id'])
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('机器检查未通过', state['error'])
+        self.assertIn('机器检查未通过', state['error'])
         fresh_marker = Path(fresh_job['job_dir']) / 'authorization-revoked.json'
         self.assertTrue(fresh_marker.is_file())
         self.assertTrue(fresh_job.get('authorization_revoked'))

@@ -140,7 +140,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     } else {
       statusEl.textContent = lockedCount
         ? `已锁定 ${lockedCount} 张，确认规格后点击右侧按钮即可统一批量导出。`
-        : '请先逐张过目并点击「确认锁定」，锁定完成后即可一键统一导出。';
+        : '请先逐张过目并点击「通过验收」。全部验收后，点右侧按钮即可一键统一导出。';
     }
   }
 
@@ -220,24 +220,45 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     const facts = previewFacts() || {};
     const unsaved = item && !item.locked && facts.dirty && facts.jobId === item.job_id;
     return pendingNotice || (item.locked
-      ? '已确认锁定 🔒：受服务端写保护，重跑文件夹或集中返修打回项绝不会改动此角色。'
+      ? '已通过验收 🔒：已受保护，重扫文件夹或集中重修绝不会改动这一张。'
       : unsaved
-      ? '有未保存微调。点「确认锁定」会先保存，再锁定。'
+      ? '有未保存的微调。点「通过验收」会先自动保存，再验收。'
       : item.status === 'needs_fix'
-      ? `已标记待修改：${item.fix_note || ''}（全部过目完后回对话说「修这一批里打回的」即可集中重修）`
-      : item.traffic_summary || '请在下方观看完整循环与微调，满意后点「确认锁定」。');
+      ? `已打回待修：${item.fix_note || ''}。下一步：把整批都过目完后，回到对话说「修这一批里打回的」即可集中重修；修好后回到本页重新预览，满意再点「通过验收」。`
+      : item.traffic_summary || '请在下方观看完整循环与微调，满意后点「通过验收」。');
+  }
+
+  function tweakInFlight(item) {
+    return ['queued', 'running', 'rechecking'].includes(item?.tweak_state?.status);
+  }
+
+  function machineRed(item) {
+    // Server hard_red is the canonical H1–H5 result. human_preview.passed
+    // is also false for unmeasured gates, and motion_floor is only yellow.
+    return item?.hard_red === true;
   }
 
   function updateLockAvailability() {
     const item = currentItem();
-    $('bwBtnLock').disabled = !item || busyAction || !item.job_id || item.traffic_light === 'pending' ||
+    const baking = tweakInFlight(item) || item?.signoff_state?.status === 'running';
+    $('bwBtnLock').disabled = !item || busyAction || baking || !item.job_id || item.traffic_light === 'pending' ||
       (item.canvas_revision && previewVersion(item) == null) ||
       !$('bwReviewWatched').checked;
-    // Gate failures (motion floor etc.) never block locking themselves: the
-    // lock request is a documented human override and the server enforces
-    // structural evidence (rigidity, spine binding) fail-closed instead.
-    // The reference comparison is optional supporting evidence (motion floor
-    // is L2 yellow) — never a lock or signoff precondition.
+    const lockBtn = $('bwBtnLock');
+    lockBtn.title = !item ? ''
+      : busyAction ? '正在处理上一项操作，请稍等。'
+      : tweakInFlight(item) ? '新预览正在后台生成，完成后请重新观看再验收。'
+      : item?.signoff_state?.status === 'running' ? '验收复核正在进行中，完成后会自动更新。'
+      : !item.job_id ? '这个角色还没有生成预览，暂时不能验收。'
+      : item.traffic_light === 'pending' ? '机器还在处理中，等左侧圆点变色后再验收。'
+      : (item.canvas_revision && previewVersion(item) == null) ? '预览还没保存或还没载入完成：先看画面出来，有改动时先点「保存实时微调」。'
+      : !$('bwReviewWatched').checked ? '请先勾选「已观看完整循环并对照原画和拆层」。'
+      : '';
+    // A red machine result does not by itself disable the button. The
+    // first accept starts the background recheck; a documented override is
+    // sent only after that recheck has finished and the gates are actually
+    // red. The reference comparison is optional supporting evidence
+    // (motion floor is L2 yellow) — never a lock or signoff precondition.
     if (item) $('bwActiveSummary').textContent = selectionSummary(item);
   }
 
@@ -257,9 +278,18 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     // visible even after locking — the lock label alone must never silently
     // hide that the artifact shipped with a known deficiency.
     const lockedLabel = item.traffic_light === 'red' && (item.traffic_summary || '').includes('已签收例外')
-      ? '已确认锁定 🔒：' + item.traffic_summary
-      : '已确认锁定 🔒：受服务端写保护，重跑文件夹或集中返修打回项绝不会改动此角色。';
-    $('bwActiveSummary').textContent = item.locked ? lockedLabel : selectionSummary(item);
+      ? '已通过验收 🔒：' + item.traffic_summary
+      : '已通过验收 🔒：已受保护，重扫文件夹或集中重修绝不会改动这一张。';
+    const inFlight = !item.locked && tweakInFlight(item)
+      ? '新预览正在后台生成（画面仍可观看），完成后这里会刷新。'
+      : !item.locked && item.signoff_state?.status === 'running'
+      ? '验收复核正在后台进行，一般需要几分钟，完成后这里会自动更新。'
+      : !item.locked && item.tweak_state?.status === 'failed'
+      ? '生成新预览失败：' + (item.tweak_state.error || '未知原因')
+      : !item.locked && item.signoff_state?.status === 'failed'
+      ? '验收复核未通过：' + (item.signoff_state.error || '未知原因')
+      : null;
+    $('bwActiveSummary').textContent = item.locked ? lockedLabel : inFlight || selectionSummary(item);
 
     $('bwBtnLock').hidden = !!item.locked;
     $('bwAttestation').hidden = !!item.locked;
@@ -344,8 +374,8 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     if (!item.job_id) {
       emptyEl.hidden = false;
       emptyEl.textContent = item.error
-        ? `该角色处理失败：${item.error}`
-        : '该角色尚未完成语义分层预览，请稍候或从对话继续推进本批次。';
+        ? `这个角色处理失败了：${item.error}\n下一步：回到对话说明这一情况，重新处理后，再回到这里点「刷新进度」查看。`
+        : '该角色尚未完成分层预览，请稍候，或回对话继续推进本批次。';
       return;
     }
     const selection = captureSelection(item.job_id);
@@ -365,7 +395,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     } catch (err) {
       if (!selection.isCurrent()) return;
       emptyEl.hidden = false;
-      emptyEl.textContent = `加载角色预览失败：${err.message}`;
+      emptyEl.textContent = `加载角色预览失败：${err.message}\n下一步：点上方「刷新进度」重试；仍不行就回对话反馈这条错误。`;
       onClearJob();
     } finally {
       if (selection.isCurrent()) renderReviewBar();
@@ -494,7 +524,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
       hydrateExportForm();
       $('bwExportStatus').textContent = '统一导出规格已保存（后续导出自动沿用）。';
     } catch (err) {
-      $('bwExportStatus').textContent = `保存规格失败：${err.message}`;
+      $('bwExportStatus').textContent = `保存规格失败：${err.message}。下一步：检查填写后重试，仍不行就把这条错误发回对话处理。`;
       showActionFailure(`保存规格失败：${err.message}`);
     } finally {
       busyAction = false;
@@ -518,7 +548,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
       });
       await refreshBatch(true);
     } catch (err) {
-      $('bwExportStatus').textContent = `启动批量导出失败：${err.message}`;
+      $('bwExportStatus').textContent = `启动批量导出失败：${err.message}。下一步：确认导出规格填写无误后重试，仍不行就把这条错误发回对话处理。`;
       showActionFailure(`启动批量导出失败：${err.message}`);
     } finally {
       busyAction = false;
@@ -545,13 +575,13 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     const alert = $('bwLockAlert');
     if (alert) alert.hidden = true;
     try {
-      pendingNotice = '正在保存并核验…';
+      pendingNotice = '正在保存并记录验收…';
       busyAction = true;
       preserveWatch = true;
       renderReviewBar();
       const saved = prepareLock ? await prepareLock() : null;
       if (!selection.isCurrent()) {
-        failure = new Error('当前角色已经切换，锁定没有提交。请重新勾选后再试。');
+        failure = new Error('当前角色已经切换，验收没有提交。请重新勾选后再试。');
         return;
       }
       $('bwReviewWatched').checked = watched;
@@ -559,7 +589,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
       const current = currentItem() || item;
       const version = Number.isInteger(saved?.rig_build_count) ? saved.rig_build_count : current.rig_build_count;
       if (!Number.isInteger(version)) {
-        failure = new Error('还没有可锁定的预览版本。');
+        failure = new Error('预览还没准备好：等画面出来并看过之后，再点「通过验收」。');
         return;
       }
       const next = await request(
@@ -568,7 +598,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
           full_loop_observed: watched, original_and_modules_viewed: watched,
           reference_comparison_observed: compared, expected_job_id: current.job_id,
           expected_rig_version: version,
-          human_override: true }) }
+          human_override: machineRed(current) && current.recheck_done === true }) }
       );
       if (batch?.batch_id !== selection.batchId) return;
       batch = next;
@@ -581,15 +611,15 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     } finally {
       busyAction = false;
       preserveWatch = false;
-      pendingNotice = failure ? `锁定失败：${failure.message}` : '';
+      pendingNotice = failure ? `验收失败：${failure.message}` : '';
       renderReviewBar();
       renderExportStatus();
       if (alert) {
         alert.hidden = !failure;
-        alert.textContent = failure ? `锁定失败：${failure.message}` : '';
+        alert.textContent = failure ? `验收失败：${failure.message}` : '';
       }
       if (failure && selection.isCurrent()) {
-        $('bwActiveSummary').textContent = `锁定失败：${failure.message}`;
+        $('bwActiveSummary').textContent = `验收失败：${failure.message}`;
       }
     }
   };
@@ -630,7 +660,7 @@ export function createBatchWorkbench({ request, onSelectJob, onClearJob, loadedP
     if (!batch || !item) return;
     const note = $('bwFixNoteInput').value.trim();
     if (!note) {
-      $('bwActiveSummary').textContent = '请先输入一句修改说明（例如：右脚底有灰边 / 后衣摆露底），再点打回待修。';
+      $('bwActiveSummary').textContent = '请先输入一句修改说明（例如：右脚底有灰边 / 后衣摆露底），再点「打回待修」。';
       $('bwFixNoteInput').focus();
       return;
     }

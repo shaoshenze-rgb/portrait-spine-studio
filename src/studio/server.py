@@ -286,6 +286,8 @@ class StudioJobManager:
 
         self._exec_lock = threading.Lock()
         self._state_lock = threading.RLock()
+        self._tweak_threads: Dict[str, threading.Thread] = {}
+        self._signoff_threads: Dict[str, threading.Thread] = {}
         self._active_job_id: Optional[str] = None
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self.batch_manager = BatchManager(self.work_dir)
@@ -422,6 +424,17 @@ class StudioJobManager:
             "adjustment_log": copy.deepcopy(job["adjustment_log"]),
             "exports": copy.deepcopy(job["exports"]),
             "rig_mask_overlay_url": self._rig_mask_overlay_url(job),
+            "tweak_state": copy.deepcopy(job.get("tweak_state")),
+            "signoff_state": copy.deepcopy(job.get("signoff_state")),
+            # Non-canvas jobs have no acceptance recheck. Reporting
+            # recheck_done false there disables their lock button forever.
+            "recheck_done": (not job.get("canvas_mode")) or bool(
+                (job.get("remeasured") or {}).get("rig_version") == job.get("rig_build_count")
+                and not (job.get("remeasured") or {}).get("error")),
+            "recheck_error": (job.get("remeasured") or {}).get("error") if job.get("canvas_mode") else None,
+            # Canonical H1–H5 only. Unmeasured human gates and L2 yellows
+            # (motion floor, pressure) are not a reason to take the override.
+            "hard_red": bool(job.get("canvas_mode")) and self._canonical_hard_red(job),
         }
 
     def _set_stage(self, job: Dict[str, Any], stage_id: str, status: str) -> None:
@@ -485,6 +498,7 @@ class StudioJobManager:
                     jid = str(data.get("job_id") or child.name)
                     data["job_id"] = jid
                     data["job_dir"] = str(child)
+                    self._recover_interrupted_async_states(data)
                     data.setdefault("locked", False)
                     data.setdefault("rig_build_count", 0)
                     data.setdefault("split_run_count", 0)
@@ -518,6 +532,20 @@ class StudioJobManager:
                     self._jobs[jid] = pub
             except Exception:
                 continue
+
+    @staticmethod
+    def _recover_interrupted_async_states(data):
+        """A restart can never finish a background bake or recheck. Mark any
+        in-flight state as interrupted so the page stops waiting and the user
+        can simply save or sign off again; the last finished revision on disk
+        was never touched by the interrupted run."""
+        interrupted = '上次操作因服务重启中断。上一次完成的版本不受影响，请重新点一次同样的按钮即可。'
+        tweak = data.get('tweak_state')
+        if isinstance(tweak, dict) and tweak.get('status') in ('queued', 'running'):
+            tweak.update(status='failed', error=interrupted, finished_at=_now_iso())
+        signoff = data.get('signoff_state')
+        if isinstance(signoff, dict) and signoff.get('status') == 'running':
+            signoff.update(status='failed', error=interrupted, finished_at=_now_iso())
 
     def _acquire_serial(self, job_id: str, *, wait: bool = False, timeout: float = 180.0) -> None:
         acquired = self._exec_lock.acquire(blocking=True, timeout=timeout) if wait else self._exec_lock.acquire(blocking=False)
@@ -1626,6 +1654,17 @@ class StudioJobManager:
                         self.work_dir, parts_json, spec.get('canvas_motion_requests') or {},
                         (config.get('tweaks') or {}).get('global_motion_scale', 1.),
                         character=job['character'])
+                if not job.get('tweak_baseline_config'):
+                    job['tweak_baseline_config'] = {
+                        'parts_dir': config.get('parts_dir'), 'plan': config.get('plan'),
+                        'cleanup': config.get('cleanup', True),
+                    }
+                # A fresh build is NOT remeasure-marked: its build-time
+                # measurement is not the signoff-grade recheck (evidence
+                # binding, hard-check context). Acceptance of this version
+                # runs the recheck once — after that, repeat acceptances of
+                # the unchanged version reuse it.
+                job['remeasured'] = None
                 job.update(canvas_mode=True, canvas_config=config, canvas_output=str(destination),
                     exports={}, visual_review=None, canvas_signoff=None, canvas_revision=revision, human_preview_failure=None,
                     canvas_checks=checks, canvas_diagnostics=diagnostics,
@@ -1668,7 +1707,6 @@ class StudioJobManager:
             if not job.get('canvas_mode'): raise InvalidJobStateError('先接入Canvas图层。')
             config=copy.deepcopy(job['canvas_config'])
         tweaks=config.setdefault('tweaks',{})
-        config['expected_rig_version'] = payload['expected_rig_version']
         batch_id, item_id = payload.get('expected_batch_id'), payload.get('expected_item_id')
         binding = None
         if batch_id is not None or item_id is not None:
@@ -1687,9 +1725,237 @@ class StudioJobManager:
                 if group == 'layers' and changes.get('enabled') is True and 'effect_mode' not in changes:
                     changes['effect_mode'] = 'keep'
                 tweaks.setdefault(group,{}).setdefault(name,{}).update(changes)
-        if job.get('review_source') or job.get('semantic_source') == 'review_registration':
-            return self._bake_registered_motion(job_id, payload, tweaks, binding)
-        return self.apply_canvas_layers_job(job_id, config, tweak_binding=binding)
+        # Record the parameters and hand regeneration to the background worker.
+        # Saving only stores the new values; the page keeps showing the last
+        # baked preview while the worker either reuses the finished materials
+        # for a motion-only tweak or rebuilds them for a structural change.
+        snapshot = {
+            'parts_dir': config.get('parts_dir'), 'plan': config.get('plan'),
+            'cleanup': config.get('cleanup', True), 'tweaks': copy.deepcopy(tweaks),
+        }
+        snapshot['fingerprint'] = _canonical_digest({'tweaks': tweaks, 'config': {
+            key: snapshot.get(key) for key in ('parts_dir', 'plan', 'cleanup')}})
+        with self._job_publish_guard(job):
+            job.setdefault('canvas_config', {})['tweaks'] = copy.deepcopy(tweaks)
+            baseline = job.get('tweak_baseline_config')
+            if baseline is None:
+                baseline = {key: config.get(key) for key in ('parts_dir', 'plan')}
+                baseline['cleanup'] = config.get('cleanup', True)
+                job['tweak_baseline_config'] = copy.deepcopy(baseline)
+            else:
+                baseline = copy.deepcopy(baseline)
+            job['tweak_state'] = {
+                'status': 'queued', 'submitted_at': _now_iso(),
+                'base_rig_version': payload['expected_rig_version'],
+                'error': None, 'binding': list(binding) if binding else None,
+                'snapshot': snapshot,
+            }
+            job['updated_at'] = _now_iso()
+            self._persist_job_meta(job)
+        self._ensure_tweak_worker(job_id)
+        return self._public_view(job)
+
+    def _tweak_motion_only(self, tweaks, job=None):
+        """Pure motion retune: nothing structural actually changed. The
+        client always reports every layer's draw order and visibility, so a
+        structural key only counts when its value differs from what is
+        already baked into the current preview."""
+        rows = {row.get('name'): row for row in ((job or {}).get('canvas_layers') or [])}
+        for name, changes in (tweaks.get('layers') or {}).items():
+            row = rows.get(name) or {}
+            for key, value in changes.items():
+                if key in ('motion_ratio', 'motion_scale'):
+                    continue
+                if key == 'effect_mode':
+                    # effect_mode rides along with every enable toggle; only an
+                    # actual visibility change matters structurally.
+                    continue
+                if key == 'enabled':
+                    if bool(value) != bool(row.get('enabled', True)):
+                        return False
+                    continue
+                if key == 'drawOrder':
+                    if row.get('drawOrder') is not None and value != row.get('drawOrder'):
+                        return False
+                    continue
+                return False
+        for changes in (tweaks.get('modules') or {}).values():
+            if set(changes) - {'motion_ratio', 'motion_scale'}:
+                return False
+        return True
+
+    def _reuseable_motion_baseline(self, job):
+        """Fast reuse rescales the baked keyframe streams of the untouched
+        canvas-r1 spine — motion curves are linear in their ratio, and every
+        remaining nonlinearity (hardware travel clamping, rigid caps) is
+        re-measured pixel-exact by the background recheck before signoff. It
+        only needs a valid baseline spine and module contract."""
+        spec = job.get('rig_spec') or {}
+        if not spec.get('moduleContract'):
+            return False
+        baseline = Path(job['job_dir']) / 'canvas-r1' / 'rig'
+        report = baseline / 'rig-build-report.json'
+        try:
+            if report.is_symlink() or not report.is_file():
+                return False
+            spine_file = json.loads(report.read_text(encoding='utf-8')).get('spineFile')
+            spine = baseline / str(spine_file)
+            return bool(spine_file) and spine.is_file() and not spine.is_symlink()
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def _plain_tweak_error(self, exc):
+        """Translate technical failures into next-step wording for the page."""
+        text = str(exc) or exc.__class__.__name__
+        if isinstance(exc, InvalidJobStateError) or isinstance(exc, ValueError):
+            return text
+        return (f'生成新预览失败（{text}）。上一次保存的版本没有受影响，'
+                '仍可在左侧观看；可以调整幅度后重新保存，或把问题截图发给执行方。')
+
+    def _ensure_tweak_worker(self, job_id):
+        with self._state_lock:
+            existing = self._tweak_threads.get(job_id)
+            if existing is not None and existing.is_alive():
+                return
+            worker = threading.Thread(target=self._tweak_worker, args=(job_id,),
+                                      name=f'tweak-{job_id}', daemon=True)
+            self._tweak_threads[job_id] = worker
+            worker.start()
+
+    def _tweak_worker(self, job_id):
+        """Drain queued tweak snapshots for one job, latest wins. Between the
+        submit and the run newer saves overwrite the queued snapshot, so the
+        worker always consumes whatever fingerprint is pending when it reads
+        the state, then loops if another save landed meanwhile."""
+        try:
+            while True:
+                with self._state_lock:
+                    job = self._jobs.get(job_id)
+                    if job is None:
+                        return
+                    state = job.get('tweak_state') or {}
+                    if state.get('status') != 'queued':
+                        return
+                    snapshot = copy.deepcopy(state.get('snapshot') or {})
+                    binding = state.get('binding')
+                    base_version = state.get('base_rig_version')
+                    state['status'] = 'running'
+                    state['started_at'] = _now_iso()
+                    state['error'] = None
+                    job['tweak_state'] = state
+                    self._persist_job_meta(job)
+                fingerprint = snapshot.get('fingerprint')
+                error = None
+                recalculated = False
+                try:
+                    with self._state_lock:
+                        job = self._jobs.get(job_id)
+                        baked_fp = job.get('tweak_baked_fingerprint') if job else None
+                    if fingerprint and fingerprint == baked_fp:
+                        pass  # identical parameters: no recalculation at all
+                    else:
+                        recalculated = True
+                        config = copy.deepcopy(snapshot)
+                        with self._state_lock:
+                            baseline_cfg = copy.deepcopy((self._jobs.get(job_id) or {}).get('tweak_baseline_config') or {})
+                        for key, value in baseline_cfg.items():
+                            if value and not config.get(key):
+                                config[key] = value
+                        with self._state_lock:
+                            job = self._jobs.get(job_id)
+                            base_version = (job or {}).get('rig_build_count') or base_version
+                        config['expected_rig_version'] = base_version
+                        config['wait_if_busy'] = True
+                        binding_tuple = tuple(binding) if binding else None
+                        use_fast = self._tweak_motion_only(snapshot.get('tweaks') or {}, job)
+                        if use_fast and (job is None
+                                         or not self._reuseable_motion_baseline(job)
+                                         or not Path(job.get('canvas_output') or '.').is_dir()):
+                            use_fast = False
+                        if use_fast:
+                            self._bake_registered_motion(job_id, {'expected_rig_version': base_version},
+                                                         snapshot.get('tweaks') or {}, binding_tuple)
+                            with self._state_lock:
+                                job = self._jobs.get(job_id)
+                                state = (job or {}).get('tweak_state') or {}
+                                if job is not None and state.get('snapshot', {}).get('fingerprint') == fingerprint:
+                                    state['status'] = 'rechecking'
+                                    job['tweak_state'] = state
+                                    self._persist_job_meta(job)
+                                new_version = (job or {}).get('rig_build_count')
+                            # The reuse bake only rewrites the spine, so the
+                            # baked evidence no longer describes these pixels.
+                            # The honest recheck runs here, in the background,
+                            # before acceptance of this version can complete.
+                            self._remeasure_for_authorization(job_id, new_version, purpose='signoff',
+                                                              refuse_saved=False)
+                            with self._state_lock:
+                                job = self._jobs.get(job_id)
+                                if job is not None and job.get('rig_build_count') == new_version:
+                                    job['remeasured'] = {'rig_version': new_version,
+                                                         'finished_at': _now_iso(), 'error': None}
+                        else:
+                            if not config.get('parts_dir') or not config.get('plan'):
+                                raise InvalidJobStateError(
+                                    '这次改动涉及图层结构（显示、隐藏或顺序），需要重新生成素材；'
+                                    '但这个任务没有记录可用的素材来源，无法自动重建。'
+                                    '只调整动作幅度仍然可以保存。', 409)
+                            self.apply_canvas_layers_job(job_id, config, tweak_binding=binding_tuple)
+                            # Acceptance of any version requires the
+                            # signoff-grade recheck, so a full rebuild chains
+                            # it here as well — the user only waits out the
+                            # recheck once, in the background.
+                            new_version = (job or {}).get('rig_build_count')
+                            self._remeasure_for_authorization(job_id, new_version, purpose='signoff',
+                                                              refuse_saved=False)
+                            with self._state_lock:
+                                job = self._jobs.get(job_id)
+                                if job is not None and job.get('rig_build_count') == new_version:
+                                    job['remeasured'] = {'rig_version': new_version,
+                                                         'finished_at': _now_iso(), 'error': None}
+                        with self._state_lock:
+                            job = self._jobs.get(job_id)
+                            if job is not None:
+                                job['tweak_baked_fingerprint'] = fingerprint
+                except Exception as exc:  # worker records, never raises across pages
+                    error = self._plain_tweak_error(exc)
+                with self._state_lock:
+                    job = self._jobs.get(job_id)
+                    if job is None:
+                        return
+                    state = job.get('tweak_state') or {}
+                    if state.get('snapshot', {}).get('fingerprint') != fingerprint:
+                        # A newer save replaced this snapshot while it was
+                        # running. An error from the old snapshot must not
+                        # mark that newer save failed, or the new one is
+                        # dropped and the user sees a stale message.
+                        state['status'] = 'queued'
+                    elif error is not None:
+                        state.update(status='failed', error=error, finished_at=_now_iso())
+                    elif recalculated:
+                        state.update(status='done', error=None, finished_at=_now_iso())
+                    else:
+                        # The parameters did not change; nothing was recalculated.
+                        state.update(status='unchanged', error=None, finished_at=_now_iso())
+                    job['tweak_state'] = state
+                    job['updated_at'] = _now_iso()
+                    self._persist_job_meta(job)
+                    if state.get('status') == 'queued':
+                        continue
+                    return
+        finally:
+            self._finish_worker(
+                self._tweak_threads, job_id, self._tweak_worker,
+                lambda job: (job.get('tweak_state') or {}).get('status') == 'queued')
+
+    def _tweak_busy(self, job):
+        state = job.get('tweak_state') or {}
+        return state.get('status') in ('queued', 'running', 'rechecking')
+
+    @staticmethod
+    def _version_remeasured(job):
+        measured = job.get('remeasured') or {}
+        return measured.get('rig_version') == job.get('rig_build_count') and not measured.get('error')
 
     def classify_canvas_part(self, job_id, payload):
         from src.pipeline.canvas_layer_rig import PART_CLASSES
@@ -2118,8 +2384,20 @@ class StudioJobManager:
             return InvalidJobStateError('先通过 100% 露底和动态重影检查；150% 仅供定位。')
         return None
 
-    def _remeasure_for_authorization(self, job_id, expected_version, *, purpose):
-        """Pixel remeasure stays outside the studio lock and the batch transaction."""
+    def _remeasure_for_authorization(self, job_id, expected_version, *, purpose, refuse_saved=True):
+        """Pixel remeasure stays outside the studio lock and the batch transaction.
+
+        refuse_saved governs only the pre-measure refusal, and only after
+        this exact version has already finished an acceptance recheck. A
+        stored build-time red is not that recheck. Once the recheck exists,
+        an authorization caller may reuse it without rendering again,
+        because the verdict will not change. The bake worker's chained recheck is a measurement, not an
+        authorization decision: a red outcome is a legitimate, recordable
+        result the user must see in the workbench (e.g. a user-omitted layer
+        honestly diverging from the original art), so it always measures the
+        rig on disk instead of short-circuiting on stored red diagnostics.
+        Nothing here weakens the gates: the measurement runs in full and any
+        red it finds is still enforced at sign-off, lock and export."""
         from src.studio.signoff_recheck import remeasure_canvas_diagnostics
         with self._state_lock:
             job = self._jobs.get(job_id)
@@ -2127,10 +2405,14 @@ class StudioJobManager:
                 raise JobNotFoundError(job_id)
             if type(expected_version) is not int or expected_version != job.get('rig_build_count'):
                 raise InvalidJobStateError('预览版本已经变化，请刷新后再锁定。', 409)
-            saved = self._saved_red_light(job, purpose=purpose)
-            if saved is not None:
-                self._revoke_signoff_authorization(job, saved)
-                raise saved
+            # Build-time reds are not an acceptance recheck. Reuse one
+            # only after this version has already been remeasured, or the
+            # initial preview can never record recheck_done.
+            if refuse_saved and self._version_remeasured(job):
+                saved = self._saved_red_light(job, purpose=purpose)
+                if saved is not None:
+                    self._revoke_signoff_authorization(job, saved)
+                    raise saved
             output = self._bound_canvas_output(job)
             current = job.get('canvas_diagnostics') if isinstance(job.get('canvas_diagnostics'), dict) else {}
             snapshot = json.loads(json.dumps(current))
@@ -2144,13 +2426,15 @@ class StudioJobManager:
                 job = self._jobs.get(job_id)
                 if job is not None and job.get('rig_build_count') == version:
                     self._revoke_signoff_authorization(job, exc)
-            raise InvalidJobStateError('硬检查未能完成，未写入签收：' + str(exc), 409,
+            raise InvalidJobStateError('机器检查没能完成，这次验收未能记录：' + str(exc), 409,
                                        code='HARD_CHECK_FAILED') from exc
         with self._state_lock:
             job = self._jobs.get(job_id)
             if job is None or job.get('rig_build_count') != version:
                 raise InvalidJobStateError('预览版本已经变化，请刷新后再锁定。', 409)
             self._install_remeasured_diagnostics(job, diagnostics)
+            job['remeasured'] = {'rig_version': version, 'finished_at': _now_iso(), 'error': None}
+            self._persist_job_meta(job)
 
     def _install_remeasured_diagnostics(self, job, diagnostics):
         from src.gates.human_preview import rest_fidelity_pass
@@ -2171,7 +2455,7 @@ class StudioJobManager:
             self._persist_job_meta(job)
         except Exception as exc:
             self._revoke_signoff_authorization(job, exc)
-            raise InvalidJobStateError('硬检查未能完成，未写入签收：' + str(exc), 409,
+            raise InvalidJobStateError('机器检查没能完成，这次验收未能记录：' + str(exc), 409,
                                        code='HARD_CHECK_FAILED') from exc
 
     @staticmethod
@@ -2220,13 +2504,14 @@ class StudioJobManager:
                 if value is None:
                     gates[name] = True
 
-    def _recheck_canvas_authorization(self, job, *, accept_human=False, measured=False):
+    def _recheck_canvas_authorization(self, job, *, accept_human=False, measured=False, purpose=None):
         """Judge the measurement already taken outside the studio and batch locks."""
+        if purpose is None:
+            purpose = 'signoff' if accept_human else 'lock'
         if not measured:
             if self.batch_manager._transaction_depth or self._state_lock._is_owned():
-                raise InvalidJobStateError('硬检查未能完成，未写入签收。', 409,
+                raise InvalidJobStateError('机器检查没能完成，这次验收未能记录。', 409,
                                            code='HARD_CHECK_FAILED')
-            purpose = 'signoff' if accept_human else 'lock'
             self._remeasure_for_authorization(job.get('job_id'), job.get('rig_build_count'), purpose=purpose)
         if accept_human:
             self._accept_user_human_gates(job)
@@ -2254,7 +2539,7 @@ class StudioJobManager:
                 failures = []
         if failures:
             self._revoke_signoff_authorization(job, 'HARD_CHECK_FAILED')
-            refused = InvalidJobStateError(format_hard_check_failure(failures), 409, code='HARD_CHECK_FAILED')
+            refused = InvalidJobStateError(format_hard_check_failure(failures, purpose=purpose), 409, code='HARD_CHECK_FAILED')
             refused.failures = failures
             raise refused
 
@@ -2309,6 +2594,10 @@ class StudioJobManager:
                     'rig_url', 'health_report_url', 'canvas_preview_html', 'canvas_seam_preview',
                     'canvas_live_rig_url', 'canvas_diagnostics_url', 'canvas_all_layers_url')}
             destination = source.parent / f'canvas-r{revision + 1}'
+            with self._state_lock:
+                job = self._jobs.get(job_id)
+                if job is not None:
+                    job['remeasured'] = None
             baseline = Path(job['job_dir']) / 'canvas-r1'
             baked = bake_motion_revision(
                 source, destination, rows=rows, layers=tweaks.get('layers') or {},
@@ -2322,6 +2611,15 @@ class StudioJobManager:
                 job['canvas_output'] = str(destination)
                 job['canvas_revision'] = next_revision
                 job['rig_build_count'] = previous_count + 1
+                # The reuse bake refreshed the on-disk diagnostics (spine digest,
+                # dropped derived entries); carry the same evidence into memory or
+                # the chained recheck reads the stale digest of the previous spine.
+                try:
+                    disk_diagnostics = json.loads((destination / 'preview-diagnostics.json').read_text(encoding='utf-8'))
+                    if isinstance(disk_diagnostics, dict):
+                        job['canvas_diagnostics'] = disk_diagnostics
+                except (OSError, ValueError):
+                    pass
                 job['canvas_global_motion_scale'] = tweaks.get('global_motion_scale', previous_global)
                 job['canvas_layers'] = baked['rows']
                 for row in job['canvas_layers']:
@@ -2339,6 +2637,24 @@ class StudioJobManager:
                 job['updated_at'] = _now_iso()
                 config = job.setdefault('canvas_config', {})
                 config['tweaks'] = tweaks
+                # Persist this character's saved amplitude so a fresh preview
+                # of the same artwork starts from the user's latest tuning.
+                try:
+                    from src.studio.character_motion_defaults import store_character_motion_defaults
+                    parts_json = destination / 'prepared' / 'parts' / 'parts.json'
+                    if not parts_json.is_file():
+                        parts_json = destination / 'parts' / 'parts.json'
+                    if parts_json.is_file():
+                        requests = dict((job.get('rig_spec') or {}).get('canvas_motion_requests') or {})
+                        for mid, change in (tweaks.get('modules') or {}).items():
+                            if isinstance(change, dict) and type(change.get('motion_ratio')) in (int, float) and not isinstance(change.get('motion_ratio'), bool):
+                                requests[mid] = float(change['motion_ratio'])
+                        store_character_motion_defaults(
+                            self.work_dir, parts_json, requests,
+                            tweaks.get('global_motion_scale', previous_global),
+                            character=job['character'])
+                except Exception:
+                    pass
                 self._persist_job_meta(job)
                 destination = None
                 return self._public_view(job)
@@ -2386,6 +2702,24 @@ class StudioJobManager:
             warnings.append('contour_backing_limit')
         return {'review_gates': copy.deepcopy(diagnostics.get('review_gates')),
                 'motion_floor_status': floor.get('status'), 'warnings': warnings}
+
+    def _canonical_hard_red(self, job):
+        """True only for a canonical H1–H5 failure.
+
+        Unmeasured gates (None) and L2 yellows such as motion-floor amplitude
+        are not hard reds. They stay on the normal accept path.
+        """
+        from src.studio.signoff_recheck import hard_check_failures
+        return bool(hard_check_failures((job or {}).get('canvas_diagnostics') or {}))
+
+    def _human_override_warranted(self, job):
+        """An override is only honest when this version has a canonical hard red.
+
+        A green or yellow preview must stay on the normal accept path, which
+        still checks source evidence and pressure. A motion-floor miss or an
+        unmeasured human gate must not relabel the sign-off as an override.
+        """
+        return self._canonical_hard_red(job)
 
     def _require_integrity_gates(self, job):
         """Human sign-off can accept machine warnings, not a broken source or structure."""
@@ -2467,6 +2801,13 @@ class StudioJobManager:
             raise InvalidJobStateError('请由验收人明确确认已观看完整循环并对照原画和拆层。')
         if job.get('locked') and not (batch_id and item_id):
             return self._public_view(job)
+        if not self._human_override_warranted(job):
+            raise InvalidJobStateError(
+                '这一版没有需要人工确认的红灯，请直接通过验收，不要走人工覆盖。', 409)
+        if not self._version_remeasured(job):
+            raise InvalidJobStateError(
+                '这一版还没完成后台复检，暂时不能验收；复检完成后按钮会自动可用。'
+                '如果刚才保存过微调，请等「正在后台复核」的提示消失后再点。', 409)
         self._require_override_files(job)
         self._require_integrity_gates(job)
         from src.studio.signoff_recheck import hard_check_digest
@@ -2517,43 +2858,167 @@ class StudioJobManager:
         return self._public_view(job)
 
     def canvas_signoff_job(self, job_id, payload):
-        self._acquire_serial(job_id)
-        try:
-            if payload.get('human_override') is True:
+        # Everything checkable without touching the pixels runs first, so a
+        # missing checkbox or stale page rejects in milliseconds instead of
+        # after the multi-minute recheck. The pixel remeasure itself moves to
+        # the background: the page keeps working and polls signoff_state.
+        if payload.get('human_override') is True:
+            self._acquire_serial(job_id)
+            try:
                 with self._state_lock, self.batch_manager.transaction():
+                    job = self._jobs.get(job_id)
+                    if job is not None and self._tweak_busy(job):
+                        raise InvalidJobStateError('新预览还在后台生成中，等生成完成后再验收。', 409)
                     return self._commit_human_override(job_id, payload)
+            finally:
+                self._release_serial()
+        with self._state_lock:
+            job=self._jobs.get(job_id)
+            if job is None: raise JobNotFoundError(job_id)
+            if not job.get('canvas_mode') or job['status'] not in ('canvas_preview','ready'):
+                raise InvalidJobStateError('当前没有可签收的Canvas预览。')
+            expected = payload.get('expected_rig_version')
+            if type(expected) is not int:
+                raise InvalidJobStateError('请从当前版本提交验收。', 409)
+            if expected != job['rig_build_count']:
+                raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
+            if self._tweak_busy(job):
+                raise InvalidJobStateError('新预览还在后台生成中，等生成完成后再验收。', 409)
+            if payload.get('decision') != 'pass':
+                raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
+            self._human_review_attestation(job, payload)
+            # Gate-evidence completeness is cheap structural validation. It
+            # must never wait behind the pixel remeasure: incomplete evidence
+            # rejects here, in milliseconds.
+            self._require_signoff_gate_evidence(job)
+            existing = job.get('signoff_state') or {}
+            if existing.get('status') == 'running':
+                raise InvalidJobStateError('验收复核正在进行中，请稍候。', 409)
+            # Deliberately no publish guard here: re-submitting acceptance on a
+            # locked artifact is the re-verification path — the background
+            # worker's recheck is what revokes the authorization chain when the
+            # evidence no longer holds. Rejecting locked submissions would
+            # silently retire that defense.
+            job['signoff_state'] = {
+                'status': 'running', 'submitted_at': _now_iso(),
+                'rig_version': expected, 'error': None,
+                'payload': copy.deepcopy(payload),
+            }
+            job['updated_at'] = _now_iso()
+            self._persist_job_meta(job)
+        self._ensure_signoff_worker(job_id)
+        return self._public_view(job)
+
+    def _ensure_signoff_worker(self, job_id):
+        with self._state_lock:
+            existing = self._signoff_threads.get(job_id)
+            if existing is not None and existing.is_alive():
+                return
+            worker = threading.Thread(target=self._signoff_worker, args=(job_id,),
+                                      name=f'signoff-{job_id}', daemon=True)
+            self._signoff_threads[job_id] = worker
+            worker.start()
+
+    def _signoff_worker(self, job_id):
+        acquired = False
+        try:
+            try:
+                self._acquire_serial(job_id, wait=True)
+                acquired = True
+            except Exception as exc:
+                # Waiting out the serial lock must not leave the page on
+                # "running" forever when the wait itself fails.
+                with self._state_lock:
+                    self._finish_signoff_locked(job_id, self._plain_tweak_error(exc), token=None)
+                return
             with self._state_lock:
-                job=self._jobs.get(job_id)
-                if job is None: raise JobNotFoundError(job_id)
-                if not job.get('canvas_mode') or job['status'] not in ('canvas_preview','ready'):
-                    raise InvalidJobStateError('当前没有可签收的Canvas预览。')
-                expected = payload.get('expected_rig_version')
-                if type(expected) is not int:
-                    raise InvalidJobStateError('请从当前版本提交验收。', 409)
-                if expected != job['rig_build_count']:
-                    raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
+                job = self._jobs.get(job_id)
+                token = ((job or {}).get('signoff_state') or {}).get('submitted_at')
+            error = None
+            try:
+                self._run_background_signoff(job_id)
+            except Exception as exc:  # worker records, never raises across pages
+                error = self._plain_tweak_error(exc)
+            with self._state_lock:
+                self._finish_signoff_locked(job_id, error, token=token)
+        finally:
+            if acquired:
+                self._release_serial()
+            self._finish_worker(
+                self._signoff_threads, job_id, self._signoff_worker,
+                lambda job: (job.get('signoff_state') or {}).get('status') == 'running')
+
+    def _finish_signoff_locked(self, job_id, error, *, token):
+        """Record the signoff outcome. Caller holds the state lock.
+
+        A token of None closes whatever submission is still running (the
+        serial-lock wait failed before a submission could be identified).
+        A captured token never completes a newer submission that replaced it.
+        """
+        job = self._jobs.get(job_id)
+        if job is None:
+            return
+        state = job.get('signoff_state') or {}
+        if state.get('status') != 'running':
+            return
+        if token is not None and state.get('submitted_at') != token:
+            return
+        state['finished_at'] = _now_iso()
+        if error is not None:
+            state.update(status='failed', error=error)
+        else:
+            state.update(status='done', error=None)
+        job['signoff_state'] = state
+        job['updated_at'] = _now_iso()
+        self._persist_job_meta(job)
+
+    def _finish_worker(self, registry, job_id, starter, still_needed):
+        """Unregister this thread, then start a successor if new work arrived.
+
+        Submit records the new state and skips starting a thread while this
+        one is still alive. Checking again under the same lock, after the
+        unregister, is what closes that window.
+        """
+        with self._state_lock:
+            if registry.get(job_id) is threading.current_thread():
+                registry.pop(job_id, None)
+            job = self._jobs.get(job_id)
+            if job is None or not still_needed(job) or registry.get(job_id) is not None:
+                return
+            worker = threading.Thread(target=starter, args=(job_id,), daemon=True)
+            registry[job_id] = worker
+            worker.start()
+
+    def _run_background_signoff(self, job_id):
+        with self._state_lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise JobNotFoundError(job_id)
+            state = job.get('signoff_state') or {}
+            payload = copy.deepcopy(state.get('payload') or {})
+            expected = state.get('rig_version')
+        with self._state_lock:
+            job = self._jobs.get(job_id)
+            already_measured = bool(job) and self._version_remeasured(job)
+        if not already_measured:
             self._remeasure_for_authorization(job_id, expected, purpose='signoff')
-            with self.batch_manager.transaction():
-                job=self._jobs.get(job_id)
-                if job is None: raise JobNotFoundError(job_id)
-                if expected != job['rig_build_count']:
-                    raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
-                self._recheck_canvas_authorization(job, accept_human=True, measured=True)
-                self._require_signoff_gate_evidence(job)
-                try:
-                    self._require_canvas_material_source(job)
-                    if not self._canvas_files_ready(job):
-                        raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
-                    if payload.get('decision') != 'pass':
-                        raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
-                    self._check_canvas_pressure(job)
-                    self._record_canvas_signoff(job, self._human_review_attestation(job, payload))
-                    self._persist_job_meta(job)
-                except Exception as exc:
-                    self._revoke_signoff_authorization(job, exc)
-                    raise
-                return self._public_view(job)
-        finally: self._release_serial()
+        with self.batch_manager.transaction():
+            job=self._jobs.get(job_id)
+            if job is None: raise JobNotFoundError(job_id)
+            if expected != job['rig_build_count']:
+                raise InvalidJobStateError('预览版本已经变化，请重新观看并验收。', 409)
+            self._recheck_canvas_authorization(job, accept_human=True, measured=True, purpose='signoff')
+            self._require_signoff_gate_evidence(job)
+            try:
+                self._require_canvas_material_source(job)
+                if not self._canvas_files_ready(job):
+                    raise InvalidJobStateError('基础检查通过且实际验收后才能签收。')
+                self._check_canvas_pressure(job)
+                self._record_canvas_signoff(job, self._human_review_attestation(job, payload))
+                self._persist_job_meta(job)
+            except Exception as exc:
+                self._revoke_signoff_authorization(job, exc)
+                raise
 
     def _export_batch_link(self, job_id):
         return (self.batch_manager.find_item_by_job_id(job_id, locked_only=True)
@@ -2647,6 +3112,8 @@ class StudioJobManager:
                 preview = self._jobs.get(job_id)
                 if preview is None:
                     raise JobNotFoundError(job_id)
+                if self._tweak_busy(preview):
+                    raise InvalidJobStateError('新预览还在后台生成中，等生成完成后再导出。', 409)
                 self._require_current_export_job(preview, contour=False)
                 canvas = bool(preview.get('canvas_mode'))
                 version = preview.get('rig_build_count')
@@ -2659,7 +3126,7 @@ class StudioJobManager:
                     raise JobNotFoundError(job_id)
                 self._require_current_export_job(job, contour=False)
                 if job.get('canvas_mode') and self._human_override_evidence(job) is None:
-                    self._recheck_canvas_authorization(job, measured=True)
+                    self._recheck_canvas_authorization(job, measured=True, purpose='export')
                 if self._human_override_evidence(job) is None:
                     self._require_current_export_job(job)
                 else:
@@ -2992,7 +3459,7 @@ class StudioJobManager:
         if job.get("canvas_mode"):
             if job["status"] not in ("canvas_preview", "ready"):
                 raise InvalidJobStateError("当前没有可确认锁定的动画预览。")
-            self._recheck_canvas_authorization(job, accept_human=True, measured=measured)
+            self._recheck_canvas_authorization(job, accept_human=True, measured=measured, purpose='lock')
             if type(payload.get('expected_rig_version')) is not int:
                 raise InvalidJobStateError('请从当前版本提交锁定确认。', 409)
             try:
@@ -3347,6 +3814,10 @@ class StudioJobManager:
             enriched["canvas_revision"] = pub_job.get("canvas_revision") if pub_job else None
             enriched["rig_build_count"] = pub_job.get("rig_build_count") if pub_job else None
             enriched["source_size"] = ((pub_job.get("preprocess") or {}).get("new_size") if pub_job else None)
+            enriched["recheck_done"] = (pub_job or {}).get("recheck_done")
+            enriched["hard_red"] = (pub_job or {}).get("hard_red") is True
+            enriched["tweak_state"] = copy.deepcopy((pub_job or {}).get("tweak_state"))
+            enriched["signoff_state"] = copy.deepcopy((pub_job or {}).get("signoff_state"))
             enriched_items.append(enriched)
 
             counts["total"] += 1
@@ -3399,6 +3870,10 @@ class StudioJobManager:
         expected_version = payload.get('expected_rig_version')
         if expected_job != jid or type(expected_version) is not int:
             raise InvalidJobStateError('该角色已换用其他预览任务，请重新观看后再锁定。', 409)
+        with self._state_lock:
+            preview = self._jobs.get(jid)
+            if preview is not None and self._tweak_busy(preview):
+                raise InvalidJobStateError('新预览还在后台生成中，等生成完成后再验收。', 409)
         self._acquire_serial(jid, wait=True)
         try:
             preview = self._jobs.get(jid)
@@ -3547,7 +4022,7 @@ class StudioJobManager:
                     raise JobNotFoundError(jid)
                 self._require_current_export_job(job, contour=False)
                 if job.get('canvas_mode') and self._human_override_evidence(job) is None:
-                    self._recheck_canvas_authorization(job, measured=True)
+                    self._recheck_canvas_authorization(job, measured=True, purpose='export')
                 if self._human_override_evidence(job) is None:
                     self._require_current_export_job(job)
                 else:
