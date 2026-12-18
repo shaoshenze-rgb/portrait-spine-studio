@@ -112,16 +112,21 @@ def is_p4_pending_review(diagnostics):
 
 def contour_backing_advisory_lines(diagnostics):
     contour = (diagnostics.get('cleanup') or {}).get('contour_backing') or {}
-    if not contour.get('advisory') or not contour.get('needs_review') or not is_p4_pending_review(diagnostics):
+    if not contour.get('advisory') or not is_p4_pending_review(diagnostics):
         return []
     lines = []
-    for row in contour['needs_review']:
+    for row in contour.get('needs_review') or []:
         bbox = row.get('contact_bbox')
         where = '' if not bbox else ' @[{}, {}, {}, {}]'.format(*bbox)
         lines.append('提示级露底：{} 在 {} 下需补底 {} px{}（超出本地上限 {} px，未补画，问题明细见 '
                      'contour-backing/limit-report.json）'.format(
                          row.get('rear'), row.get('front'), row.get('required_width_px'),
                          where, contour.get('limit_px')))
+    for row in contour.get('displacement_warnings') or []:
+        bbox = row.get('contact_bbox')
+        where = '' if not bbox else ' @[{}, {}, {}, {}]'.format(*bbox)
+        lines.append('位移提示：{} 在 {} 下相对位移 {} px{}（仅提示，不代表已经露底，不阻塞预览）'.format(
+                         row.get('rear'), row.get('front'), row.get('required_width_px'), where))
     return lines
 
 

@@ -170,7 +170,9 @@ class CanvasStudioFlowTests(unittest.TestCase):
                      patch('src.pipeline.contour_backing.measure_slot_travel', return_value={'head': 40., 'flame': flame_travel}), \
                      patch('src.pipeline.contour_backing.measure_contact_travel', return_value={
                          ('body', 'head'): {'relative_travel_px': 40.},
-                         ('body', 'flame'): {'relative_travel_px': flame_travel}}):
+                         ('body', 'flame'): {'relative_travel_px': flame_travel}}), \
+                     patch('src.pipeline.contour_backing.measure_motion_exposure', return_value={
+                         'enclosed_holes_max': 9, 'time_s': 1.0, 'frames': 2, 'passed': False}):
                     status, failure = self.post(path + '/apply-canvas-layers',
                                                {'parts_dir': str(self.parts), 'plan': str(self.planpath)})
                 self.assertEqual((status, failure.get('errorCode')), (400, 'CONTOUR_BACKING_LIMIT'), failure)
@@ -181,7 +183,9 @@ class CanvasStudioFlowTests(unittest.TestCase):
                 self.assertFalse(list(directory.glob('*-preview-*.mp4')))
                 report = json.loads((directory / 'contour-backing/limit-report.json').read_text())
                 self.assertEqual(bool(report['patches']), flame_travel > 0)
-                self.assertTrue(report['needs_review'])
+                self.assertEqual(report['needs_review'], [])
+                self.assertTrue(report['displacement_warnings'])
+                self.assertFalse(report['motion_exposure']['passed'])
                 reports.append(report)
 
         self.planpath.write_text(json.dumps(self.plan))
@@ -396,7 +400,9 @@ class CanvasStudioFlowTests(unittest.TestCase):
         with patch('src.pipeline.canvas_layer_cleanup.prepare_canvas_parts', return_value=(parts, plan, {})), \
              patch('src.pipeline.contour_backing.measure_slot_travel', return_value={'head': 40.}), \
              patch('src.pipeline.contour_backing.measure_contact_travel', return_value={
-                 ('body', 'head'): {'relative_travel_px': 40.}}):
+                 ('body', 'head'): {'relative_travel_px': 40.}}), \
+             patch('src.pipeline.contour_backing.measure_motion_exposure', return_value={
+                 'enclosed_holes_max': 9, 'time_s': 1.0, 'frames': 2, 'passed': False}):
             status, failure = self.post(f"/api/jobs/{job['job_id']}/apply-canvas-layers",
                                        {'parts_dir': str(self.parts), 'plan': str(self.planpath)})
         self.assertEqual((status, failure.get('errorCode')), (400, 'CONTOUR_BACKING_LIMIT'), failure)
@@ -406,7 +412,11 @@ class CanvasStudioFlowTests(unittest.TestCase):
         self.assertFalse(list(output.glob('*-preview-*.mp4')))
         report = json.loads((output / 'contour-backing/limit-report.json').read_text())
         self.assertEqual(report['patches'], [])
-        self.assertEqual(report['needs_review'], [{'front': 'head', 'rear': 'body', 'required_width_px': 42, 'relative_travel_px': 40.}])
+        self.assertEqual(report['needs_review'], [])
+        self.assertEqual(report['displacement_warnings'], [
+            {'front': 'head', 'rear': 'body', 'required_width_px': 42, 'relative_travel_px': 40.,
+             'severity': 'warning', 'reason': 'relative_travel_exceeds_local_hint'}])
+        self.assertFalse(report['motion_exposure']['passed'])
 
     def test_general_review_requires_two_people_and_invalidates_old_revision(self):
         from src.gates.human_preview import general_rig_review_gates

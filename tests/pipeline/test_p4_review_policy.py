@@ -319,6 +319,8 @@ class ContourRejectionHardFailureTest(unittest.TestCase):
                         return_value=(Path('backed'), dict(report))), \
              mock.patch('src.pipeline.contour_backing.measure_slot_travel', return_value={}), \
              mock.patch('src.pipeline.contour_backing.measure_contact_travel', return_value={}), \
+             mock.patch('src.pipeline.contour_backing.measure_motion_exposure',
+                        return_value={'enclosed_holes_max': 0, 'time_s': 0.0, 'frames': 2, 'passed': True}), \
              mock.patch('scripts.canvas_to_spine.SpineRenderer') as renderer, \
              mock.patch('scripts.canvas_to_spine.compile_canvas_layer_bindings',
                         return_value={'character': 'x'}), \
@@ -450,29 +452,25 @@ class P4StagingEndToEndSmokeTest(unittest.TestCase):
                                    auto_calibrate=auto_calibrate)
 
     def test_real_preview_hard_gate_failure_quarantines_end_to_end(self):
-        # Full real implementation: prepare -> compile -> rig -> backing ->
-        # render -> diagnose, no mocks. The downscaled fixture's original-rest
-        # diff exceeds the strict pixel gate at semi-transparent edges
-        # (NEAREST resize vs cubic texture sampling; tracked in
-        # .studio-work/issue-8-followups.md #7), so the run must be refused
-        # by the real hard gate and quarantined atomically: no publish, no
-        # staging debris, non-zero evidence of failure. The passing publish
-        # path is proven by the mocked wrapper tests above and by the real
-        # full-scale portrait productions.
+        # Full real implementation, no mocks. This downscaled fixture opens
+        # enclosed holes while it moves, so the run is refused at the exposure
+        # gate and quarantined before anything is published.
         (ROOT2 / '.studio-work').mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT2 / '.studio-work') as tmp:
             work = self._paths(tmp)
             import scripts.canvas_to_spine as c2s
-            with self.assertRaises(c2s.P4HardGateFailure) as caught:
+            from src.studio.vision_schema import VisionReviewRequired
+            with self.assertRaises(VisionReviewRequired) as caught:
                 self._run_e2e(work)
-            self.assertIn('original_rest', str(caught.exception))
+            self.assertEqual(caught.exception.code, 'CONTOUR_BACKING_LIMIT')
+            self.assertIn('露底', str(caught.exception))
             # The preview was never published into the output directory.
             self.assertFalse((work / 'production').exists())
             # Exactly one quarantined attempt holds the evidence instead.
             quarantined = list(work.glob('.preview-failed-*'))
             self.assertEqual(len(quarantined), 1)
-            self.assertTrue((quarantined[0] / 'preview-diagnostics.json').is_file() or
-                            (quarantined[0] / 'production' / 'preview-diagnostics.json').is_file())
+            self.assertTrue((quarantined[0] / 'preview-failed.json').is_file())
+            self.assertTrue((quarantined[0] / 'contour-backing' / 'limit-report.json').is_file())
             # No staging debris anywhere.
             self.assertFalse(list(work.glob('.preview-staging-*')))
             self.assertFalse(list((self.FIXTURE).glob('.preview-staging-*')))

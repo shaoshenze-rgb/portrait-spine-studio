@@ -43,6 +43,45 @@ def local_backing_limit_px(size) -> int:
     return min(MAX_LOCAL_WIDTH_CAP_PX, max(MAX_LOCAL_WIDTH_PX, round(long_side * MAX_LOCAL_WIDTH_RATIO)))
 
 
+def _enclosed_hole_pixels(frame, rest_alpha):
+    """Rest-opaque pixels that are transparent and enclosed in a frame.
+
+    Same predicate as gates.audit.count_enclosed_holes: transparent is
+    alpha < 128, connected to the border means 4-connected. cv2 labels it in
+    one pass instead of the run-propagation loop, which matters when every
+    frame of an 8 second preview at 4096 is measured.
+    """
+    import cv2
+    import numpy as np
+    transparent = frame[..., 3] < 128
+    if not transparent.any():
+        return 0
+    count, labels = cv2.connectedComponents(transparent.astype(np.uint8), connectivity=4)
+    if count <= 1:
+        return 0
+    border = np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1])))
+    outside = np.isin(labels, border)
+    return int((transparent & ~outside & (rest_alpha >= 250)).sum())
+
+
+def measure_motion_exposure(renderer, duration, fps):
+    """Count rest-opaque pixels that become enclosed holes while the idle plays.
+
+    The existing no-hole rule is count_enclosed_holes == 0. Relative travel is
+    not evidence: a hem can move hundreds of pixels and still stay covered.
+    """
+    rest_alpha = renderer.frame(0)[..., 3]
+    frames = max(1, math.ceil(float(duration) * float(fps)))
+    worst, worst_time = 0, 0.
+    for index in range(frames + 1):
+        time = min(float(duration), index / float(fps))
+        holes = _enclosed_hole_pixels(renderer.frame(time), rest_alpha)
+        if holes > worst:
+            worst, worst_time = holes, time
+    return {'enclosed_holes_max': worst, 'time_s': worst_time, 'frames': frames + 1,
+            'passed': worst == 0}
+
+
 def measure_slot_travel(skeleton, duration, fps):
     """Sample native-pixel vertex travel, including parent transforms and soft meshes."""
     skeleton.apply('idle', 0.)
@@ -990,7 +1029,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
         manifest['per_character_override'] = material['per_character_override']
     parts = sorted(material['parts'], key=lambda part: part['drawOrder'])
     parents = module_parent_map(parts, contract_modules)
-    patches, needs_review, backing_todo = [], [], []
+    patches, needs_review, backing_todo, displacement_warnings = [], [], [], []
     receipts = {}
     for i, rear in enumerate(parts):
         name = rear['name']
@@ -1017,6 +1056,15 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                 if relative < .01:
                     continue
                 width = math.ceil(relative) + ANTIALIAS_PX
+                # The piece that actually swings is the front, even when it is
+                # drawn behind. Growing it makes the next measurement larger.
+                # Backing belongs on the piece that stays put and gets uncovered.
+                if rear_travel > front_travel + .01:
+                    displacement_warnings.append({
+                        'front': name, 'rear': front_name, 'required_width_px': width,
+                        'severity': 'warning', 'reason': 'moving_piece_is_not_the_backing_target',
+                        **contact})
+                    continue
                 fx, fy, fw, fh = front['bbox']
                 reach = width
                 x0, y0 = max(0, fx - reach, rx - reach), max(0, fy - reach, ry - reach)
@@ -1040,32 +1088,14 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
                     flush_targets, flush_metrics = flush_seam_target(
                         region, front_rgba, width, band_px=ANTIALIAS_PX + 4)
                 if width > limit:
-                    donors = region[..., 3] == 255
-                    target = (region[..., 3] == 0) & (alpha == 255)
-                    if donors.any() and target.any():
-                        distance = cv2.distanceTransform((~donors).astype(np.uint8), cv2.DIST_L2,
-                                                         cv2.DIST_MASK_PRECISE)
-                        if np.any(target & (distance <= width)):
-                            needs_review.append({'front': front_name, 'rear': name, 'required_width_px': width, **contact})
-                    if front.get('kind') == 'soft' and rear.get('kind') == 'rigid':
-                        # Rigid rear behind soft cloth: leaving the overlap
-                        # unbacked guarantees a wide transparent crack the
-                        # moment the cloth sways (measured 10-15k px holes on
-                        # cape/coat cloth over torso/legs). Rule 5 of the
-                        # backing contract explicitly fills fully occluded
-                        # rear material that will surface, colour-coordinated
-                        # to the neighbouring part without outlines. Filling
-                        # to the measured slide depth is strictly better
-                        # than the crack, so the hard width cap only gates
-                        # rigid/rigid seams; cloth exposure uses the full
-                        # measured width and is reported through
-                        # needs_review either way.
-                        pass
-                    else:
-                        backing_todo.append({'rear': name, 'front': front_name,
-                                             'travel_px': float(relative), 'width_px': int(width),
-                                             'reason': 'seam_width_exceeds_local_flushing_limit',
-                                             'contact_bbox': [int(v) for v in box], **contact})
+                    # Displacement is a yellow hint only. A wide swing is not
+                    # itself a hole: the preview is blocked later only when a
+                    # frame actually turns rest-opaque pixels transparent.
+                    displacement_warnings.append({
+                        'front': front_name, 'rear': name, 'required_width_px': width,
+                        'severity': 'warning', 'reason': 'relative_travel_exceeds_local_hint',
+                        **contact})
+                    if not (front.get('kind') == 'soft' and rear.get('kind') == 'rigid'):
                         continue
                 patch_kind = 'overlap'
                 patch_metrics = None
@@ -1154,7 +1184,7 @@ def prepare_contour_backing(parts_dir, travel, out, *, evidence_root, contact_tr
             'enabled': rear.get('enabled', True), 'image': path, 'sha256': digest, 'provenance': provenance,
         })
     report = {'patches': patches, 'needs_review': needs_review, 'limit_px': limit,
-              'backing_todo': backing_todo}
+              'backing_todo': backing_todo, 'displacement_warnings': displacement_warnings}
     if not patches:
         return parts_dir, report
     destination = out / 'material'

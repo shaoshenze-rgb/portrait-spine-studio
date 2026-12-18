@@ -191,6 +191,12 @@ def evaluate(diagnostics, *, joint_report=None, canvas_size=None, export_valid=N
             'code': 'backing_todo_open',
             'detail': '{} 处补底工单超出本地补边上限未闭合'.format(len(backing_todo)),
         })
+    displacement = contour.get('displacement_warnings') or []
+    if displacement:
+        warn.append({
+            'code': 'backing_displacement_hint',
+            'detail': '{} 处接缝相对位移超过本地提示，不代表已经露底'.format(len(displacement)),
+        })
 
     # ---- H4 motion_integrity -------------------------------------------
     motion = diagnostics.get('motion_floor') or {}

@@ -412,7 +412,8 @@ def _run_preview_impl(parts_dir, plan_path, out_dir, *, evidence_root=None,
 
 def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, source_parts_dir=None,
                             advisory=False):
-    from src.pipeline.contour_backing import measure_contact_travel, measure_slot_travel, prepare_contour_backing
+    from src.pipeline.contour_backing import (measure_contact_travel, measure_motion_exposure,
+                                              measure_slot_travel, prepare_contour_backing)
     from src.studio.vision_schema import VisionReviewRequired
 
     # Advisory mode only ever activates through the eligibility-checked P4
@@ -434,18 +435,24 @@ def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, s
                                            contact_travel=contacts, source_parts_dir=source_parts_dir,
                                            contract_modules=contract_modules)
     report['slot_travel_px'] = travel
-    if report['needs_review']:
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / 'limit-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
-        if advisory:
-            report['advisory'] = True
-        else:
-            pairs = '、'.join(f"{row['rear']} / {row['front']} ({row['required_width_px']} px)"
-                            for row in report['needs_review'])
-            error = VisionReviewRequired('轮廓补底超过本地上限，待调整：' + pairs)
+    if report.get('displacement_warnings') and advisory:
+        report['advisory'] = True
+
+    def check_exposure(final_renderer):
+        # Measured on the rig that will actually be published, after any backing.
+        exposure = measure_motion_exposure(final_renderer, spec['duration'], spec['fps'])
+        report['motion_exposure'] = exposure
+        if not exposure['passed']:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'limit-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
+            error = VisionReviewRequired(
+                '动作中出现露底：最多 {} 个原本不透明的像素变成了封闭透明洞（t={}s）'.format(
+                    exposure['enclosed_holes_max'], exposure['time_s']))
             error.code = 'CONTOUR_BACKING_LIMIT'
             raise error
+
     if parts == parts_dir:
+        check_exposure(renderer)
         return parts_dir, spec, report
     rest = renderer.frame(0)
     del renderer
@@ -460,11 +467,14 @@ def build_contour_candidate(parts_dir, plan, spec, out, root, preset, gain, *, s
     except VisionReviewRequired as exc:
         report['rejected'] = str(exc)
         raise _contour_rejection(report)
-    comparison = _diff(SpineRenderer(candidate).frame(0), rest)
+    candidate_renderer = SpineRenderer(candidate)
+    comparison = _diff(candidate_renderer.frame(0), rest)
     report['rendered_rest_delta'] = comparison
     if not rest_difference_pass(comparison):
         report['rejected'] = 'rendered_rest_changed'
         raise _contour_rejection(report)
+    check_exposure(candidate_renderer)
+    del candidate_renderer
     rig.rename(folder / 'original-rig')
     candidate.rename(rig)
     (out / 'rig-spec/rig-spec.json').write_text(json.dumps(revised, ensure_ascii=False, indent=2))

@@ -9,7 +9,8 @@ import numpy as np
 from PIL import Image
 
 from src.pipeline.canvas_layer_parts import materialize_canvas_layer_parts
-from src.pipeline.contour_backing import (local_backing_limit_px, prepare_contour_backing,
+from src.pipeline.contour_backing import (_enclosed_hole_pixels, local_backing_limit_px,
+                                          measure_motion_exposure, prepare_contour_backing,
                                           MAX_LOCAL_WIDTH_PX, MAX_LOCAL_WIDTH_CAP_PX)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -80,13 +81,15 @@ class AdaptiveBackingLimitTests(unittest.TestCase):
 
     def test_small_canvas_keeps_hard_16px_bound(self):
         parts = self.materialize((64, 64), 'small')
-        # 64px canvas -> limit 16; width 17 must stay in needs_review.
+        # 64px canvas -> local hint 16. Width 17 is a yellow displacement
+        # note, not a hole, so it must not enter needs_review.
         report_dir = self.root / 'small-16'
         _, report = prepare_contour_backing(parts, {'head': 15.0, 'body': 0.0}, report_dir,
                                             evidence_root=self.root)
         self.assertEqual(report['limit_px'], MAX_LOCAL_WIDTH_PX)
-        self.assertEqual(len(report['needs_review']), 1)
-        self.assertEqual(report['needs_review'][0]['required_width_px'], 17)
+        self.assertEqual(report['needs_review'], [])
+        self.assertEqual(len(report['displacement_warnings']), 1)
+        self.assertEqual(report['displacement_warnings'][0]['required_width_px'], 17)
         self.assertFalse(report['patches'])
 
     def test_large_canvas_extends_backing_within_32px(self):
@@ -100,8 +103,50 @@ class AdaptiveBackingLimitTests(unittest.TestCase):
         # width 35 > cap must still be rejected on the same 4K canvas.
         _, wide = prepare_contour_backing(parts, {'head': 33.0, 'body': 0.0},
                                           self.root / 'large-35', evidence_root=self.root)
-        self.assertEqual(len(wide['needs_review']), 1)
-        self.assertEqual(wide['needs_review'][0]['required_width_px'], 35)
+        self.assertEqual(wide['needs_review'], [])
+        self.assertEqual(wide['displacement_warnings'][0]['required_width_px'], 35)
+
+    def test_moving_rear_is_not_grown(self):
+        parts = self.materialize((64, 64), 'mover')
+        _, report = prepare_contour_backing(parts, {'body': 40.0, 'head': 0.0},
+                                            self.root / 'mover', evidence_root=self.root)
+        self.assertFalse(report['patches'])
+        self.assertEqual(report['needs_review'], [])
+        self.assertEqual(report['displacement_warnings'][0]['reason'],
+                         'moving_piece_is_not_the_backing_target')
+        self.assertEqual(report['displacement_warnings'][0]['front'], 'body')
+        self.assertEqual(report['displacement_warnings'][0]['rear'], 'head')
+
+
+class MotionExposureTests(unittest.TestCase):
+    def test_fast_hole_counter_matches_the_canonical_predicate(self):
+        from src.gates.audit import count_enclosed_holes
+        rng = np.random.default_rng(7)
+        for _ in range(5):
+            alpha = np.where(rng.random((96, 80)) < .55, 0, 255).astype(np.uint8)
+            frame = np.zeros((96, 80, 4), np.uint8)
+            frame[..., 3] = alpha
+            rest = np.where(rng.random((96, 80)) < .8, 255, 0).astype(np.uint8)
+            self.assertEqual(_enclosed_hole_pixels(frame, rest), count_enclosed_holes(frame, rest))
+
+    def test_enclosed_hole_fails_and_covered_swing_passes(self):
+        solid = np.zeros((8, 8, 4), np.uint8)
+        solid[..., 3] = 255
+        torn = solid.copy()
+        torn[3:5, 3:5, 3] = 0
+
+        class Whole:
+            def frame(self, _time):
+                return solid
+
+        class Torn:
+            def frame(self, time):
+                return torn if time else solid
+
+        self.assertTrue(measure_motion_exposure(Whole(), 1, 1)['passed'])
+        exposed = measure_motion_exposure(Torn(), 1, 1)
+        self.assertFalse(exposed['passed'])
+        self.assertGreater(exposed['enclosed_holes_max'], 0)
 
 
 

@@ -440,7 +440,8 @@ class CanvasLayerRigTests(unittest.TestCase):
         wide, report = prepare_contour_backing(parts, {'head': 40.},
                                                 self.root / 'wide-backing', evidence_root=ROOT)
         self.assertEqual(wide, parts)
-        self.assertEqual(report['needs_review'][0]['required_width_px'], 42)
+        self.assertEqual(report['needs_review'], [])
+        self.assertEqual(report['displacement_warnings'][0]['required_width_px'], 42)
 
     def test_local_contour_measures_relative_travel_and_blocks_over_limit(self):
         from src.pipeline.contour_backing import (measure_contact_travel, measure_slot_travel,
@@ -477,7 +478,8 @@ class CanvasLayerRigTests(unittest.TestCase):
                 self.assertFalse(report['needs_review'])
                 self.assertEqual(report['patches'][0]['width_px'], 6)
             else:
-                self.assertEqual(report['needs_review'][0]['required_width_px'], 42)
+                self.assertEqual(report['needs_review'], [])
+                self.assertEqual(report['displacement_warnings'][0]['required_width_px'], 42)
 
     def test_disjoint_far_contact_is_measured_and_recorded_as_over_limit(self):
         from src.pipeline.contour_backing import (measure_contact_travel, measure_slot_travel,
@@ -519,20 +521,21 @@ class CanvasLayerRigTests(unittest.TestCase):
         self.assertGreater(contact['relative_travel_px'], 24)
         self.assertGreaterEqual(contact['front_point'][1], 44)
         self.assertEqual(contact['front_point'][0] - contact['rear_point'][0], 10)
-        # The formal preview path rejects the measured over-limit contact and persists its evidence.
+        # Wide travel is kept as a warning. With no real hole, the preview path does not block.
         from scripts.canvas_to_spine import build_contour_candidate
-        from src.studio.vision_schema import VisionReviewRequired
 
         out = self.root / 'disjoint-preview'
+        covered = np.zeros((8, 8, 4), np.uint8)
+        covered[..., 3] = 255
         with patch('scripts.canvas_to_spine.SpineRenderer') as render:
             render.return_value.sk = rig
             render.return_value.origin_x = render.return_value.origin_y = 0.
-            with self.assertRaises(VisionReviewRequired) as caught:
-                build_contour_candidate(parts, {}, {'duration': 1., 'fps': 4}, out, ROOT, 'agile_full', 1.)
-        self.assertEqual(caught.exception.code, 'CONTOUR_BACKING_LIMIT')
-        report = json.loads((out / 'contour-backing/limit-report.json').read_text())
-        self.assertEqual(report['needs_review'][0]['front_point'], contact['front_point'])
-        self.assertGreater(report['needs_review'][0]['required_width_px'], 24)
+            render.return_value.frame.return_value = covered
+            _, _, report = build_contour_candidate(parts, {}, {'duration': 1., 'fps': 4}, out, ROOT, 'agile_full', 1.)
+        self.assertEqual(report['needs_review'], [])
+        self.assertTrue(report['motion_exposure']['passed'])
+        self.assertEqual(report['displacement_warnings'][0]['front_point'], contact['front_point'])
+        self.assertGreater(report['displacement_warnings'][0]['required_width_px'], 24)
 
     def test_integrated_weapon_sway_build_and_world_limits(self):
         from src.pipeline.build_rig import hardware_world_violations

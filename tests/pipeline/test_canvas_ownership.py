@@ -1560,7 +1560,8 @@ class CanvasOwnershipTests(unittest.TestCase):
         from src.pipeline.contour_backing import _verified_canvas_air
         air = _verified_canvas_air(material, self.root, parts)
         self.assertFalse(air.get('left', np.zeros((210, 320), bool))[100, 250])
-        self.assertEqual(len(self.contour_report(parts, 'hem-air-unpainted')[1]['needs_review']), 1)
+        self.assertEqual(len(self.contour_report(parts, 'hem-air-unpainted')[1]['displacement_warnings']), 1)
+        self.assertEqual(self.contour_report(parts, 'hem-air-unpainted')[1]['needs_review'], [])
 
     def test_normalization_lifts_edge_front_pixels_into_the_solid_gauge(self):
         """Edge rows of the opaque front at alpha 245 are normalized to opaque;
@@ -1588,7 +1589,8 @@ class CanvasOwnershipTests(unittest.TestCase):
 
         parts, air, report, intake = self.normalized_edge_case(alpha=245, painter=lambda layers, painted: None,
                                                                paint_backing=False, tag='unpainted')
-        self.assertEqual(len(report['needs_review']), 1)
+        self.assertEqual(len(report['displacement_warnings']), 1)
+        self.assertEqual(report['needs_review'], [])
 
         def hollowed(layers, painted):
             # A hollowed strip loses even the authored underlap, dropping seam coverage below 90%.
@@ -1597,7 +1599,8 @@ class CanvasOwnershipTests(unittest.TestCase):
 
         parts, air, report, intake = self.normalized_edge_case(alpha=245, painter=hollowed, tag='hollowed')
         self.assertFalse(air.get('left', np.zeros((210, 320), bool))[150, 250])
-        self.assertEqual(len(report['needs_review']), 1)
+        self.assertEqual(len(report['displacement_warnings']), 1)
+        self.assertEqual(report['needs_review'], [])
 
     def test_unboosted_edge_front_pixels_stay_outside_the_solid_gauge(self):
         """Alpha 235 is below the normalization threshold: the same geometry must
@@ -1648,7 +1651,8 @@ class CanvasOwnershipTests(unittest.TestCase):
             alpha=245, painter=lambda layers, painted: None, tag='extract-bare',
             paint_backing=False, effect_modes={'right': 'original_extract'})
         self.assertFalse(bare_air.get('left', np.zeros((210, 320), bool)).any())
-        self.assertEqual(len(bare_report['needs_review']), 1)
+        self.assertEqual(len(bare_report['displacement_warnings']), 1)
+        self.assertEqual(bare_report['needs_review'], [])
 
     def normalized_edge_case(self, *, alpha, painter, paint_backing=True, tag='positive',
                              effect_modes=None):
@@ -1788,7 +1792,8 @@ class CanvasOwnershipTests(unittest.TestCase):
             layers['left'] = painted
 
         parts = self.prepare_occluded_backing_parts(shallow)
-        self.assertEqual(len(self.contour_report(parts, 'hem-air-shallow')[1]['needs_review']), 1)
+        self.assertEqual(len(self.contour_report(parts, 'hem-air-shallow')[1]['displacement_warnings']), 1)
+        self.assertEqual(self.contour_report(parts, 'hem-air-shallow')[1]['needs_review'], [])
 
     def test_hollowed_canvas_backing_keeps_contour_needs_review(self):
         def hollowed(layers, painted):
@@ -1801,7 +1806,8 @@ class CanvasOwnershipTests(unittest.TestCase):
         from src.pipeline.contour_backing import _verified_canvas_air
         air = _verified_canvas_air(material, self.root, parts)
         self.assertFalse(air.get('left', np.zeros((210, 320), bool))[150, 250])
-        self.assertEqual(len(self.contour_report(parts, 'hem-air-hollowed')[1]['needs_review']), 1)
+        self.assertEqual(len(self.contour_report(parts, 'hem-air-hollowed')[1]['displacement_warnings']), 1)
+        self.assertEqual(self.contour_report(parts, 'hem-air-hollowed')[1]['needs_review'], [])
 
     def test_contour_preserves_verified_blank_backing_and_blocks_outside_its_mask(self):
         directory = self.child.parent
@@ -1836,12 +1842,13 @@ class CanvasOwnershipTests(unittest.TestCase):
         for width in (8., 40.):
             revised, report = contour('inside', width)
             self.assertEqual(revised, parts)
-            expected = {'patches': [], 'needs_review': [], 'limit_px': 16, 'backing_todo': []}
+            expected = {'patches': [], 'needs_review': [], 'limit_px': 16, 'backing_todo': [],
+                        'displacement_warnings': []}
             if width > 24.:
-                expected['backing_todo'] = [{'rear': 'left', 'front': 'right',
-                    'travel_px': width, 'width_px': 42,
-                    'reason': 'seam_width_exceeds_local_flushing_limit',
-                    'contact_bbox': [158, 0, 242, 210], 'relative_travel_px': width}]
+                expected['displacement_warnings'] = [{
+                    'front': 'right', 'rear': 'left', 'required_width_px': 42,
+                    'severity': 'warning', 'reason': 'relative_travel_exceeds_local_hint',
+                    'relative_travel_px': width}]
             self.assertEqual(report, expected)
         recipe_path = directory / (self._testMethodName + '.json')
         manifest = parts / 'parts.json'
@@ -1856,10 +1863,12 @@ class CanvasOwnershipTests(unittest.TestCase):
         Image.fromarray(safe).save(mask_path)
         record(recipe)
         rebind(recipe)
-        self.assertEqual(len(contour('outside')[1]['needs_review']), 1)
+        self.assertEqual(len(contour('outside')[1]['displacement_warnings']), 1)
+        self.assertEqual(contour('outside')[1]['needs_review'], [])
         del recipe['occluded_backing']
         rebind(recipe)
-        self.assertEqual(len(contour('absent')[1]['needs_review']), 1)
+        self.assertEqual(len(contour('absent')[1]['displacement_warnings']), 1)
+        self.assertEqual(contour('absent')[1]['needs_review'], [])
 
         class BakedSeam:
             slots = [{'name': name} for name in ('other', 'left', 'right')]
@@ -1889,7 +1898,8 @@ class CanvasOwnershipTests(unittest.TestCase):
             record(recipe)
             rebind(recipe)
             self.assertGreater(measure()['relative_travel_px'], 24.)
-            self.assertEqual(len(contour('measured-outside', measure()['relative_travel_px'])[1]['needs_review']), 1)
+            self.assertEqual(len(contour('measured-outside', measure()['relative_travel_px'])[1]['displacement_warnings']), 1)
+            self.assertEqual(contour('measured-outside', measure()['relative_travel_px'])[1]['needs_review'], [])
         with self.subTest(backing='verified-air'):
             safe[:, 210:] = 255
             Image.fromarray(safe).save(mask_path)
