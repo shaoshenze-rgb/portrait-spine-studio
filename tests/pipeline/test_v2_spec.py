@@ -128,6 +128,25 @@ class OverviewTests(unittest.TestCase):
                 self.assertGreater(image.size[0], 80)
                 self.assertEqual(image.mode, "RGBA")
 
+    def test_pivot_marks_grow_with_canvas(self):
+        rgba = np.zeros((12, 12, 4), np.uint8)
+        rgba[2:10, 2:10] = (240, 220, 200, 255)
+
+        def red_pixels(size: int) -> int:
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "overview.png"
+                render_overview(
+                    [{"name": "head", "label": "\u5934", "klass": "rigid", "rgba": rgba,
+                      "bbox": [4, 4, 12, 12], "pivot": [size // 2, size // 2]}],
+                    path, canvas=(size, size),
+                    bones=[{"name": "head", "parent": "root", "label": "\u5934", "pos": [size // 2, size // 2]},
+                           {"name": "root", "pos": [size // 2, size - 8]}],
+                )
+                arr = np.asarray(Image.open(path))
+            return int(((arr[:, :, 0] > 220) & (arr[:, :, 1] < 120) & (arr[:, :, 2] < 120)).sum())
+
+        self.assertGreater(red_pixels(800), red_pixels(200))
+
 
 if __name__ == "__main__":
     unittest.main()
