@@ -37,10 +37,8 @@ LIMITS = {
     'contact_drift_px_at1080': 1.5,
     'grip_relative_linear_deviation': 1e-6,
     'visible_rgba_error': 2,
-    # Planted grounded weapons: the weighted mesh tip must stay pinned to its
-    # rest ground contact, and the grip end must stay rigidly driven by the
-    # sway driver. The pin is intentional, weight-based deformation, so the
-    # single-affine rigid gate does not apply to the planted pieces.
+    # Rigid parts are never exempt. A planted or weighted mesh that stretches
+    # still fails the single-affine rigid gate below.
     'planted_tip_drift_px_at1080': 0.5,
     'planted_grip_sync_px_at1080': 2.5,
 }
@@ -1482,9 +1480,7 @@ class ModuleQualityAuditor:
             hard=info['rigidMax'];soft=info['softMax'];soft_n=info.get('softMaxNormal')or {};m=info['declaration']
             if not hard:
                 self.pending.append('No geometry samples: '+ident);continue
-            fully_planted=(m['shape']=='rigid'and bool(info.get('plantedPieces'))
-                           and set(info['plantedPieces'])>=set(info['pieceNames']))
-            if m['shape']=='rigid'and not fully_planted:
+            if m['shape']=='rigid':
                 if (hard['singularDeviation']>LIMITS['rigid_singular_deviation']or hard['distanceRelativeError']>LIMITS['rigid_distance_relative_error']
                     or hard['shear']>LIMITS['rigid_shear']or hard['affineResidualPx']>max(1e-6,LIMITS['rigid_residual_px_at1080']*self.scale)or hard['determinant']<=0):hard_bad.append(ident)
             else:
@@ -1555,7 +1551,7 @@ class ModuleQualityAuditor:
             unmeasuredModules=planted_unmeasured,
             tipLimitPx=LIMITS['planted_tip_drift_px_at1080']*self.scale,
             gripSyncLimitPx=LIMITS['planted_grip_sync_px_at1080']*self.scale,
-            scope='planted weapon tip anchor vertices stay within 0.5px of the rest ground contact; grip-end vertices follow the driver bone; no folded or degenerate triangles; single-affine rigidity does not apply to planted pieces')
+            scope='legacy planted tip numbers stay visible for diagnosis; they do not exempt a rigid mesh from the single-affine gate')
         self.checks_binding['softDriverRigidity']=result('fail'if soft_driver_bad or self.uniform_soft_warp else'pass',
             nonRigidWorldInfluenceModules=soft_driver_bad,uniformScaleOrShearModules=sorted(self.uniform_soft_warp),
             scope='soft bend is not permission for whole-module scale/shear; actual world bone matrices and uniform affine geometry checked')

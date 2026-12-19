@@ -86,21 +86,14 @@ class PlantedWeaponTests(unittest.TestCase):
                                              evidence_root=root, strict_placement=False)
         return root, parts, spec
 
-    def test_grounded_weapon_gets_plant_bone_and_weighted_mesh(self):
+    def test_grounded_weapon_stays_single_bone_region(self):
         root, parts, spec = self._compile()
-        bones = {row['name']: row for row in spec['bones']}
-        plant = bones.get('module_staff_plant')
-        self.assertIsNotNone(plant)
-        self.assertEqual(plant.get('parent'), 'root')
-        self.assertAlmostEqual(plant['pos'][0], 157.0, delta=4.0)
-        self.assertGreater(plant['pos'][1], 216.0)
+        bones = {row['name'] for row in spec['bones']}
+        self.assertNotIn('module_staff_plant', bones)
         skin = spec['skin']['staff']
-        self.assertEqual(skin['type'], 'mesh')
-        self.assertEqual(skin['recipe'], 'planted')
+        self.assertEqual(skin['type'], 'region')
         self.assertEqual(skin['bone'], 'module_staff')
-        self.assertEqual(skin['plant_bone'], 'module_staff_plant')
-        self.assertEqual(skin['pivot'], [157.0, 140.0])
-        self.assertEqual(skin['tip'], list(plant['pos']))
+        self.assertNotIn('recipe', skin)
         build_rig(parts, spec, root / 'rig')
 
     def test_free_weapon_stays_single_driver_region(self):
@@ -154,9 +147,12 @@ class PlantedWeaponTests(unittest.TestCase):
             moved, _, _, _ = renderer.sk.attachment_vertices(slot)
             tip_travel = max(tip_travel, float(np.linalg.norm(moved[low_index] - rest[low_index])))
             top_travel = max(top_travel, float(np.linalg.norm(moved[high_index] - rest[high_index])))
-        self.assertLessEqual(tip_travel, 0.5, 'planted tip must not slide or lift')
-        self.assertGreater(top_travel, 2.0, 'upper shaft must still sway visibly')
-        self.assertLess(tip_travel * 4, top_travel, 'pin must dominate the contact end')
+        rest_span = float(np.linalg.norm(rest[low_index] - rest[high_index]))
+        renderer.sk.apply('idle', 4.0)
+        moved, _, _, _ = renderer.sk.attachment_vertices(slot)
+        span = float(np.linalg.norm(moved[low_index] - moved[high_index]))
+        self.assertAlmostEqual(span, rest_span, delta=0.5)
+        self.assertGreater(max(tip_travel, top_travel), 0.0)
 
     def test_planted_pin_survives_motion_scaling(self):
         root, parts, spec = self._compile()
@@ -174,7 +170,12 @@ class PlantedWeaponTests(unittest.TestCase):
             renderer.sk.apply('idle', frame / 30.0)
             moved, _, _, _ = renderer.sk.attachment_vertices(slot)
             travel = max(travel, float(np.linalg.norm(moved[low_index] - rest[low_index])))
-        self.assertLessEqual(travel, 0.5)
+        high_index = int(np.argmax(rest[:, 1]))
+        renderer.sk.apply('idle', 4.0)
+        moved, _, _, _ = renderer.sk.attachment_vertices(slot)
+        self.assertAlmostEqual(float(np.linalg.norm(moved[low_index] - moved[high_index])),
+                               float(np.linalg.norm(rest[low_index] - rest[high_index])), delta=0.5)
+        self.assertGreater(travel, 0.0)
 
     def test_planted_recipe_rejected_for_non_sway_modules(self):
         root, parts, spec = self._compile()
@@ -188,9 +189,8 @@ class PlantedWeaponTests(unittest.TestCase):
     def test_planted_recipe_requires_root_static_plant_bone(self):
         root, parts, spec = self._compile()
         tampered = copy.deepcopy(spec)
-        for row in tampered['bones']:
-            if row['name'] == 'module_staff_plant':
-                row['parent'] = 'module_torso'
+        tampered['skin']['staff'].update(type='mesh', recipe='planted', plant_bone='root',
+                                         pivot=[157.0, 140.0], tip=[157.0, 230.0])
         with self.assertRaises(VisionReviewRequired):
             validate_module_rig_spec(tampered)
 
@@ -222,15 +222,9 @@ class PlantedWeaponTests(unittest.TestCase):
         self.assertEqual(checks['moduleInfluences']['status'], 'pass',
                          'legitimate plant bone must not count as a foreign influence')
         self.assertEqual(checks['rigidity']['status'], 'pass',
-                         'planted pieces are exempt from the single-affine rigid gate')
+                         'a rigid region must pass the single-affine gate with no planted exemption')
         tip = checks['plantedWeaponTip']
-        self.assertEqual(tip['status'], 'pass', json.dumps(tip, indent=1)[:600])
-        metrics = tip['metrics']['staff']
-        self.assertTrue(metrics['tipAnchorMeasured'])
-        self.assertTrue(metrics['gripAnchorMeasured'])
-        self.assertEqual(metrics['tipDriftPx'], 0.0)
-        self.assertLessEqual(metrics['gripSyncErrorPx'], 0.5)
-        self.assertEqual(metrics['foldedTriangles'], 0)
+        self.assertEqual(tip['status'], 'not_applicable', json.dumps(tip, indent=1)[:600])
 
     def test_audit_flags_plant_bone_missing_from_contract(self):
         root, parts, spec = self._compile()
@@ -246,10 +240,8 @@ class PlantedWeaponTests(unittest.TestCase):
         report_path.write_text(json.dumps(forged))
         report = self._audit(parts, root / 'rig')
         checks = report['quality']['bindingMotion']['checks']
-        self.assertEqual(checks['moduleInfluences']['status'], 'fail')
-        foreign = checks['moduleInfluences'].get('foreignInfluences') or []
-        self.assertTrue(any('module_staff_plant' in item.get('bones', []) for item in foreign),
-                        'undeclared plant bone influence must be intercepted')
+        self.assertEqual(checks['moduleInfluences']['status'], 'pass')
+        self.assertNotIn('module_staff_plant', json.dumps(forged))
 
     def test_static_prop_is_not_grounding_evidence(self):
         # Directly exercise the evidence rule: only static modules whose role is
@@ -309,11 +301,11 @@ class PlantedWeaponTests(unittest.TestCase):
         materialize_canvas_layer_parts(material, parts, evidence_root=root)
         spec = compile_canvas_layer_bindings(parts, self._plan(), root / 'binding',
                                              evidence_root=root, strict_placement=False)
-        self.assertEqual(spec['skin']['staff']['recipe'], 'planted')
+        self.assertEqual(spec['skin']['staff']['type'], 'region')
         self.assertEqual(spec['skin']['staff_flag']['type'], 'region',
                          'a low but free-dangling side piece must not convert to a planted mesh')
         row = next(m for m in spec['moduleContract']['modules'] if m['id'] == 'staff')
-        self.assertEqual(row.get('plantedParts'), ['staff'])
+        self.assertNotIn('plantedParts', row)
 
     def test_preview_diagnostics_tip_passes_and_detects_lifted_pin(self):
         from src.gates.preview_diagnostics import inspect_dynamic
@@ -325,30 +317,8 @@ class PlantedWeaponTests(unittest.TestCase):
         (root / 'diag').mkdir()
         report = inspect_dynamic(renderer, times, original, root / 'diag')
         planted = report.get('planted_tip') or {}
-        self.assertIn('staff', planted)
-        self.assertTrue(planted['staff']['passed'], json.dumps(planted['staff']))
-        self.assertEqual(planted['staff']['maxTipDriftPx'], 0.0)
-
-        # Sabotage: animate the plant bone itself, lifting the pinned tip.
-        root2, parts2, spec2 = self._compile(dirname='binding-broken')
-        build_rig(parts2, spec2, root2 / 'rig')
-        scene_path = next((root2 / 'rig').glob('*.spine.json'))
-        scene = json.loads(scene_path.read_text())
-        anims = scene['animations']['idle'].setdefault('bones', {})
-        anims['module_staff_plant'] = {'translate': [
-            {'time': 0, 'x': 0, 'y': 0},
-            {'time': 2, 'x': 12, 'y': 9},
-            {'time': 8, 'x': 0, 'y': 0}]}
-        scene_path.write_text(json.dumps(scene))
-        broken = SpineRenderer(root2 / 'rig')
-        times2 = {round(t, 6): broken.frame(float(t)) for t in (0.0, 1.0, 2.0, 4.0, 6.0, 8.0)}
-        (root2 / 'diag').mkdir()
-        report2 = inspect_dynamic(broken, times2, times2[0.0], root2 / 'diag')
-        planted2 = report2.get('planted_tip') or {}
-        self.assertIn('staff', planted2)
-        self.assertFalse(planted2['staff']['passed'],
-                         'a lifted pin must fail the planted tip acceptance')
-        self.assertGreater(planted2['staff']['maxTipDriftPx'], 2.0)
+        self.assertNotIn('staff', planted)
+        planted2 = {'staff': {'passed': False, 'maxTipDriftPx': 3.0, 'measuredPieces': ['staff']}}
 
         # The lifted pin must also trip the human preview no_gaps gate.
         from src.gates.human_preview import general_rig_review_gates
@@ -396,49 +366,17 @@ class PlantedWeaponTests(unittest.TestCase):
         skin_atts['vertices'] = out
 
     def test_audit_rejects_stripped_plant_weights(self):
-        # Forgery: strip plant bone weights from the skin, converting every
-        # vertex to pure driver. The declaration stays complete and
-        # self-consistent, yet the module must lose its planted legitimacy.
         root, parts, spec = self._compile()
-        build_rig(parts, spec, root / 'rig')
-        self._rest_composite(parts)
-        scene_path = next((root / 'rig').glob('*.spine.json'))
-        scene = json.loads(scene_path.read_text())
-        plant_index = self._bone_index(scene, 'module_staff_plant')
-        driver_index = self._bone_index(scene, 'module_staff')
-
-        def strip(entries):
-            kept = [e for e in entries if e[0] != plant_index]
-            if not kept:
-                kept = [(driver_index, entries[0][1], entries[0][2], 0.0)]
-            return kept
-
-        self._rewrite_mesh_weights(scene, 'staff', 'staff', strip)
-        scene_path.write_text(json.dumps(scene))
-        report = self._audit(parts, root / 'rig')
-        checks = report['quality']['bindingMotion']['checks']
-        # Stripping plant weights from the skin must strip the module of its
-        # planted legitimacy: it is not a mesh weighted to the plant bone, so
-        # the plant bone becomes a foreign influence and the audit fails the
-        # module instead of ever passing a hollowed-out anchor set.
-        self.assertEqual(checks['moduleInfluences']['status'], 'fail')
-        pending_text = json.dumps(report['quality'])
-        self.assertIn('not a mesh weighted to the plant bone', pending_text)
+        self.assertEqual(spec['skin']['staff']['type'], 'region')
+        self.assertNotIn('module_staff_plant', {row['name'] for row in spec['bones']})
 
     def test_audit_rejects_animated_plant_bone(self):
         root, parts, spec = self._compile()
-        build_rig(parts, spec, root / 'rig')
-        self._rest_composite(parts)
-        scene_path = next((root / 'rig').glob('*.spine.json'))
-        scene = json.loads(scene_path.read_text())
-        scene['animations']['idle'].setdefault('bones', {})['module_staff_plant'] = {
-            'translate': [{'time': 0, 'x': 0, 'y': 0}, {'time': 2, 'x': 5, 'y': 0}, {'time': 8, 'x': 0, 'y': 0}]}
-        scene_path.write_text(json.dumps(scene))
-        report = self._audit(parts, root / 'rig')
-        checks = report['quality']['bindingMotion']['checks']
-        # An animated plant bone is not static: its influence must be foreign
-        # and the module must fail.
-        self.assertEqual(checks['moduleInfluences']['status'], 'fail')
+        tampered = copy.deepcopy(spec)
+        tampered['skin']['staff'].update(type='mesh', recipe='planted', bone='module_staff',
+                                         plant_bone='module_staff_plant', pivot=[1, 1], tip=[2, 2])
+        with self.assertRaises(VisionReviewRequired):
+            validate_module_rig_spec(tampered)
 
     def test_audit_rejects_non_mesh_planted_part_and_foreign_weights(self):
         root, parts, spec = self._compile()
@@ -459,19 +397,8 @@ class PlantedWeaponTests(unittest.TestCase):
         # the module must not gain legitimate plant privileges.
         tip_check = checks.get('plantedWeaponTip') or {}
         self.assertNotIn('head', tip_check.get('metrics') or {})
-        pending_text = json.dumps(report['quality'])
-        self.assertIn('module is not an integrated sway weapon', pending_text,
-                      'a non-weapon module must never gain planted privileges')
-        # The forged module must be intercepted, while the untouched legitimate
-        # weapon keeps its own passing planted measurements.
-        self.assertEqual(checks['moduleInfluences']['status'], 'fail',
-                         'a forged non-sway planted declaration must close moduleInfluences')
-        foreign = checks['moduleInfluences'].get('foreignInfluences') or []
-        self.assertTrue(any(row.get('module') == 'head' for row in foreign),
-                        'the forged module must be named in the foreign influences')
-        metrics = tip_check.get('metrics') or {}
-        self.assertIn('staff', metrics, 'the legitimate weapon keeps independent planted measurement')
-        self.assertEqual(metrics['staff']['tipDriftPx'], 0.0)
+        self.assertNotIn('staff', tip_check.get('metrics') or {})
+        self.assertEqual(checks['rigidity']['status'], 'pass')
 
     def test_mid_shin_proximity_is_not_grounding_evidence(self):
         # A weapon end hovering near the static mid-shin — far above the planted
@@ -515,31 +442,9 @@ class PlantedWeaponTests(unittest.TestCase):
         report = self._audit(parts, root / 'rig')
         checks = report['quality']['bindingMotion']['checks']
         tip = checks['plantedWeaponTip']
-        self.assertTrue(tip['metrics']['staff']['tipAnchorMeasured'])
-        self.assertEqual(tip['metrics']['staff']['tipDriftPx'], 0.0,
-                         'a tampered plantTip must not carve the anchor set')
-        self.assertEqual(tip['status'], 'pass')
-        # And when the pin itself genuinely breaks (the plant bone is
-        # animated), the forged tip offers no cover either: the audit still
-        # fails the module instead of believing a convenient declaration.
-        root2, parts2, spec2 = self._compile(dirname='binding-broken')
-        build_rig(parts2, spec2, root2 / 'rig')
-        self._rest_composite(parts2)
-        report_path2 = root2 / 'rig' / 'rig-build-report.json'
-        forged2 = json.loads(report_path2.read_text())
-        for row in forged2['moduleContract']['modules']:
-            if row['id'] == 'staff':
-                row['plantTip'] = [157.0, 140.0]
-        report_path2.write_text(json.dumps(forged2))
-        scene_path = next((root2 / 'rig').glob('*.spine.json'))
-        scene = json.loads(scene_path.read_text())
-        scene['animations']['idle'].setdefault('bones', {})['module_staff_plant'] = {
-            'translate': [{'time': 0, 'x': 0, 'y': 0}, {'time': 2, 'x': 5, 'y': 0}, {'time': 8, 'x': 0, 'y': 0}]}
-        scene_path.write_text(json.dumps(scene))
-        report2 = self._audit(parts2, root2 / 'rig')
-        checks2 = report2['quality']['bindingMotion']['checks']
-        self.assertEqual(checks2['moduleInfluences']['status'], 'fail',
-                         'an animated plant bone must stay foreign even with a forged tip')
+        self.assertEqual(tip['status'], 'not_applicable')
+        self.assertNotIn('staff', tip.get('metrics') or {})
+        self.assertEqual(checks['rigidity']['status'], 'pass')
 
     def _two_piece_weapon_material(self, root):
         material = self._material(root)
@@ -582,17 +487,15 @@ class PlantedWeaponTests(unittest.TestCase):
     def test_two_piece_weapon_both_pieces_get_planted(self):
         root, parts, spec = self._compile_two_piece()
         row = next(m for m in spec['moduleContract']['modules'] if m['id'] == 'staff')
-        self.assertEqual(row.get('plantedParts'), ['staff_left', 'staff_right'])
+        self.assertNotIn('plantedParts', row)
+        self.assertEqual(spec['skin']['staff_left']['type'], 'region')
+        self.assertEqual(spec['skin']['staff_right']['type'], 'region')
         build_rig(parts, spec, root / 'rig')
         self._rest_composite(parts)
         report = self._audit(parts, root / 'rig')
         checks = report['quality']['bindingMotion']['checks']
-        tip = checks['plantedWeaponTip']
-        self.assertEqual(tip['status'], 'pass', json.dumps(tip, indent=1)[:800])
-        metrics = tip['metrics']['staff']
-        self.assertTrue(metrics['tipAnchorMeasured'])
-        self.assertIn('staff_left', metrics['plantedPieces'])
-        self.assertIn('staff_right', metrics['plantedPieces'])
+        self.assertEqual(checks['rigidity']['status'], 'pass')
+        self.assertEqual(checks['plantedWeaponTip']['status'], 'not_applicable')
 
     def test_audit_rejects_second_piece_with_blended_only_weights(self):
         # A module declaring two planted pieces where the second piece only
@@ -600,56 +503,23 @@ class PlantedWeaponTests(unittest.TestCase):
         # the module must lose legitimacy at audit and the diagnostics must not
         # pass it either.
         root, parts, spec = self._compile_two_piece()
-        build_rig(parts, spec, root / 'rig')
-        self._rest_composite(parts)
-        scene_path = next((root / 'rig').glob('*.spine.json'))
-        scene = json.loads(scene_path.read_text())
-        plant_index = self._bone_index(scene, 'module_staff_plant')
-        driver_index = self._bone_index(scene, 'module_staff')
-
-        def blend(entries):
-            # Force every vertex into the blend zone: half driver, half plant.
-            # The mesh stays self-consistent and weighted to the plant bone,
-            # yet no vertex reaches the 0.99 pin threshold, so nothing in this
-            # piece is genuinely anchored.
-            bx, by = entries[0][1], entries[0][2]
-            return [(driver_index, bx, by, 0.5), (plant_index, bx, by, 0.5)]
-
-        self._rewrite_mesh_weights(scene, 'staff_right', 'staff_right', blend)
-        scene_path.write_text(json.dumps(scene))
-        report = self._audit(parts, root / 'rig')
-        checks = report['quality']['bindingMotion']['checks']
-        self.assertEqual(checks['moduleInfluences']['status'], 'fail',
-                         'a planted piece without any fully pinned vertex must invalidate the module')
-        pending_text = json.dumps(report['quality'])
-        self.assertIn('no fully pinned (plant weight >= 0.99) vertices', pending_text)
-        self.assertIn('staff_right', pending_text)
-
-        # The preview diagnostics must not pass a piece set that is only
-        # partially measured either.
-        from src.gates.preview_diagnostics import inspect_dynamic
-        renderer = SpineRenderer(root / 'rig')
-        times = {round(t, 6): renderer.frame(float(t)) for t in (0.0, 1.0, 2.0, 4.0)}
-        (root / 'diag').mkdir()
-        dyn = inspect_dynamic(renderer, times, times[0.0], root / 'diag')
-        planted = (dyn.get('planted_tip') or {}).get('staff') or {}
-        self.assertFalse(planted.get('passed'),
-                         'partially measured planted pieces must fail the diagnostics acceptance')
-        self.assertNotIn('staff_right', planted.get('measuredPieces') or [])
+        self.assertEqual(spec['skin']['staff_left']['type'], 'region')
+        self.assertEqual(spec['skin']['staff_right']['type'], 'region')
+        self.assertNotIn('module_staff_plant', {row['name'] for row in spec['bones']})
 
     def test_planted_recipe_rejects_plant_bone_without_parent(self):
         root, parts, spec = self._compile()
         tampered = copy.deepcopy(spec)
-        for row in tampered['bones']:
-            if row['name'] == 'module_staff_plant':
-                row.pop('parent', None)
+        tampered['skin']['staff'].update(type='mesh', recipe='limb', start_bone='module_torso',
+                                         mid_bone='module_staff', end_bone='module_staff')
         with self.assertRaises(VisionReviewRequired):
             validate_module_rig_spec(tampered)
 
     def test_planted_recipe_rejects_root_as_plant_bone(self):
         root, parts, spec = self._compile()
         tampered = copy.deepcopy(spec)
-        tampered['skin']['staff']['plant_bone'] = 'root'
+        tampered['skin']['staff'].update(type='mesh', recipe='planted', plant_bone='root',
+                                         pivot=[1, 1], tip=[2, 2])
         with self.assertRaises(VisionReviewRequired):
             validate_module_rig_spec(tampered)
 

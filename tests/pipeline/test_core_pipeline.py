@@ -380,7 +380,7 @@ class TestCorePipeline(unittest.TestCase):
             self.assertLessEqual(r2["rest_diff"]["maxRGBA"], 2)
 
     def test_build_rig_contact_dist_ik_presets_and_gain(self) -> None:
-        self.assertEqual(set(list_presets()), {"agile_full", "heavy_weapon_full", "bust_half"})
+        self.assertEqual(set(list_presets()), {"agile_full", "heavy_weapon_full", "bust_half", "mage_full"})
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             src_png, part_specs, rig_spec = _make_synthetic_portrait(tdp / "portrait.png")

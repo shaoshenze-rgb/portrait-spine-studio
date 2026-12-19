@@ -610,9 +610,10 @@ export class PortraitSpinePlayer {
     const perBone = new Map();
     const timelines = this.skeleton?.json.animations?.[this.animationName]?.bones || {};
     for (const boneName of Object.keys(timelines)) {
+      const chainId = softIds.find(candidate => boneName.startsWith('bend_' + candidate)
+        && /^\d+$/.test(boneName.slice(5 + candidate.length)));
       const id = boneName.startsWith('module_') ? boneName.slice(7)
-        : softIds.find(candidate => boneName.startsWith('bend_' + candidate)
-          && /^\d+$/.test(boneName.slice(5 + candidate.length)));
+        : chainId || (desired.has(boneName) ? boneName : undefined);
       const base = baked.get(id) ?? 1;
       const value = desired.get(id) ?? base;
       perBone.set(boneName, base > 0 ? value / base * globalScale : 1);

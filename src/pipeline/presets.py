@@ -277,14 +277,132 @@ PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _scale_terms(channels: Dict[str, Any], factor: float) -> Dict[str, Any]:
+    scaled: Dict[str, Any] = {}
+    for key, value in channels.items():
+        if key == "twitch" and isinstance(value, tuple) and len(value) == 2:
+            scaled[key] = (value[0], value[1] * factor)
+            continue
+        if isinstance(value, list):
+            scaled[key] = [(amp * factor, harmonic, phase) for amp, harmonic, phase in value]
+        else:
+            scaled[key] = copy.deepcopy(value)
+    return scaled
+
+
+def _derive_mage() -> Dict[str, Any]:
+    """Flowing cloth and hair, quieter weapons and armor, same 8s loop."""
+    mage = copy.deepcopy(PRESETS["agile_full"])
+    mage["name"] = "mage_full"
+    mage["description"] = "法师飘逸：呼吸和重心放缓，头发披风围巾更大，武器和硬甲摆幅更小。"
+    quiet = {"weapon_R", "weapon_L", "shoulder_R", "shoulder_L", "elbow_R", "elbow_L", "hand_R", "hand_L"}
+    for bone, channels in list(mage["bones"].items()):
+        factor = 0.62 if bone in quiet else 0.9 if bone in {"hips", "spine", "chest", "thigh_L", "thigh_R", "shin_L", "shin_R"} else 1.0
+        mage["bones"][bone] = _scale_terms(channels, factor)
+    for name, wave in mage["chain_waves"].items():
+        if name in {"back_hair", "hair_strand", "cloth", "default"}:
+            wave["root_p2p"] = round(float(wave["root_p2p"]) * 1.45, 3)
+            wave["growth"] = round(min(1.6, float(wave["growth"]) * 1.08), 3)
+    return mage
+
+
+PRESETS["mage_full"] = _derive_mage()
+TEMPERAMENT_PRESETS = {
+    "heavy": "heavy_weapon_full",
+    "重甲": "heavy_weapon_full",
+    "agile": "agile_full",
+    "敏捷": "agile_full",
+    "mage": "mage_full",
+    "法师": "mage_full",
+}
+
+
 def list_presets() -> List[str]:
     return sorted(PRESETS.keys())
 
 
 def get_preset(name: str) -> Dict[str, Any]:
-    if name not in PRESETS:
+    resolved = TEMPERAMENT_PRESETS.get(name, name)
+    if resolved not in PRESETS:
         raise KeyError(f"Unknown preset {name!r}; expected one of {list_presets()}")
-    return copy.deepcopy(PRESETS[name])
+    return copy.deepcopy(PRESETS[resolved])
+
+
+def _part_blob(part: Dict[str, Any]) -> str:
+    return " ".join(str(part.get(key) or "") for key in ("name", "id", "role", "semantic_role", "side", "label")).lower()
+
+
+def _leg_segment(part: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    blob = _part_blob(part)
+    side = ""
+    if any(token in blob for token in ("_l", " left", "左", "side l", " l")):
+        side = "L"
+    elif any(token in blob for token in ("_r", " right", "右", "side r", " r")):
+        side = "R"
+    if any(token in blob for token in ("thigh", "upper_leg", "大腿")):
+        return side, "thigh"
+    if any(token in blob for token in ("shin", "lower_leg", "calf", "小腿")):
+        return side, "shin"
+    return None
+
+
+def apply_independent_knee(motion: Dict[str, Dict[str, Any]], parts: Iterable[Dict[str, Any]],
+                           bone_names: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """Write a small knee bend only when thigh and shin are separate rigid parts."""
+    present = set(bone_names)
+    found: Dict[str, set] = {"L": set(), "R": set()}
+    for part in parts or []:
+        if not isinstance(part, dict):
+            continue
+        parsed = _leg_segment(part)
+        if parsed and parsed[0] in found:
+            found[parsed[0]].add(parsed[1])
+    thigh_terms = _p2p_terms([(1, 2.2, 0.35)])
+    shin_terms = _p2p_terms([(1, -2.6, 0.70)])
+    for side, kinds in found.items():
+        if kinds != {"thigh", "shin"}:
+            continue
+        thigh, shin = f"thigh_{side}", f"shin_{side}"
+        if thigh not in present or shin not in present:
+            continue
+        motion.setdefault(thigh, {})["rotate"] = copy.deepcopy(thigh_terms)
+        motion.setdefault(shin, {})["rotate"] = copy.deepcopy(shin_terms)
+        hips = motion.setdefault("hips", {})
+        hips.setdefault("tx", _p2p_terms([(1, 8.0, 0.25)]))
+    return motion
+
+
+def clamp_motion_to_margins(motion: Dict[str, Dict[str, Any]], margins: Optional[Dict[str, float]],
+                            *, body_height_px: float) -> Dict[str, Dict[str, Any]]:
+    """Shrink translation and rotation so the arc stays inside the occluded margin."""
+    if not margins:
+        return motion
+    limb = max(32.0, float(body_height_px) * 0.18)
+    for bone, channels in motion.items():
+        margin = margins.get(bone)
+        if margin is None:
+            continue
+        margin = float(margin)
+        if margin <= 0:
+            channels.clear()
+            continue
+        for key in ("tx", "ty"):
+            terms = channels.get(key)
+            if not terms:
+                continue
+            peak = sum(abs(float(amp)) * 2.0 for amp, _harmonic, _phase in terms)
+            if peak > margin:
+                scale = margin / peak
+                channels[key] = [(amp * scale, harmonic, phase) for amp, harmonic, phase in terms]
+        terms = channels.get("rotate")
+        if not terms:
+            continue
+        peak_deg = sum(abs(float(amp)) * 2.0 for amp, _harmonic, _phase in terms)
+        arc = math.radians(peak_deg) * limb
+        if arc > margin:
+            scale = margin / arc
+            channels["rotate"] = [(amp * scale, harmonic, phase) for amp, harmonic, phase in terms]
+    return motion
 
 
 def _classify_chain(chain_name: str) -> str:

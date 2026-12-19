@@ -429,6 +429,21 @@
   </main>
 
   <aside class="inspector">
+    <div class="v2-live">
+      <div class="section-head"><span class="section-title">实时调整</span></div>
+      <div class="card">
+        <label>整体动感 <input id="liveGain" type="range" min="0" max="180" value="100"></label>
+        <label>呼吸与重心 <input id="liveBreath" type="range" min="0" max="150" value="100"></label>
+        <label>柔体飘动 <input id="liveSoft" type="range" min="0" max="150" value="100"></label>
+        <label>手臂 / 武器 <input id="liveArms" type="range" min="0" max="150" value="100"></label>
+        <label>动作快慢 <input id="liveTempo" type="range" min="50" max="150" value="100"></label>
+        <label>气质 <select id="liveTemperament"><option value="heavy">重甲</option><option value="agile" selected>敏捷</option><option value="mage">法师</option></select></label>
+        <p id="liveNote">拖动后马上能看到，不用等整页重载。</p>
+        <ul id="liveLights" class="gate-list"></ul>
+      </div>
+    </div>
+    <details>
+      <summary>技术详情</summary>
     <div>
       <div class="section-head">
         <span class="section-title">Hard Quality Gates</span>
@@ -462,6 +477,7 @@
         </div>
       </div>
     </div>
+    </details>
   </aside>
 
   <footer class="transport">
@@ -610,6 +626,27 @@
   $('btnPlay').addEventListener('click', () => player.togglePlay());
   $('btnSpeed05').addEventListener('click', () => player.setSpeed(0.5));
   $('btnSpeed10').addEventListener('click', () => player.setSpeed(1.0));
+  const liveGroups = {
+    breath: ['hips', 'spine', 'chest', 'ribcage', 'neck', 'head'],
+    soft: ['back_hair', 'hair', 'cloth', 'cape', 'skirt', 'ribbon'],
+    arms: ['shoulder_L', 'shoulder_R', 'elbow_L', 'elbow_R', 'hand_L', 'hand_R', 'weapon_L', 'weapon_R'],
+  };
+  const liveProfile = { heavy: 0.7, agile: 1, mage: 1.15 };
+  function applyLive() {
+    const gain = Number($('liveGain').value) / 100;
+    const mood = liveProfile[$('liveTemperament').value] || 1;
+    const map = new Map();
+    for (const [group, bones] of Object.entries(liveGroups)) {
+      const scale = Number($('live' + group[0].toUpperCase() + group.slice(1)).value) / 100;
+      for (const bone of bones) map.set(bone, scale * (group === 'soft' && $('liveTemperament').value === 'mage' ? 1.35 : mood));
+    }
+    player.setLiveMotionScales(map, new Map(), gain);
+    player.setSpeed(Number($('liveTempo').value) / 100);
+  }
+  for (const id of ['liveGain', 'liveBreath', 'liveSoft', 'liveArms', 'liveTempo', 'liveTemperament']) {
+    $(id).addEventListener('input', applyLive);
+    $(id).addEventListener('change', applyLive);
+  }
   scrubber.addEventListener('input', (e) => {
     player.pause();
     player.setTime(parseFloat(e.target.value));

@@ -22,7 +22,29 @@ from PIL import Image, ImageFilter
 
 from src.render.spine_runtime import Skeleton
 
-from .presets import DEFAULT_DURATION, DEFAULT_FPS, DEFAULT_KEY_STEP, get_preset, resolve_preset_motion
+from .presets import (
+    DEFAULT_DURATION, DEFAULT_FPS, DEFAULT_KEY_STEP, apply_independent_knee,
+    clamp_motion_to_margins, get_preset, resolve_preset_motion,
+)
+
+_DEFORMING_RIGID_RECIPES = {"limb", "dual_limb", "planted", "contact_dist", "linear_x", "linear_y", "radial"}
+
+
+def _primary_rigid_bone(sspec: Dict[str, Any]) -> str:
+    for key in ("bone", "mid_bone", "slot_bone", "base_bone", "root_bone", "start_bone"):
+        if sspec.get(key):
+            return str(sspec[key])
+    bones = sspec.get("bones") or []
+    return str(bones[0]) if bones else "root"
+
+
+def _rigid_region_spec(sspec: Dict[str, Any]) -> Dict[str, Any]:
+    """Rigid parts never become weighted meshes. Soft chains stay meshes."""
+    if sspec.get("type") != "mesh" or sspec.get("recipe") not in _DEFORMING_RIGID_RECIPES:
+        return sspec
+    kept = {key: sspec[key] for key in ("module_id", "piece_id", "semantic_role", "role") if key in sspec}
+    kept.update(type="region", bone=_primary_rigid_bone(sspec))
+    return kept
 
 SPINE_VERSION = "4.2.43"
 REVISION = "portrait-spine-studio-v1"
@@ -1201,6 +1223,8 @@ def build_rig(
             # Sensible default: rigid attachment on matching bone name or root
             default_bone = name if name in mats else "root"
             sspec = {"type": "region", "bone": default_bone}
+        if module_contract:
+            sspec = _rigid_region_spec(sspec)
 
         att_type = sspec.get("type", "region")
         if att_type == "region":
@@ -1313,6 +1337,9 @@ def build_rig(
                 ik_driven_bones=ik_driven | ik_targets,
             )
 
+        motion = apply_independent_knee(motion, parts, [b.name for b in sk.bones])
+        motion = clamp_motion_to_margins(
+            motion, rig_spec.get("occlusion_margins"), body_height_px=body_h_px)
         anim_bones: Dict[str, Dict[str, Any]] = {}
         for bname, ch in motion.items():
             tl: Dict[str, Any] = {}
@@ -1339,7 +1366,13 @@ def build_rig(
                 ldx = [c_ * a - s_ * b for a, b in zip(dx, dy)]
                 ldy = [s_ * a + c_ * b for a, b in zip(dx, dy)]
                 tl["translate"] = bezier_keys([(lx, ldx), (ly, ldy)], ["x", "y"], times)
-            if "sx" in ch or "sy" in ch:
+            role = bone_roles.get(bname, "")
+            rigid_scale = role in {
+                "head", "face", "body", "torso", "chest", "pelvis", "hips", "arm",
+                "upper_arm", "forearm", "hand", "weapon", "leg", "upper_leg",
+                "lower_leg", "thigh", "shin", "foot", "armor", "root",
+            } or bname.startswith(("shoulder", "elbow", "thigh", "shin", "weapon", "ribcage", "hand", "foot"))
+            if not rigid_scale and ("sx" in ch or "sy" in ch):
                 times, vx, dx = _keyframes(_fn_from(ch.get("sx"), duration, gain, 1.0), duration, key_step)
                 _, vy, dy = _keyframes(_fn_from(ch.get("sy"), duration, gain, 1.0), duration, key_step)
                 tl["scale"] = bezier_keys([(vx, dx), (vy, dy)], ["x", "y"], times)
