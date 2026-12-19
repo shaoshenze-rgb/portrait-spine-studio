@@ -352,14 +352,6 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
                     drift_margins[name] = max(drift_margins.get(name, 0.), float(distance[mask].min()) - 1.)
     bones = [{'name': 'root', 'pos': [w/2., float(h)], 'role': 'root'}]
     chains, skin, projection, centerline_warnings = {}, {}, [], []
-    piece_modules = {part['name']: part['moduleId'] for part in material['parts'] if part.get('enabled', True)}
-    planted, planted_evidence = detect_planted_weapons(
-        modules, contract['connections'],
-        {name: (alphas[name], piece_modules[name]) for name in alphas if name in piece_modules},
-        pose_type=contract['pose_type'], general_rig=general_rig,
-        shape=(h, w))
-    for mid, info in planted.items():
-        bones.append({'name': _bone(mid) + '_plant', 'parent': 'root', 'pos': list(info['tip'])})
     from .module_rig import soft_parent_chain_bone
     chain_pts_px = {}
     module_index = {m['id']: m for m in modules}
@@ -395,38 +387,16 @@ def compile_canvas_layer_bindings(parts_dir, plan, out_dir, *, evidence_root,
             chains[cname] = {'parent': driver, 'pts': pts, 'count': len(pts)-1}
             soft = [cname+str(i+1) for i in range(len(pts)-1)]
         names = [p['id'] for p in m['pieces']]
-        planted_info = planted.get(mid)
         for name in names:
             item = ({'type': 'mesh', 'recipe': 'chain', 'chain': 'bend_'+mid,
                      'cell': max(8, min(24, round(body_h/80)))} if soft else {'type': 'region', 'bone': driver})
-            if planted_info is not None and not soft:
-                piece_support = alphas[name] > 32
-                piece_rows = piece_support.any(axis=1)
-                reaches_tip = piece_rows.any() and int(np.nonzero(piece_rows)[0].max()) >= planted_info['bottom'] - planted_info['band_px']
-                if reaches_tip:
-                    # The piece itself must actually rest on ground evidence at
-                    # its own bottom end. A low but free-dangling side piece of
-                    # the same weapon stays a rigid region.
-                    window = piece_support & (np.arange(h)[:, None] >= planted_info['bottom'] - planted_info['band_px'])
-                    window_count = int(window.sum())
-                    contact = int((planted_evidence & window).sum())
-                    reaches_tip = window_count >= 8 and contact >= 4 and contact * 2 >= window_count
-                if reaches_tip:
-                    item = {'type': 'mesh', 'recipe': 'planted', 'bone': driver,
-                            'plant_bone': driver + '_plant', 'pivot': list(pos), 'tip': list(planted_info['tip']),
-                            'cell': max(8, min(24, round(body_h/80)))}
             skin[name] = {**item, 'module_id': mid, 'piece_id': name, 'semantic_role': m['role']}
-        planted_names = [name for name in names if skin.get(name, {}).get('recipe') == 'planted']
         row = {'id': mid, 'role': m['role'], 'shape': 'soft' if soft else 'rigid',
                'parent': None if edges else m['parent'],
                'bone': driver, 'pivot': pos, 'pieces': names, 'visibleMasks': [paths[n] for n in names],
                'maskSemantics': 'independent_layer_support_not_exclusive_source_ownership',
                'motion': 'static' if m['motion_type'] == 'static' else 'required', 'motionProfile': m['motion'], 'motionType': m['motion_type'],
                'softBones': soft, 'motion_scale': m.get('motion_scale', 1.), 'confidence': m['confidence'], 'side': m.get('side')}
-        if planted_names:
-            row['plantBone'] = driver + '_plant'
-            row['plantTip'] = list(planted_info['tip'])
-            row['plantedParts'] = sorted(planted_names)
         if m.get('static_reason'): row['staticReason'] = m['static_reason']
         label = labels.get(mid)
         if isinstance(label, str) and label.strip(): row['label'] = label.strip()[:60]

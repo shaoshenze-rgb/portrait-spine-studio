@@ -1105,8 +1105,14 @@
           <button type="button" id="canvasReset" class="cw-link" title="恢复本次载入的原始数值">恢复默认</button>
           <input id="canvasGlobal" type="range" min="0" max="180" step="1" value="100"><output id="canvasGlobalValue">100%</output>
         </div>
+        <div class="cw-global"><div><label for="canvasBreath">呼吸与重心</label></div><input id="canvasBreath" type="range" min="0" max="150" step="1" value="100"><output id="canvasBreathValue">100%</output></div>
+        <div class="cw-global"><div><label for="canvasSoft">柔体飘动</label></div><input id="canvasSoft" type="range" min="0" max="150" step="1" value="100"><output id="canvasSoftValue">100%</output></div>
+        <div class="cw-global"><div><label for="canvasArms">手臂 / 武器幅度</label></div><input id="canvasArms" type="range" min="0" max="150" step="1" value="100"><output id="canvasArmsValue">100%</output></div>
+        <div class="cw-global"><div><label for="canvasTempo">动作快慢</label></div><input id="canvasTempo" type="range" min="50" max="150" step="1" value="100"><output id="canvasTempoValue">100%</output></div>
+        <label class="cw-global">气质 <select id="canvasTemperament" aria-label="气质"><option value="heavy">重甲</option><option value="agile" selected>敏捷</option><option value="mage">法师</option></select></label>
+        <p id="canvasAdjustNote" class="cw-note">硬的部位整块跟着骨头转，头发披风才允许飘。</p>
         <p id="canvasZeroNotice" class="cw-note" hidden>整体动作当前为静止态；提高「整体动感」后保存一次，即可重新激活动作。</p>
-        <div id="canvasLayerRows"></div>
+        <details id="canvasLayerDetails"><summary>逐层微调</summary><div id="canvasLayerRows"></div></details>
       </section>
       <section id="canvasOrderPanel" role="tabpanel" aria-labelledby="canvasOrderTab" hidden>
         <p class="cw-note">最上面是最前景。调整顺序或显隐，左侧马上更新。</p><div id="canvasOrderRows"></div>
@@ -1136,7 +1142,7 @@
     </div>
     <footer class="cw-actions"><p id="canvasWorkbenchMessage" role="status">拖动滑块即可看到变化，不必等待保存。</p><div>
       <button type="button" id="btnCanvasTweaks" class="cw-button" disabled>保存实时微调</button>
-      <button type="button" id="btnCanvasSignoff" class="cw-button cw-primary">确认验收（不导出）</button>
+      <button type="button" id="btnCanvasSignoff" class="cw-button cw-primary">确认通过并导出</button>
     </div></footer>
   </aside>
 </section>

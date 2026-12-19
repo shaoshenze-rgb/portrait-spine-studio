@@ -263,7 +263,16 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
     const reviewChecks = (general || pendingReview) ? generalChecks
       : job.human_preview ? { original_rest: '静帧保留原画', independent_motion: '至少两个独立运动组' } : stageChecks;
     const results = job.human_preview?.gates || general || job.canvas_checks;
+    const v2 = job.v2_gates;
+    if (v2?.lights && get('canvasAdjustNote')) get('canvasAdjustNote').textContent = v2.note || get('canvasAdjustNote').textContent;
     for (const listId of ['canvasHardChecks', 'canvasReviewChecks']) {
+      if (listId === 'canvasHardChecks' && v2?.lights) {
+        get(listId).replaceChildren(...v2.lights.map(light => {
+          const prefix = light.pass === true ? '✓ ' : light.pass === false ? '！' : '· ';
+          return element('li', light.pass === false ? 'cw-check-fail' : '', prefix + light.label);
+        }));
+        continue;
+      }
       get(listId).replaceChildren(...Object.entries(reviewChecks).map(([key, text]) => {
         const pass = results?.[key];
         const label = gateStatusLabel(key, pass, job.human_preview?.unmeasured_gates);
@@ -462,9 +471,13 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
         reference_comparison_observed:compared}, current, selection, {apply:false});
       if (!signed) throw new Error('验收没有提交，因为页面已切换到其他角色。');
       await onJob(signed);
+      const exportPath = '/api/jobs/' + encodeURIComponent(signed.job_id);
+      await request(exportPath + '/export', {method:'POST', body:JSON.stringify({kind:'spine_package', expected_rig_version:signed.rig_version})});
+      const exported = await request(exportPath);
+      if (selection.isCurrent()) await onJob(exported);
       selectTab('Review');
       showFailure('');
-      message('验收已记录，尚未导出。');
+      message('已确认通过，正式包已生成。');
     } catch (error) { showFailure(error.message || '操作失败'); }
     finally { busy = false; drawActionState(); }
   }
@@ -502,6 +515,40 @@ export function createCanvasWorkbench({ request, onJob, onStatus, captureSelecti
   get('canvasBackground').onchange = event => player?.setBackground(event.target.value);
   get('canvasBones').onchange = event => player?.setShowBones(event.target.checked);
   get('canvasGlobal').oninput = event => { overall = Number(event.target.value) / 100; updateRanges(); availabilityChanged(); };
+  const groupOf = (row) => {
+    if (row.motion_type === 'soft') return 'soft';
+    if (['arm', 'weapon', 'hand', 'upper_arm', 'forearm'].includes(row.role)) return 'arms';
+    if (['torso', 'body', 'chest', 'hips', 'head', 'face', 'pelvis'].includes(row.role)) return 'breath';
+    return '';
+  };
+  function applyGroup(kind, percent) {
+    const value = Number(percent) / 100;
+    for (const row of rows) {
+      if (groupOf(row) === kind && row.driver_module) scales.set(row.driver_module, value);
+    }
+    const output = get('canvas' + kind[0].toUpperCase() + kind.slice(1) + 'Value');
+    if (output) output.textContent = Math.round(value * 100) + '%';
+    updateRanges(); availabilityChanged();
+  }
+  const moods = {
+    heavy: {breath: 70, soft: 50, arms: 55, overall: 80},
+    agile: {breath: 100, soft: 100, arms: 100, overall: 100},
+    mage: {breath: 90, soft: 140, arms: 70, overall: 100},
+  };
+  for (const [kind, id] of [['breath', 'canvasBreath'], ['soft', 'canvasSoft'], ['arms', 'canvasArms']]) {
+    const input = get(id);
+    if (!input) continue;
+    input.oninput = () => applyGroup(kind, input.value);
+  }
+  const tempo = get('canvasTempo');
+  if (tempo) tempo.oninput = () => { player?.setSpeed(Number(tempo.value) / 100); get('canvasTempoValue').textContent = tempo.value + '%'; };
+  const temperament = get('canvasTemperament');
+  if (temperament) temperament.onchange = () => {
+    const mood = moods[temperament.value] || moods.agile;
+    overall = mood.overall / 100;
+    applyGroup('breath', mood.breath); applyGroup('soft', mood.soft); applyGroup('arms', mood.arms);
+    updateRanges();
+  };
   get('canvasReset').onclick = () => {
     if (!initial) return;
     const latest = new Map(rows.map(row => [row.name,row]));

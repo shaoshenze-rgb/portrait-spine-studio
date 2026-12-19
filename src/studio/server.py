@@ -1619,6 +1619,11 @@ class StudioJobManager:
                 self._verify_tweak_binding(job, tweak_binding)
                 if self._motion_floor_required(job_id) != motion_floor_required:
                     raise InvalidJobStateError('任务的动作验收范围已变化，请重新生成。', 409)
+                from src.gates.v2_spec import evaluate_v2
+                v2_report = evaluate_v2(spec, actual.get('parts') or [], diagnostics={
+                    'original_rest': checks.get('original_rest_fidelity')})
+                if not v2_report['pass']:
+                    raise InvalidJobStateError('还不能进预览，也不能导出：' + '；'.join(v2_report['reasons']), 409, code='V2_SPEC_GATE')
                 from src.studio.character_motion_defaults import store_character_motion_defaults
                 parts_json = Path(diagnostics['parts_dir']) / 'parts.json'
                 if parts_json.is_file():
@@ -1631,6 +1636,7 @@ class StudioJobManager:
                     canvas_checks=checks, canvas_diagnostics=diagnostics,
                     canvas_layers=rows, canvas_global_motion_scale=(config.get('tweaks') or {}).get('global_motion_scale', 1.),
                     status='canvas_preview', rig_spec=spec, health_report=health, module_contract=None,
+                    v2_gates=v2_report,
                     rig_url=self._job_url(job_id, destination.name+'/rig/'+job['character']+'.spine.json'),
                     health_report_url=self._job_url(job_id,destination.name+'/rig/health-report.json'),
                     canvas_preview_html=self._job_url(job_id,destination.name+'/'+job['character']+'-standalone-preview.html'),
@@ -2096,6 +2102,12 @@ class StudioJobManager:
         from src.gates.human_preview import has_contour_backing_limit
         from src.gates.preview_diagnostics import primary_pressure_status
         from src.studio.signoff_recheck import format_hard_check_failure, hard_check_failures
+        spec = job.get('rig_spec') or {}
+        if job.get('canvas_mode') or spec.get('moduleContract') or spec.get('requiredSplit') is True:
+            from src.gates.v2_spec import admission_error
+            v2_reason = admission_error(spec, job.get('canvas_layers') or [])
+            if v2_reason:
+                return InvalidJobStateError(v2_reason, 409, code='V2_SPEC_GATE')
         if has_contour_backing_limit(diagnostics) and not job.get('canvas_mode'):
             # Canvas-mode jobs follow the canonical contract: backing width
             # overruns are canonical L2 disclosures carried in the export
@@ -2660,6 +2672,12 @@ class StudioJobManager:
                 self._require_current_export_job(job, contour=False)
                 if job.get('canvas_mode') and self._human_override_evidence(job) is None:
                     self._recheck_canvas_authorization(job, measured=True)
+                spec = job.get('rig_spec') or {}
+                if job.get('canvas_mode') or spec.get('moduleContract') or spec.get('requiredSplit') is True:
+                    from src.gates.v2_spec import admission_error
+                    v2_reason = admission_error(spec, job.get('canvas_layers') or [])
+                    if v2_reason and self._human_override_evidence(job) is None:
+                        raise InvalidJobStateError(v2_reason, 409, code='V2_SPEC_GATE')
                 if self._human_override_evidence(job) is None:
                     self._require_current_export_job(job)
                 else:

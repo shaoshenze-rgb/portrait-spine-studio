@@ -595,10 +595,9 @@ def build_module_specs(image_path: Union[str, Path], *, character: str,
                 part["centerline"] = [point(q) for q in m["centerline"]]
                 ss = {"type":"mesh", "recipe":"chain", "chain":"bend_"+mid,
                       "cell":max(8,min(24,int(round(body_h/80))))}
-            elif m["representation"] == "mesh":
-                ss = {"type":"mesh", "recipe":"rigid", "bone":driver,
-                      "cell":max(8,min(24,int(round(body_h/80))))}
             else:
+                # Rigid modules stay one bone and one region. Weighted meshes
+                # (including the old single-bone rigid mesh) are not used.
                 ss = {"type":"region", "bone":driver}
             ss.update(module_id=mid, piece_id=pid, semantic_role=m["role"])
             skin[part_name] = ss
@@ -806,7 +805,6 @@ def validate_module_rig_spec(rig: dict) -> None:
     if rig.get("motion"):
         raise VisionReviewRequired("V2只使用通用类型动作，旧逐骨曲线需要重新规划。")
     bones = {b["name"]:b for b in rig.get("bones",[])}
-    ik_bone_names = {b for c in rig.get("ik", []) for b in list(c.get("bones", [])) + [c.get("target")]}
     for b in bones.values():
         if any(k in b for k in ("scale","scaleX","scaleY","shearX","shearY")):
             raise VisionReviewRequired("V2模块骨骼禁止缩放和剪切。")
@@ -841,24 +839,10 @@ def validate_module_rig_spec(rig: dict) -> None:
             if spec.get("contact_overrides") or spec.get("contacts"):
                 raise VisionReviewRequired("V2禁止按接近距离跨模块混权。")
             if module["shape"]=="rigid":
-                planted = spec.get("type") == "mesh" and spec.get("recipe") == "planted"
-                if planted:
-                    if module["id"] not in permitted_sway:
-                        raise VisionReviewRequired("钉尖接地仅用于获准摆动的握持武器。")
-                    plant_bone = spec.get("plant_bone")
-                    plant_row = bones.get(plant_bone)
-                    if not isinstance(plant_bone, str) or plant_bone == "root" or plant_row is None or plant_row.get("parent") != "root":
-                        raise VisionReviewRequired("钉尖接地的尖端骨必须是挂在root下的静态骨。")
-                    if plant_bone in {m2["bone"] for m2 in by_id.values()} or plant_bone in ik_bone_names:
-                        raise VisionReviewRequired("钉尖接地的尖端骨不能是模块驱动骨或IK骨。")
-                    pivot = spec.get("pivot"); tip = spec.get("tip")
-                    if not (_planted_point_ok(pivot) and _planted_point_ok(tip)):
-                        raise VisionReviewRequired("钉尖接地需要明确的握点与尖端坐标。")
-                if not (spec.get("bone")==driver and (spec.get("type")=="region"
-                        or spec.get("type")=="mesh" and spec.get("recipe") in ("rigid", "planted"))):
-                    raise VisionReviewRequired("硬模块必须统一单驱动保形。")
-                if planted:
-                    skin_planted.append((piece, spec))
+                if spec.get("type") == "mesh" or spec.get("recipe") in ("planted", "limb", "dual_limb", "contact_dist", "linear_x", "linear_y", "radial"):
+                    raise VisionReviewRequired("刚体只能是单骨区域附件，不能套变形网格。")
+                if spec.get("bone") != driver or spec.get("type") != "region":
+                    raise VisionReviewRequired("刚体只能是单骨区域附件，不能套变形网格。")
             else:
                 chain = rig.get("chains",{}).get(spec.get("chain"),{})
                 if spec.get("type")!="mesh" or spec.get("recipe")!="chain" or chain.get("parent")!=driver:
